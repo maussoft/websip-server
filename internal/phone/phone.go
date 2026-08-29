@@ -288,11 +288,12 @@ func (l *line) accountName() string {
 func (l *line) report() {
 	l.mu.Lock()
 	state, detail := string(l.reg), l.regDetail
-	callState, codec := "idle", ""
-	if l.call != nil {
-		callState, codec = l.call.state, l.call.codec.name
-	}
+	call := l.call
 	l.mu.Unlock()
+	callState, codec := "idle", ""
+	if call != nil {
+		callState, codec = call.describe()
+	}
 	l.m.status(l.room, statusMsg{
 		Type: "sip-status", State: state, Detail: detail,
 		Account: l.accountName(), Server: l.settings.Server,
@@ -388,18 +389,19 @@ func (l *line) Progress(c *sip.Call, code int, early []byte) {
 		return
 	}
 	if code == 180 {
-		md.state = "ringing"
+		md.setState("ringing")
 		l.log.Info("sip: the far end is ringing")
 	}
 	// A 183 usually carries the network's own ringback, or a recorded
 	// announcement explaining why the call will not go through. Either is
 	// worth more than a tone we generate ourselves, so let it through and
 	// tell the browser to stop making its own noise over it.
-	if len(early) > 0 && !md.flowing {
+	if _, flowing := md.current(); len(early) > 0 && !flowing {
 		if l.applyAnswer(md, early) {
+			chosen, _ := md.current()
 			l.m.status(l.room, statusMsg{Type: "sip-progress", State: "early-media",
-				Detail: "the network is sending audio", Codec: md.codec.name})
-			l.log.Info("sip: early media from the far end", "codec", md.codec.name)
+				Detail: "the network is sending audio", Codec: chosen.name})
+			l.log.Info("sip: early media from the far end", "codec", chosen.name)
 		}
 	}
 	l.report()
@@ -415,11 +417,12 @@ func (l *line) Answered(c *sip.Call, answer []byte) {
 	if len(answer) > 0 {
 		l.applyAnswer(md, answer)
 	}
-	md.state = "up"
+	md.setState("up")
 	// Now the far end really has picked up, which is what stops the browser's
 	// ringback and starts its timer.
 	md.leg.pushControl(map[string]any{"type": "state", "active": true, "muted": false})
-	l.log.Info("sip: connected", "codec", md.codec.name, "remote", md.remoteString())
+	chosen, _ := md.current()
+	l.log.Info("sip: connected", "codec", chosen.name, "remote", md.remoteString())
 	l.report()
 }
 
@@ -485,7 +488,7 @@ func (l *line) dial(target string) {
 		return
 	}
 	md.call = c
-	md.state = "calling"
+	md.setState("calling")
 	l.attach(md)
 	l.log.Info("sip: dialling", "target", target)
 
@@ -503,7 +506,7 @@ func (l *line) digits(digits string) {
 	if md == nil {
 		return
 	}
-	if md.codec.dtmfPT != 0 {
+	if chosen, _ := md.current(); chosen.dtmfPT != 0 {
 		md.rtp.DTMF(digits)
 		l.log.Info("sip: sent keypad tones", "digits", digits)
 		return
@@ -543,11 +546,14 @@ func (l *line) attach(md *media) {
 func (l *line) fromBrowserControl(md *media, c control) {
 	switch c.Type {
 	case "peer-state":
-		if c.Active && md.call != nil && md.call.Inbound && md.state == "ringing" {
-			md.state = "up"
+		state, codec := md.describe()
+		if c.Active && md.call != nil && md.call.Inbound && state == "ringing" {
+			md.setState("up")
 			md.call.Answer(md.answer)
+			md.mu.Lock()
 			md.flowing = true
-			l.log.Info("sip: the browser picked up", "codec", md.codec.name)
+			md.mu.Unlock()
+			l.log.Info("sip: the browser picked up", "codec", codec)
 			l.report()
 		}
 	case "peer-bye", "peer-leave":
@@ -562,13 +568,20 @@ func (l *line) fromBrowserControl(md *media, c control) {
 // media is one call's audio: the RTP socket, the codec both ends settled on,
 // and the leg that carries it into the room.
 type media struct {
-	line  *line
-	call  *sip.Call
-	rtp   *rtp.Session
-	leg   *leg
-	codec codecChoice
+	line *line
+	call *sip.Call
+	rtp  *rtp.Session
+	leg  *leg
 
-	answer  []byte
+	// answer is built when the offer arrives and read when the browser picks
+	// up. Both happen before the goroutines below start, so it needs no lock.
+	answer []byte
+
+	// What follows is written by the SIP goroutine as the call progresses and
+	// read by the two carrying the audio, so it is behind a lock. The cost is
+	// one uncontended mutex per packet, fifty times a second.
+	mu      sync.Mutex
+	codec   codecChoice
 	state   string // idle, calling, ringing, up
 	flowing bool   // audio has somewhere to go
 
@@ -582,6 +595,35 @@ type media struct {
 
 	sentFirst bool
 	once      sync.Once
+}
+
+// setState records how far the call has got.
+func (md *media) setState(state string) {
+	md.mu.Lock()
+	md.state = state
+	md.mu.Unlock()
+}
+
+// current reports the codec in use and whether there is anywhere to send it.
+func (md *media) current() (codecChoice, bool) {
+	md.mu.Lock()
+	defer md.mu.Unlock()
+	return md.codec, md.flowing
+}
+
+// describe is the pair the settings screen shows.
+func (md *media) describe() (state, codec string) {
+	md.mu.Lock()
+	defer md.mu.Unlock()
+	return md.state, md.codec.name
+}
+
+// agree records the codec the two ends settled on and opens the audio.
+func (md *media) agree(choice codecChoice) {
+	md.mu.Lock()
+	md.codec = choice
+	md.flowing = true
+	md.mu.Unlock()
 }
 
 func (l *line) openMedia(c *sip.Call, choice codecChoice) (*media, error) {
@@ -650,10 +692,9 @@ func (l *line) applyAnswer(md *media, answer []byte) bool {
 			"chosen", offeredNames(stream))
 		return false
 	}
-	md.codec = choice
+	md.agree(choice)
 	md.rtp.SetDTMFPayload(choice.dtmfPT)
 	md.pointAt(session, stream)
-	md.flowing = true
 	// Tell the browser what to speak. Until this arrives it is sending Opus,
 	// which is right for another browser and wrong for a telephone.
 	md.leg.pushControl(map[string]any{"type": "codec", "codec": choice.name})
@@ -684,26 +725,27 @@ func (md *media) remoteString() string {
 
 // fromBrowser takes a packet the browser encoded and puts it on the wire.
 func (md *media) fromBrowser(data []byte) {
-	if len(data) <= 5 || !md.flowing {
+	codec, flowing := md.current()
+	if len(data) <= 5 || !flowing {
 		return
 	}
 	// The browser may still be sending the previous codec for a packet or two
 	// after the far end chose a different one. Those are not translatable, and
 	// a receiver handed the wrong thing makes a far worse noise than a gap.
-	if data[0] != hub.AudioType(md.codec.name) {
+	if data[0] != hub.AudioType(codec.name) {
 		return
 	}
 	payload := data[5:]
 	marker := !md.sentFirst
 	md.sentFirst = true
-	if err := md.rtp.Send(md.codec.pt, marker, md.samples(payload), payload); err != nil {
+	if err := md.rtp.Send(codec.pt, marker, md.samples(codec, payload), payload); err != nil {
 		md.line.log.Debug("sip: could not send audio", "err", err)
 	}
 }
 
 // samples is how far one payload advances the RTP clock.
-func (md *media) samples(payload []byte) uint32 {
-	if md.codec.name != hub.CodecOpus {
+func (md *media) samples(codec codecChoice, payload []byte) uint32 {
+	if codec.name != hub.CodecOpus {
 		// One byte is one sample at 8 kHz, which is the whole of G.711.
 		return uint32(len(payload))
 	}
@@ -717,8 +759,9 @@ func (md *media) samples(payload []byte) uint32 {
 
 // fromNetwork takes a packet off the wire and hands it to the browser.
 func (md *media) fromNetwork(pkt rtp.Packet) {
+	codec, _ := md.current()
 	switch {
-	case md.codec.dtmfPT != 0 && pkt.PayloadType == md.codec.dtmfPT:
+	case codec.dtmfPT != 0 && pkt.PayloadType == codec.dtmfPT:
 		// Somebody at the far end is pressing keys. Nothing here acts on them,
 		// but a call that appears to do nothing is worth a line in the log.
 		if len(pkt.Payload) >= 4 && pkt.Marker {
@@ -728,14 +771,14 @@ func (md *media) fromNetwork(pkt rtp.Packet) {
 	case pkt.PayloadType == comfortNoisePayload:
 		// Silence, described rather than sent. There is nothing to relay.
 		return
-	case pkt.PayloadType != md.codec.pt:
+	case pkt.PayloadType != codec.pt:
 		return
 	}
 	if len(pkt.Payload) == 0 {
 		return
 	}
 	md.leg.push(ws.OpBinary,
-		audioFrame(hub.AudioType(md.codec.name), md.extend(pkt.Sequence), pkt.Payload))
+		audioFrame(hub.AudioType(codec.name), md.extend(pkt.Sequence), pkt.Payload))
 }
 
 // extend widens the far end's 16 bit sequence number into the 32 bit one the
@@ -760,7 +803,9 @@ func (md *media) extend(seq uint16) uint32 {
 
 func (md *media) close() {
 	md.once.Do(func() {
+		md.mu.Lock()
 		md.flowing = false
+		md.mu.Unlock()
 		md.rtp.Close()
 		md.leg.Close(ws.CloseNormal, "call ended")
 	})

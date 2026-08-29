@@ -1541,8 +1541,7 @@ function readSettings() {
   return {
     enabled: $('sip-enabled').checked,
     server: $('sip-server').value.trim(),
-    port: Number.isFinite(port) && port > 0 ? port : (
-      $('sip-transport').value === 'tcp' ? 5060 : 5060),
+    port: Number.isFinite(port) && port > 0 ? port : 5060,
     transport: $('sip-transport').value,
     domain: $('sip-domain').value.trim(),
     user: $('sip-user').value.trim(),

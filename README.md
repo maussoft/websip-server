@@ -5,9 +5,13 @@ URL; you share that URL with the one other party, they open it in a browser,
 and the two of you are the call. The browsers encode Opus with WebCodecs and
 the Go server relays the packets between them.
 
+It is also a telephone. Behind the cog is a SIP account; give it one and the
+server registers with your provider and the calls that arrive ring the page,
+the way a desk phone does. The keypad dials out over the same line.
+
 The server is pure Go: standard library only, no dependencies, no cgo. It never
-decodes audio. It checks that each packet is well formed Opus and hands the
-bytes to the other side untouched.
+decodes audio, not even for a telephone call. It checks that each packet is
+well formed and hands the bytes to the other side untouched.
 
 ## Running it
 
@@ -30,6 +34,11 @@ test you are willing to click through.
 
 Useful flags: `-addr`, `-bitrate`, `-frame-ms`, `-max-rooms`, and `-dev` to
 serve the web assets from disk instead of the copy embedded in the binary.
+
+For the telephone line: `-sip=false` turns it off entirely, `-sip-rtp` sets the
+UDP port range call audio runs on (`40000-40200` by default) and `-sip-host`
+overrides the address advertised to the SIP server, for the cases where it
+cannot be worked out.
 
 `GET /api/stats` reports the live calls and what each party is sending.
 
@@ -96,16 +105,34 @@ checked is how a server ends up forwarding whatever anyone sends.
     internal/ws          the WebSocket protocol, RFC 6455, standard library only
     internal/hub         rooms of two, and the relay
     internal/opus        Opus packet framing, parsed but not decoded
+    internal/sip         registering, ringing and dialling, RFC 3261
+    internal/sdp         session descriptions, enough of RFC 4566 for one stream
+    internal/rtp         the audio of a telephone call, and its keypad tones
+    internal/phone       the glue: a telephone call as a party in a room
     web/                 the page, which is only a boot log
+    web/telephony.js     G.711 and the resampling either side of it
     web/worklets/        capture framing and the jitter buffer
+
+A telephone call joins a room as an ordinary peer whose transport happens to be
+RTP instead of a WebSocket. Everything above that point, the ringing, the
+answering, the relaying, is the code that was already there. That is the whole
+reason a connection is an interface in `internal/hub`.
 
 ## The wire
 
 Control messages are JSON text frames. Audio is binary frames:
 
-    byte  0     message type, always 0x01
+    byte  0     message type, which is also the codec of what follows
     bytes 1-4   sequence number, big endian uint32
-    bytes 5..   the Opus packet
+    bytes 5..   the payload
+
+    0x01  Opus, which is what two browsers speak to each other
+    0x02  G.711 mu-law, 8 kHz
+    0x03  G.711 A-law, 8 kHz
+
+The codec is in the message rather than agreed in advance, so either side can
+change what it sends without a handshake to get out of step with. It only ever
+changes for a telephone call, where the network at the far end chooses.
 
 A room holds at most two parties, so a packet needs no sender id. The sequence
 number exists so each side can see what it lost.
@@ -199,6 +226,68 @@ There is no web API for the earpiece and loudspeaker switch on a phone. That is
 a native routing concept; a browser exposes the devices the system offers and
 nothing more, and on mobile that list is usually empty.
 
+## The telephone line
+
+Behind the cog is a SIP account: the server, the credentials, and whether to
+register. They are kept in this browser's local storage and sent to the server
+over the same socket the call runs on, because the server is the thing that has
+to log in. It holds them in memory, never writes them anywhere and never logs
+them, and gives the account up as soon as the page closes. A line nobody is
+behind should not stay logged in.
+
+A call that arrives becomes the second party in the room, so the page rings, the
+green key answers and the red key hangs up, all of it the code that was already
+there for a call from another browser. The keypad dials out over the same line,
+and once a call is up it sends the tones an IVR asks for.
+
+The line belongs to the browser that set it up. The other party in a room is a
+guest on the call and cannot reconfigure the account or dial with it.
+
+### The codec, and why the server still has none
+
+Two browsers speak Opus and the server passes the packets along without looking
+inside them. A telephone network usually speaks G.711, and WebCodecs does not.
+
+The server does not learn a codec for this. It offers Opus, A-law and mu-law,
+takes whichever the far end picks, and forwards the payload untouched in both
+directions. When the far end chose G.711 it says so, and the browser does the
+companding: a lookup table one way and a dozen shifts the other, which costs the
+page almost nothing and the server nothing at all. Opus is preferred where it is
+on offer, because then nothing anywhere touches the audio, but most providers do
+not have it.
+
+The resampling either side of G.711 is the part that needed care. Dropping five
+samples in six without filtering first folds everything above 4 kHz back down on
+top of the speech, and a filter short enough to be cheap is already several
+decibels down at 3 kHz, which is where the difference between "s" and "f" lives.
+The one in `web/telephony.js` was measured rather than guessed: flat to 3 kHz, a
+decibel down at 3.4, and 63 dB down by 6. `telephony_test.js` checks that, so a
+later tidy-up cannot quietly undo it.
+
+### Transports, and getting through NAT
+
+SIP over UDP is what a hardphone does on a LAN. Providers increasingly want TCP
+and some answer on nothing else, so the settings screen picks. Media is always
+plain RTP over UDP.
+
+RTP goes to wherever the far end's packets came from rather than to the address
+in its session description, which is what carries audio through NAT. The
+signalling learns the address the registrar actually sees from the `received`
+and `rport` it writes into the Via, and puts that in Contact and in the SDP.
+Between them these cover the ordinary case of a server behind a home router. A
+server behind a firewall you control needs the `-sip-rtp` range opened.
+
+### What it is not
+
+There is no TLS and no SRTP, so a provider that insists on encrypted signalling
+or encrypted media will not work. There is no transfer, no hold, no conference
+and no voicemail. It is one account, one line, one call at a time, which is what
+a desk phone is.
+
+Any browser that can open a call URL can ask the server to register somewhere.
+That is the point of the feature, and it is also a thing worth knowing before
+putting it on the public internet: `-sip=false` turns it off.
+
 ## Requirements
 
 WebCodecs, which means Chrome, Edge, or Firefox 130 and later. Go 1.22 for the
@@ -207,6 +296,25 @@ routing patterns.
 ## Tests
 
     go test ./...
+    node telephony_test.js
 
 The tests drive the server with their own WebSocket client rather than the one
 in `internal/ws`, so both ends of the framing get checked against each other.
+The SIP tests do the same: `internal/phone` runs against a small telephone
+system written from the RFC inside the test, rather than against `internal/sip`,
+because a stack tested against itself agrees with itself and proves nothing.
+That is not a hypothetical; it is what caught the phone matching the ACK to a
+2xx by its branch, which is the one ACK that carries a new one.
+
+`node telephony_test.js` checks the browser's G.711 and the filters around it,
+which is the only real signal processing anywhere in this program.
+
+There is also a test that registers with a real provider, skipped unless you
+point it at one:
+
+    SIP_LIVE=1 SIP_SERVER=pbx.example.com SIP_TRANSPORT=tcp \
+    SIP_DOMAIN=example.com SIP_USER=1001 SIP_PASS=secret \
+    go test . -run TestLiveThroughTheWholeStack -v
+
+It goes the whole way the browser does, socket and all. It registers and
+unregisters; it does not place a call.

@@ -132,7 +132,10 @@ func Listen(ip net.IP, low, high int) (*Session, error) {
 		low++
 	}
 	var lastErr error
-	for port := low; port <= high; port += 2 {
+	// A call needs a pair: the even port and the odd one above it. Stopping at
+	// high rather than high-1 would hand out a pair whose second half is
+	// outside the range the operator opened in the firewall.
+	for port := low; port+1 <= high; port += 2 {
 		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: port})
 		if err != nil {
 			lastErr = err
