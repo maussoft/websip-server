@@ -93,6 +93,11 @@ func (l *leg) ReadMessage() (byte, []byte, error) {
 	select {
 	case m := <-l.in:
 		return m.op, m.data, nil
+	default:
+	}
+	select {
+	case m := <-l.in:
+		return m.op, m.data, nil
 	case <-l.closed:
 		// A hung up call is an ordinary end of stream, not a fault, and the
 		// hub logs it as such.

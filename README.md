@@ -321,11 +321,22 @@ through a call placed, a call received, a call refused and the keyboard. Both
 need only node, no framework and no browser.
 
 That last one earns its keep. The failure that prompted it was a call arriving
-after an outgoing one and being turned away, and it took two bugs at once: a
-switch that refuses a number answers before the dial that asked has returned,
-so the line was left holding a call that was already over, and a response whose
-reason phrase is empty, which is legal, was being rejected by the parser and
-never seen at all.
+after an outgoing one and finding a phone that would not ring, and underneath
+it were three separate faults.
+
+The one that actually did it: a call ends by saying so and then closing, and
+the leg read those with a single select over both. Go picks at random when both
+are ready, so the goodbye was dropped about half the time. The page was left
+with only a departure, which for a call that had never connected it correctly
+reads as nobody having arrived yet, so it stayed off hook waiting and a later
+call had nothing to ring.
+
+The other two were found while looking for the first. A switch that refuses a
+number answers before the dial that asked has returned, which left the line
+holding a call that was already over; that one needs the response to arrive
+inside a few microseconds, so it takes a loopback switch to see it. And a
+response whose reason phrase is empty, which RFC 3261 permits, was rejected by
+the parser and never seen at all.
 
 There is also a test that registers with a real provider, skipped unless you
 point it at one:
