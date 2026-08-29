@@ -103,7 +103,7 @@ type Peer struct {
 
 	muted  atomic.Bool
 	active atomic.Bool // the browser has picked up, not merely opened the page
-	first  atomic.Bool // arrived first, and so is the one who may place the call
+	first  atomic.Bool // arrived first, and so holds the line
 
 	rxPackets atomic.Uint64 // packets received from this browser
 	rxBytes   atomic.Uint64
@@ -125,8 +125,9 @@ type echo struct {
 	T    float64 `json:"t"`
 }
 
-// roleMsg tells a party that it now owns the line. Only the party that arrived
-// first may place the call, so this changes when the other one leaves.
+// roleMsg tells a party that it now holds the line. Either party may place the
+// call; the line belongs to whoever arrived first, so this changes when that
+// one leaves.
 type roleMsg struct {
 	Type  string `json:"type"`
 	First bool   `json:"first"`
@@ -371,7 +372,7 @@ func (h *Hub) join(roomID string, p *Peer) (other, stale *Peer, err error) {
 	if len(r.peers) == 1 {
 		other = r.peers[0]
 	}
-	// Whoever finds the room empty owns the line. A party reclaiming its slot
+	// Whoever finds the room empty holds the line. A party reclaiming its slot
 	// keeps whatever role it had.
 	if stale != nil {
 		p.first.Store(stale.first.Load())
@@ -405,7 +406,7 @@ func (h *Hub) leave(p *Peer) {
 	if len(r.peers) == 0 {
 		delete(h.rooms, r.id)
 	}
-	// The last one standing owns the line, whenever it was that they arrived.
+	// The last one standing holds the line, whenever it was that they arrived.
 	promoted := len(r.peers) == 1 && other != nil && !other.first.Load()
 	if promoted {
 		other.first.Store(true)

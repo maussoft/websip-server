@@ -89,7 +89,7 @@ let encoder, decoder, decoderConfig;
 let captureNode, playbackNode, silentSink, sourceNode, streamDest;
 
 let selfId = null, peerId = null, peerActive = false, peerMuted = false;
-let isFirst = false; // arrived first, and so is the one who may place the call
+let isFirst = false; // arrived first, and so holds the line
 let active = false, muted = false, callStart = 0;
 
 let txSeq = 0, txPackets = 0, txBytes = 0;
@@ -177,18 +177,6 @@ function buildVoice(c, voice, dest) {
     running.push(osc);
   }
   return running;
-}
-
-// mayInitiate reports whether this browser is allowed to place the call. Only
-// the party that arrived first owns the line; the second one can answer.
-function mayInitiate() {
-  return isFirst || peerActive;
-}
-
-// alertable reports whether there is something worth ringing about: somebody to
-// call if you own the line, or somebody calling you if you do not.
-function alertable() {
-  return isFirst ? !!peerId : peerActive;
 }
 
 // busyActive reports whether the line is still beeping at the far end's exit.
@@ -411,12 +399,12 @@ function primeRinger() {
 }
 
 function updateRinging() {
-  // Somebody being on the line is reason enough to ring: you can call them
-  // whether or not they have picked up yet. And once you have picked up, you
-  // hear ringback for as long as you are waiting for the other side.
+  // Either party may place the call, so the ring follows the green key rather
+  // than the line: the one who pressed it first is the caller and hears
+  // ringback, and the other one's phone rings until it picks up.
   let want = null;
   if (busyActive()) want = 'busy';
-  else if (state === 'idle' && alertable()) want = 'incoming';
+  else if (state === 'idle' && peerActive) want = 'incoming';
   else if (state === 'live' && !peerActive) want = 'ringback';
 
   if (want === ringWanted) return;
@@ -457,8 +445,7 @@ function updateRinging() {
       return;
     }
     startTone(ringCtx, 'incoming');
-    log('ringer: ' + (peerActive ? 'the other party is calling' :
-        'the other party is on the line, pick up to call them'));
+    log('ringer: the other party is calling');
   });
 }
 
@@ -480,9 +467,8 @@ function render() {
       break;
     case 'idle':
       if (peerActive) { cls = 'ringing'; msg = 'incoming call from: ' + peerId; }
-      else if (!mayInitiate()) msg = 'the other party places the call, waiting for them';
       else if (!peerId) msg = 'press the green key to start the call';
-      else { cls = 'ringing'; msg = 'about to place a call to: ' + peerId; }
+      else msg = 'press the green key to call: ' + peerId;
       break;
     case 'live':
       if (busyActive()) { cls = 'ended'; msg = 'the other party hung up'; }
@@ -504,15 +490,15 @@ function render() {
 
   const live = state === 'live';
   call.className = 'key big ' + (live ? 'hangup' : 'answer') +
-    (state === 'idle' && alertable() ? ' ring' : '');
+    (state === 'idle' && peerActive ? ' ring' : '');
   call.title = live ? 'hang up' : (peerActive ? 'answer' : 'call');
-  // The second party into the room may answer but may not place the call.
-  call.disabled = state === 'boot' || state === 'error' ||
-    (state === 'idle' && !mayInitiate());
+  call.disabled = state === 'boot' || state === 'error';
 
   const role = $('role');
   role.hidden = state === 'boot' || state === 'error';
-  role.textContent = isFirst ? 'your line' : 'answering only';
+  // Who holds the line, which is a fact about the room rather than a
+  // permission: either party may press the green key.
+  role.textContent = isFirst ? 'your line' : 'their line';
   role.classList.toggle('owns', isFirst);
 
   $('mute').disabled = !live;
@@ -940,14 +926,14 @@ function onControl(msg) {
       frameSize = Math.round(audio.sampleRate * audio.frameMs / 1000);
       frameUs = audio.frameMs * 1000;
       ok('net: session ' + selfId + ' room ' + msg.room +
-         (isFirst ? ' (first here, you place the call)' : ' (second here, you answer)'));
+         (isFirst ? ' (first here, you hold the line)' : ' (second here, they hold the line)'));
       log('net: negotiated opus ' + audio.sampleRate + 'Hz ' + audio.channels + 'ch ' +
           audio.frameMs + 'ms ' + audio.bitrate + 'bps');
       break;
     case 'role':
       isFirst = !!msg.first;
-      log('role: ' + (isFirst ? 'you now have the line and may place the call'
-                              : 'the other party has the line'));
+      log('role: ' + (isFirst ? 'you hold the line now'
+                              : 'the other party holds the line'));
       break;
     case 'peer-join':
       peerId = msg.peer;
@@ -1162,7 +1148,7 @@ function stopAudio() {
 
 async function pickUp() {
   $('call').disabled = true;
-  log('call: picking up');
+  log(peerActive ? 'call: answering' : 'call: placing the call');
   try {
     await startAudio();
   } catch (e) {
@@ -1212,10 +1198,6 @@ async function onCallKey() {
       return;
     }
     setState('idle');
-    if (!mayInitiate()) {
-      log('call: the other party has the line now, waiting for them to call');
-      return;
-    }
   }
   await pickUp();
 }

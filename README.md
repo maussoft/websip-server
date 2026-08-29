@@ -140,32 +140,38 @@ Building the audio graph inside the click that picks up is also what keeps the
 autoplay policy out of the way. A page that already holds a microphone stream
 may start audio without asking for a further gesture.
 
-### Who places the call
+### Who calls whom
 
-Whoever opens the call URL first owns the line and is the only one who may
-place the call; the second browser in can answer but its green key stays
-disabled until the first one rings it. The server decides this, because only
-the server knows who arrived first, and it says so in `hello`. If the party
-who owns the line leaves, the one still there is promoted and told with a
-`role` message, so a line is never left with nobody able to use it.
+Either party may place the call. Whoever presses the green key first is the
+caller and hears ringback; the other one's phone rings and its green key
+answers. There is no waiting for permission, so a line is never left with two
+browsers each expecting the other to start.
+
+Holding the line is a separate thing, and it is the browser that opened the URL
+first. The server decides that, because only the server knows who arrived
+first, and it says so in `hello`; if that party leaves, the one still there is
+promoted and told with a `role` message. It is what the badge beside the line
+number reports, and it settles nothing about who calls.
 
 ### Ringing
 
-Opening the call URL is enough to make the other browser ring: somebody being
-on the line is reason enough, whether or not they have picked up. Once you pick
-up you hear ringback for as long as you are waiting for the other side. Both are 425 Hz, the European tone,
-synthesised with an oscillator whose cadence is shaped on the audio clock, so
-there are no sound files to ship. When the other party hangs up on a call that
-was actually connected you get the busy tone, half a second on and half a
-second off, and once it has beeped itself out the call ends rather than going
-back to ringing a line nobody is on. The called party's ring is the hard part. A browser will not let a page nobody
-has touched make a sound, and no API asks for an exemption. There is one door:
-a site holding the microphone permission is trusted to play audio, and a phone
-page holds it as soon as it has placed one call. So the page tries to arm the
-ringer at load and reports which case it is in: armed, or waiting for the
-microphone grant, the site's autoplay permission, or a click. A flashing tab title runs alongside it,
-because it needs no permission at all and a tab that is not on screen may not
-be heard even when the page is allowed to ring.
+The other browser rings once you have picked up and it has not, which is what
+makes you the caller and it the called party. Meanwhile you hear ringback for
+as long as you are waiting for the other side, whether it is on the line yet
+or not. Both are 425 Hz, the European tone, synthesised with an oscillator
+whose cadence is shaped on the audio clock, so there are no sound files to
+ship. When the other party hangs up on a call that was actually connected you
+get the busy tone, half a second on and half a second off, and once it has
+beeped itself out the call ends rather than going back to ringing a line
+nobody is on. The called party's ring is the hard part. A browser will not let
+a page nobody has touched make a sound, and no API asks for an exemption.
+There is one door: a site holding the microphone permission is trusted to play
+audio, and a phone page holds it as soon as it has placed one call. So the
+page tries to arm the ringer at load and reports which case it is in: armed,
+or waiting for the microphone grant, the site's autoplay permission, or a
+click. A flashing tab title runs alongside it, because it needs no permission
+at all and a tab that is not on screen may not be heard even when the page is
+allowed to ring.
 
 ### About latency
 
