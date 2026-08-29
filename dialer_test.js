@@ -181,9 +181,11 @@ const HELLO = {
   audio: { sampleRate: 48000, channels: 1, frameMs: 20, bitrate: 24000 },
 };
 
-// configure fills in an account, the way a person would behind the cog.
+// configure fills in an account, the way a person would behind the cog. The
+// register box is ticked in the page, so tick it here too.
 function configure() {
   els['sip-enabled'].checked = true;
+  els['sip-register'].checked = true;
   els['sip-server'].value = 'pbx.test';
   els['sip-port'].value = '5060';
   els['sip-user'].value = '1001';
@@ -215,6 +217,13 @@ async function dial(digits) {
         !!localStorage.getItem('websocket-audio-server.sip'), 'stored');
   check('the line badge appears', els['line-chip'].hidden === false, 'shown');
   check('the account goes to the server', !!lastSent('sip-configure'), 'sent');
+  check('the pad stays dead until the line is up', els['keypad-key'].disabled === true,
+        els['keypad-key'].title);
+
+  deliver({ type: 'sip-status', state: 'registered', account: '1001@pbx.test' });
+  await sleep(20);
+  check('and comes alive once the line registers', els['keypad-key'].disabled === false,
+        els['keypad-key'].title);
 
   // ---- a call that connects, and is ended from here --------------------
   await dial('123');

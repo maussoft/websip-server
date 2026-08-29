@@ -541,6 +541,15 @@ function render() {
   $('mute').disabled = !live;
   $('mute').classList.toggle('on', muted);
   $('keypad-title').textContent = live ? 'keypad' : 'dial';
+
+  // The pad dials numbers and sends tones, and both of those need a
+  // telephone line. Without one there is nowhere for a digit to go, so the
+  // key is dead and an open pad closes itself.
+  const dialable = lineActive();
+  $('keypad-key').disabled = !dialable;
+  $('keypad-key').title = dialable ? 'keypad' : 'no telephone line';
+  if (!dialable) $('keypad').hidden = true;
+
   renderLine();
   $('speaker').disabled = !live || !outputApi;
   if (!live) $('devices').hidden = true;
@@ -1070,7 +1079,7 @@ function onControl(msg) {
       log('line: ' + msg.state + (msg.detail ? ' \u2014 ' + msg.detail : '') +
           (msg.account ? ' [' + msg.account + ']' : ''),
           msg.state === 'failed' ? 'err' : msg.state === 'registered' ? 'ok' : null);
-      renderLine();
+      render();
       break;
     case 'sip-progress':
       // The network is playing its own ringback, or an announcement saying
@@ -1477,6 +1486,15 @@ function peerLabel() {
   return callerName || callerNumber || peerId || 'nobody';
 }
 
+// lineActive reports whether the telephone line can actually carry a call.
+// A line that was told not to register never reaches "registered": it settles
+// on "off" once the transport is up, and that is as ready as it gets.
+function lineActive() {
+  if (!sipSettings.enabled) return false;
+  const s = (sipStatus && sipStatus.state) || '';
+  return s === 'registered' || (!sipSettings.register && s === 'off');
+}
+
 // renderLine draws the badge that says where the line stands, which is the
 // only part of the telephone that is worth screen space when it is idle.
 function renderLine() {
@@ -1658,6 +1676,7 @@ function paintDial() {
 }
 
 function openKeypad() {
+  if (!lineActive()) return;
   $('settings').hidden = true;
   $('keypad').hidden = false;
   paintDial();
@@ -1754,6 +1773,7 @@ function wireControls() {
     // working the moment you touched the keypad button with the mouse.
     if (/^[0-9*#+]$/.test(e.key)) {
       if (!$('settings').hidden) return;
+      if (!lineActive()) return;
       if (state !== 'live') openKeypad();
       pressKey(e.key);
       e.preventDefault();
