@@ -364,15 +364,20 @@
   /* On a handheld, and in an installed app, the dialer is the whole screen
      rather than a card floating on one. */
   @media (max-width: 520px), (display-mode: standalone) {
+    /* The dialer is the screen, and the screen does not scroll. */
+    html, body { height: 100%; overflow: hidden; }
     body {
       padding: 0;
       display: block;
-      /* Dynamic units, so the collapsing browser bar does not cut the page. */
-      min-height: 100dvh;
     }
     .phone {
       max-width: none;
-      min-height: 100dvh;
+      /* A definite height, not a minimum: the children can only share out
+         space that the container actually has. With min-height the card grew
+         to fit the log instead of the log scrolling inside the card. */
+      height: 100vh;  /* for browsers without dynamic viewport units */
+      height: 100dvh;
+      overflow: hidden;
       border: 0;
       border-radius: 0;
       box-shadow: none;
@@ -384,8 +389,10 @@
                calc(16px + env(safe-area-inset-left));
     }
     .line-id { font-size: 24px; }
-    /* The console takes whatever room is left over. */
-    .console { flex: 1; height: auto; min-height: 90px; }
+    /* The console takes whatever room is left over, and no more. A flex child
+       refuses to shrink below its own content until min-height says it may,
+       which is what lets it scroll rather than grow. */
+    .console { flex: 1 1 0; height: auto; min-height: 0; }
     .keys { gap: 30px; margin-top: 20px; }
     .key { width: 60px; height: 60px; }
     .key svg { width: 25px; height: 25px; }

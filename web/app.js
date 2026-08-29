@@ -38,6 +38,10 @@ function stamp() {
   return '[' + t.toFixed(3).padStart(8, ' ') + ']';
 }
 
+// Long calls print thousands of lines, and a log nobody will scroll back that
+// far into is not worth the memory.
+const LOG_LINES = 400;
+
 function log(msg, cls, href) {
   // Follow the tail only when the reader is already there, so scrolling back
   // through the log is not yanked away on the next line.
@@ -58,6 +62,7 @@ function log(msg, cls, href) {
     line.append(a);
   }
   logEl.append(line);
+  while (logEl.childElementCount > LOG_LINES) logEl.removeChild(logEl.firstChild);
   if (atTail) logEl.scrollTop = logEl.scrollHeight;
 }
 
