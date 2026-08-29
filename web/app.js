@@ -1093,6 +1093,10 @@ function scheduleReconnect() {
       resetDecoder();
       sendState();
       ok('net: reconnected');
+      // Coming back from a dropped connection puts the phone on the line
+      // again, which means it is waiting for a call rather than finished.
+      if (state === 'ended') setState('idle');
+      else render();
     } catch (e) {
       reconnectDelay = Math.min(reconnectDelay * 2, 10000);
       scheduleReconnect();
@@ -1218,8 +1222,15 @@ function hangUp(tell = true) {
   sendState();
   stopAudio();
   peerActive = false;
-  // Back to waiting, unless the connection itself is what went away.
-  setState(sock && sock.readyState === WebSocket.OPEN ? 'idle' : 'ended');
+  if (sock && sock.readyState === WebSocket.OPEN) {
+    setState('idle'); // back to waiting, still reachable
+    return;
+  }
+  // The connection itself is what went away. Climb back onto the line rather
+  // than sitting there waiting to be told to: a phone that has hung up should
+  // become reachable again without anybody touching it.
+  setState('ended');
+  if (!stopped) scheduleReconnect();
 }
 
 async function onCallKey() {

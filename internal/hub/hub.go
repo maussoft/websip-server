@@ -3,7 +3,12 @@
 // A room is created when the first browser opens its URL and destroyed when the
 // last one leaves. A room holds at most two peers, so "routing" is simply
 // handing each packet to the other side. The server never decodes audio; it
-// validates the Opus framing and relays the bytes untouched.
+// checks the framing and relays the bytes untouched.
+//
+// One of the two parties need not be a browser. A telephone call arriving over
+// SIP joins a room as an ordinary peer whose transport happens to be RTP, and
+// everything above that point, the ringing, the answering, the relaying, is
+// unchanged. That is the whole reason the connection is an interface.
 package hub
 
 import (
@@ -12,7 +17,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,18 +30,81 @@ import (
 
 // Binary message layout, identical in both directions:
 //
-//	byte  0    message type, always msgAudio
+//	byte  0    message type, which is also the codec of what follows
 //	bytes 1-4  sequence number, big endian uint32
-//	bytes 5..  the raw Opus packet
+//	bytes 5..  the audio payload
 //
 // There is only ever one other party in a room, so no sender id is needed.
+//
+// Opus is what two browsers speak to each other. The two G.711 types exist
+// because a telephone network often speaks nothing else, and putting the codec
+// in the first byte means either side can change what it sends without a
+// handshake to get out of step with.
 const (
-	msgAudio  = 0x01
+	msgOpus   = 0x01
+	msgPCMU   = 0x02
+	msgPCMA   = 0x03
 	headerLen = 5
 )
 
-// ErrRoomFull is returned when a third browser opens a call URL.
+// Codec names as they travel in control messages and appear in the stats.
+const (
+	CodecOpus = "opus"
+	CodecPCMU = "pcmu"
+	CodecPCMA = "pcma"
+)
+
+// AudioType returns the binary message type that carries a codec.
+func AudioType(codec string) byte {
+	switch codec {
+	case CodecPCMU:
+		return msgPCMU
+	case CodecPCMA:
+		return msgPCMA
+	}
+	return msgOpus
+}
+
+// G.711 is one byte per sample at 8 kHz, so a packet's length is its duration.
+// Nothing else about it can be checked: every byte is a valid sample. These
+// bounds are the range of packet durations any telephone actually sends.
+const (
+	g711BytesPerMs = 8
+	g711MinMs      = 5
+	g711MaxMs      = 120
+)
+
+// ErrRoomFull is returned when a third party joins a call.
 var ErrRoomFull = errors.New("hub: room already has two parties")
+
+// Conn is one party's transport. A browser's is a WebSocket; a telephone
+// call's is the SIP leg, which presents itself the same way so that the rest
+// of this package cannot tell the difference.
+type Conn interface {
+	ReadMessage() (byte, []byte, error)
+	WriteMessage(opcode byte, payload []byte) error
+	Ping() error
+	Close(code uint16, reason string) error
+	RemoteAddr() net.Addr
+}
+
+// Lines is the outside world a room can be plugged into: an account on a
+// telephone system somewhere else, and the calls that arrive over it.
+//
+// The hub knows nothing about SIP. It forwards the browser's requests and is
+// told, through ServeLine, when a call has turned up.
+type Lines interface {
+	// Configure sets up, changes or tears down the account this room's line
+	// registers with. The settings are the browser's own JSON, passed through.
+	Configure(room, owner string, settings []byte)
+	// Dial places a call from the room's line.
+	Dial(room, owner, target string)
+	// Digits sends keypad tones during a call.
+	Digits(room, owner, digits string)
+	// Release is called once a room has no browser left in it, so the line can
+	// be unregistered and anything on it ended.
+	Release(room string)
+}
 
 // AudioConfig is the encoding the server asks both browsers to use, so the two
 // sides always agree without negotiating.
@@ -58,8 +128,9 @@ type Config struct {
 // participants and a handful of events per second, so there is nothing to gain
 // from finer locking.
 type Hub struct {
-	cfg Config
-	log *slog.Logger
+	cfg   Config
+	log   *slog.Logger
+	lines atomic.Pointer[Lines]
 
 	mu    sync.Mutex
 	rooms map[string]*room
@@ -87,35 +158,73 @@ func New(cfg Config) *Hub {
 	return &Hub{cfg: cfg, log: cfg.Logger, rooms: map[string]*room{}}
 }
 
+// SetLines connects the hub to whatever places and receives telephone calls.
+// It is set once at startup and may be left unset, which turns the feature off
+// without any other part of the server knowing about it.
+func (h *Hub) SetLines(l Lines) { h.lines.Store(&l) }
+
+func (h *Hub) linesOrNil() Lines {
+	if p := h.lines.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// Audio reports the encoding both browsers were told to use.
+func (h *Hub) Audio() AudioConfig { return h.cfg.Audio }
+
 type outMsg struct {
 	op   byte
 	data []byte
 }
 
-// Peer is one browser in a call.
+// Kind distinguishes the two sorts of party a room can hold.
+type Kind int
+
+const (
+	// Browser is a person with a microphone.
+	Browser Kind = iota
+	// Line is a telephone call arriving or placed over SIP. A room may hold
+	// one, and it exists only for as long as a browser is there to talk to.
+	Line
+)
+
+// Peer is one party in a call.
 type Peer struct {
 	id    string
 	token string // stable across reconnects, so a returning party is recognised
+	kind  Kind
 	room  *room
-	conn  *ws.Conn
+	conn  Conn
 	out   chan outMsg
 	done  chan struct{}
 
 	muted  atomic.Bool
-	active atomic.Bool // the browser has picked up, not merely opened the page
+	active atomic.Bool // has picked up, not merely opened the page
 	first  atomic.Bool // arrived first, and so holds the line
 
-	rxPackets atomic.Uint64 // packets received from this browser
+	rxPackets atomic.Uint64 // packets received from this party
 	rxBytes   atomic.Uint64
-	invalid   atomic.Uint64 // packets rejected by the Opus parser
+	invalid   atomic.Uint64 // packets rejected by the framing check
 	dropped   atomic.Uint64 // packets discarded because the peer was too slow
 
-	mu   sync.Mutex
-	last opus.Packet // most recent well formed packet, for reporting
+	mu    sync.Mutex
+	last  opus.Packet // most recent well formed Opus packet, for reporting
+	codec string      // what this party is sending, once it has said
 }
 
 // ID returns the peer's short identifier.
 func (p *Peer) ID() string { return p.id }
+
+// owner names the browser a line belongs to. The token survives a reconnect
+// and the peer id does not, which matters because the credentials were handed
+// over by a particular browser and nobody else may use them.
+func (p *Peer) owner() string {
+	if p.token != "" {
+		return p.token
+	}
+	return p.id
+}
 
 // echo carries a round trip probe between the two parties. The timestamp is
 // the originator's own clock, handed back untouched, so neither side needs the
@@ -182,10 +291,21 @@ func newPeerID() string {
 // The token identifies the browser rather than the connection, so a party that
 // changed network can take its own slot back instead of being turned away by
 // the corpse of its previous connection.
-func (h *Hub) Serve(roomID, token string, conn *ws.Conn) {
+func (h *Hub) Serve(roomID, token string, conn Conn) {
+	h.serve(roomID, token, Browser, conn)
+}
+
+// ServeLine runs a telephone call as the room's second party. It blocks for as
+// long as the call lasts.
+func (h *Hub) ServeLine(roomID string, conn Conn) {
+	h.serve(roomID, "", Line, conn)
+}
+
+func (h *Hub) serve(roomID, token string, kind Kind, conn Conn) {
 	p := &Peer{
 		id:    newPeerID(),
 		token: token,
+		kind:  kind,
 		conn:  conn,
 		out:   make(chan outMsg, h.cfg.SendQueue),
 		done:  make(chan struct{}),
@@ -237,13 +357,30 @@ func (h *Hub) Serve(roomID, token string, conn *ws.Conn) {
 		}{"peer-join", p.id})
 		// The newcomer needs the state the other side already announced.
 		p.sendControl(peerState{"peer-state", other.muted.Load(), other.active.Load()})
+		if codec := other.currentCodec(); codec != "" {
+			p.sendControl(codecMsg{"peer-codec", codec})
+		}
 	}
 
-	h.log.Info("joined", "room", roomID, "peer", p.id, "addr", conn.RemoteAddr().String())
+	h.log.Info("joined", "room", roomID, "peer", p.id, "kind", kind.String(),
+		"addr", conn.RemoteAddr().String())
 	h.readLoop(p)
 	h.log.Info("left", "room", roomID, "peer", p.id,
 		"rx_packets", p.rxPackets.Load(), "rx_bytes", p.rxBytes.Load(),
 		"invalid", p.invalid.Load(), "dropped", p.dropped.Load())
+}
+
+func (k Kind) String() string {
+	if k == Line {
+		return "line"
+	}
+	return "browser"
+}
+
+func (p *Peer) currentCodec() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.codec
 }
 
 func (p *Peer) writeLoop(ping time.Duration) {
@@ -272,7 +409,7 @@ func (h *Hub) readLoop(p *Peer) {
 	for {
 		op, data, err := p.conn.ReadMessage()
 		if err != nil {
-			if !ws.IsClean(err) {
+			if !ws.IsClean(err) && !errors.Is(err, io.EOF) {
 				h.log.Info("connection ended", "peer", p.id, "err", err)
 			}
 			return
@@ -286,21 +423,49 @@ func (h *Hub) readLoop(p *Peer) {
 	}
 }
 
-// relayAudio validates the framing and hands the bytes to the other party.
+// relayAudio checks the framing and hands the bytes to the other party.
 func (h *Hub) relayAudio(p *Peer, data []byte) {
-	if len(data) <= headerLen || data[0] != msgAudio {
+	if len(data) <= headerLen {
 		p.invalid.Add(1)
 		return
 	}
-	pkt, err := opus.Parse(data[headerLen:])
-	if err != nil {
+	var pkt opus.Packet
+	codec := CodecOpus
+	switch data[0] {
+	case msgOpus:
+		var err error
+		pkt, err = opus.Parse(data[headerLen:])
+		if err != nil {
+			p.invalid.Add(1)
+			return
+		}
+	case msgPCMU, msgPCMA:
+		// A companded sample carries no structure to check, so the length is
+		// the only thing that can be wrong: it has to be a whole number of
+		// milliseconds, and a plausible number of them.
+		n := len(data) - headerLen
+		if n%g711BytesPerMs != 0 {
+			p.invalid.Add(1)
+			return
+		}
+		if ms := n / g711BytesPerMs; ms < g711MinMs || ms > g711MaxMs {
+			p.invalid.Add(1)
+			return
+		}
+		codec = CodecPCMU
+		if data[0] == msgPCMA {
+			codec = CodecPCMA
+		}
+	default:
 		p.invalid.Add(1)
 		return
 	}
+
 	p.rxPackets.Add(1)
 	p.rxBytes.Add(uint64(len(data)))
 	p.mu.Lock()
 	p.last = pkt
+	p.codec = codec
 	p.mu.Unlock()
 
 	if other := h.other(p); other != nil {
@@ -308,14 +473,35 @@ func (h *Hub) relayAudio(p *Peer, data []byte) {
 	}
 }
 
-// handleControl accepts the small set of messages a browser may send and
+// codecMsg tells a party what the other one is sending, so it can send the
+// same thing back. Two browsers never need it; a telephone call does, because
+// the network at the far end chose the codec and not us.
+type codecMsg struct {
+	Type  string `json:"type"`
+	Codec string `json:"codec"`
+}
+
+// infoMsg carries the caller id of a telephone call to the browser.
+type infoMsg struct {
+	Type   string `json:"type"`
+	Number string `json:"number,omitempty"`
+	Name   string `json:"name,omitempty"`
+}
+
+// handleControl accepts the small set of messages a party may send and
 // forwards the ones the other side cares about.
 func (h *Hub) handleControl(p *Peer, data []byte) {
 	var msg struct {
-		Type   string  `json:"type"`
-		Muted  bool    `json:"muted"`
-		Active bool    `json:"active"`
-		T      float64 `json:"t"`
+		Type   string          `json:"type"`
+		Muted  bool            `json:"muted"`
+		Active bool            `json:"active"`
+		T      float64         `json:"t"`
+		Codec  string          `json:"codec"`
+		Number string          `json:"number"`
+		Name   string          `json:"name"`
+		Target string          `json:"target"`
+		Digits string          `json:"digits"`
+		SIP    json.RawMessage `json:"sip"`
 	}
 	if err := json.Unmarshal(data, &msg); err != nil {
 		return
@@ -327,6 +513,26 @@ func (h *Hub) handleControl(p *Peer, data []byte) {
 		if other := h.other(p); other != nil {
 			other.sendControl(peerState{"peer-state", msg.Muted, msg.Active})
 		}
+	case "bye":
+		// Putting the handset down, which is not the same as leaving: the
+		// party is still on its line and can be rung again.
+		p.active.Store(false)
+		if other := h.other(p); other != nil {
+			other.sendControl(struct {
+				Type string `json:"type"`
+			}{"peer-bye"})
+		}
+	case "codec":
+		p.mu.Lock()
+		p.codec = msg.Codec
+		p.mu.Unlock()
+		if other := h.other(p); other != nil {
+			other.sendControl(codecMsg{"peer-codec", msg.Codec})
+		}
+	case "info":
+		if other := h.other(p); other != nil {
+			other.sendControl(infoMsg{"peer-info", msg.Number, msg.Name})
+		}
 	case "echo":
 		if other := h.other(p); other != nil {
 			other.sendControl(echo{"peer-echo", msg.T})
@@ -335,7 +541,65 @@ func (h *Hub) handleControl(p *Peer, data []byte) {
 		if other := h.other(p); other != nil {
 			other.sendControl(echo{"peer-echo-reply", msg.T})
 		}
+
+	// The telephone line. These are requests to the server rather than
+	// messages for the other party, and only a browser may make them.
+	case "sip-configure":
+		if l := h.linesOrNil(); l != nil && p.kind == Browser {
+			l.Configure(p.roomID(), p.owner(), msg.SIP)
+		}
+	case "sip-dial":
+		if l := h.linesOrNil(); l != nil && p.kind == Browser {
+			l.Dial(p.roomID(), p.owner(), msg.Target)
+		}
+	case "sip-digits":
+		if l := h.linesOrNil(); l != nil && p.kind == Browser {
+			l.Digits(p.roomID(), p.owner(), msg.Digits)
+		}
 	}
+}
+
+// roomID reports which room a peer is in, or "" once it has left.
+func (p *Peer) roomID() string {
+	if r := p.room; r != nil {
+		return r.id
+	}
+	return ""
+}
+
+// Notify sends a control message to every browser in a room. It is how the
+// telephone line reports what it is doing without being a party to the call.
+func (h *Hub) Notify(roomID string, v any) {
+	h.mu.Lock()
+	r := h.rooms[roomID]
+	var browsers []*Peer
+	if r != nil {
+		for _, p := range r.peers {
+			if p.kind == Browser {
+				browsers = append(browsers, p)
+			}
+		}
+	}
+	h.mu.Unlock()
+	for _, p := range browsers {
+		p.sendControl(v)
+	}
+}
+
+// HasBrowser reports whether anybody is still there to talk to.
+func (h *Hub) HasBrowser(roomID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.rooms[roomID]
+	if r == nil {
+		return false
+	}
+	for _, p := range r.peers {
+		if p.kind == Browser {
+			return true
+		}
+	}
+	return false
 }
 
 // join adds p to a room, creating it if needed. It returns the party already
@@ -345,6 +609,11 @@ func (h *Hub) join(roomID string, p *Peer) (other, stale *Peer, err error) {
 	defer h.mu.Unlock()
 	r := h.rooms[roomID]
 	if r == nil {
+		// A telephone call cannot conjure a room into being: there would be
+		// nobody in it to ring.
+		if p.kind == Line {
+			return nil, nil, ErrRoomFull
+		}
 		if h.cfg.MaxRooms > 0 && len(h.rooms) >= h.cfg.MaxRooms {
 			return nil, nil, ErrRoomFull
 		}
@@ -373,10 +642,13 @@ func (h *Hub) join(roomID string, p *Peer) (other, stale *Peer, err error) {
 		other = r.peers[0]
 	}
 	// Whoever finds the room empty holds the line. A party reclaiming its slot
-	// keeps whatever role it had.
-	if stale != nil {
+	// keeps whatever role it had, and a telephone call never holds it.
+	switch {
+	case stale != nil:
 		p.first.Store(stale.first.Load())
-	} else {
+	case p.kind == Line:
+		p.first.Store(false)
+	default:
 		p.first.Store(len(r.peers) == 0)
 	}
 	r.peers = append(r.peers, p)
@@ -403,23 +675,47 @@ func (h *Hub) leave(p *Peer) {
 	}
 	r.peers = kept
 	p.room = nil
+
+	// A telephone call exists to be talked to. With the last browser gone
+	// there is nobody on this end of it, so it goes too, and the account it
+	// arrived on stops being this room's problem.
+	var orphaned []*Peer
+	browsers := 0
+	for _, q := range r.peers {
+		if q.kind == Browser {
+			browsers++
+		}
+	}
+	if browsers == 0 {
+		orphaned = append(orphaned, r.peers...)
+	}
+
 	if len(r.peers) == 0 {
 		delete(h.rooms, r.id)
 	}
 	// The last one standing holds the line, whenever it was that they arrived.
-	promoted := len(r.peers) == 1 && other != nil && !other.first.Load()
+	promoted := len(r.peers) == 1 && other != nil && other.kind == Browser && !other.first.Load()
 	if promoted {
 		other.first.Store(true)
 	}
+	roomID := r.id
 	h.mu.Unlock()
 
-	if other != nil {
+	if other != nil && len(orphaned) == 0 {
 		other.sendControl(struct {
 			Type string `json:"type"`
 			Peer string `json:"peer"`
 		}{"peer-leave", p.id})
 		if promoted {
 			other.sendControl(roleMsg{"role", true})
+		}
+	}
+	for _, q := range orphaned {
+		_ = q.conn.Close(ws.CloseGoingAway, "nobody left to talk to")
+	}
+	if p.kind == Browser && browsers == 0 {
+		if l := h.linesOrNil(); l != nil {
+			l.Release(roomID)
 		}
 	}
 }
@@ -443,9 +739,11 @@ func (h *Hub) other(p *Peer) *Peer {
 // PeerStats is a point in time view of one party for the stats endpoint.
 type PeerStats struct {
 	ID       string `json:"id"`
+	Kind     string `json:"kind"`
 	Muted    bool   `json:"muted"`
 	Active   bool   `json:"active"`
 	First    bool   `json:"first"`
+	Codec    string `json:"codec,omitempty"`
 	Packets  uint64 `json:"packets"`
 	Bytes    uint64 `json:"bytes"`
 	Invalid  uint64 `json:"invalid"`
@@ -470,12 +768,15 @@ func (h *Hub) Snapshot() []RoomStats {
 		for _, p := range r.peers {
 			p.mu.Lock()
 			last := p.last
+			codec := p.codec
 			p.mu.Unlock()
 			ps := PeerStats{
 				ID:      p.id,
+				Kind:    p.kind.String(),
 				Muted:   p.muted.Load(),
 				Active:  p.active.Load(),
 				First:   p.first.Load(),
+				Codec:   codec,
 				Packets: p.rxPackets.Load(),
 				Bytes:   p.rxBytes.Load(),
 				Invalid: p.invalid.Load(),
