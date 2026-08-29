@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,12 @@ type testPBX struct {
 	realm string
 	user  string
 	pass  string
+
+	// refuse makes every INVITE fail with this status instead of being
+	// answered, which is what a wrong number or a busy extension does.
+	refuse int
+	// hangupAfter ends a call from this end once it is up.
+	hangupAfter time.Duration
 
 	mu         sync.Mutex
 	contact    string       // where the phone said it can be reached
@@ -164,11 +171,17 @@ func (p *testPBX) onRequest(m sipMsg, from *net.UDPAddr) {
 		p.contactUDP = from
 		p.mu.Unlock()
 		p.reply(m, from, "100 Trying", "", "")
-		p.reply(m, from, "180 Ringing", "Contact: <sip:pbx@"+p.addr()+">\r\n", "")
 		select {
 		case p.invited <- m.header:
 		default:
 		}
+		if p.refuse != 0 {
+			// Straight to a final response, with no ringing in between: the
+			// switch already knows this call is not happening.
+			p.reply(m, from, strconv.Itoa(p.refuse)+" "+http.StatusText(p.refuse), "", "")
+			return
+		}
+		p.reply(m, from, "180 Ringing", "Contact: <sip:pbx@"+p.addr()+">\r\n", "")
 		go func() {
 			time.Sleep(150 * time.Millisecond)
 			p.startRTPTo(m.body)
@@ -298,6 +311,24 @@ func (p *testPBX) ring(callID, fromNumber string) {
 		"Content-Type: application/sdp\r\n" +
 		"Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
 	p.conn.WriteToUDP([]byte(invite), to)
+}
+
+// bye ends a call from the switch's side, which is the other way a call ends.
+func (p *testPBX) bye(callID, contact string) {
+	p.mu.Lock()
+	to := p.contactUDP
+	p.mu.Unlock()
+	if to == nil {
+		return
+	}
+	req := "BYE " + contact + " SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP " + p.addr() + ";branch=z9hG4bKbye" + callID + "\r\n" +
+		"Max-Forwards: 70\r\n" +
+		"From: <sip:pbx@" + p.realm + ">;tag=pbxcaller\r\n" +
+		"To: <" + contact + ">;tag=whatever\r\n" +
+		"Call-ID: " + callID + "\r\n" +
+		"CSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
+	p.conn.WriteToUDP([]byte(req), to)
 }
 
 // ---- the audio --------------------------------------------------------------

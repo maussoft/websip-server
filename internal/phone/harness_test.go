@@ -87,6 +87,41 @@ func (b *fakeBrowser) Close(uint16, string) error {
 }
 func (b *fakeBrowser) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
 
+// mark notes how much has been said already, so a later wait can ignore it.
+// Without it a test that runs two calls matches the first call's messages
+// again and passes without ever looking at the second.
+func (b *fakeBrowser) mark() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.control)
+}
+
+// awaitFrom is await, starting from a mark rather than from the beginning.
+func (b *fakeBrowser) awaitFrom(t *testing.T, from int, typ string, want func(map[string]any) bool, d time.Duration) map[string]any {
+	t.Helper()
+	deadline := time.After(d)
+	seen := from
+	for {
+		b.mu.Lock()
+		msgs := b.control[seen:]
+		seen = len(b.control)
+		b.mu.Unlock()
+		for _, m := range msgs {
+			if m["type"] == typ && (want == nil || want(m)) {
+				return m
+			}
+		}
+		select {
+		case <-b.wake:
+		case <-time.After(50 * time.Millisecond):
+		case <-deadline:
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			t.Fatalf("no %q within %v after the mark; saw %v", typ, d, b.control[from:])
+		}
+	}
+}
+
 // await waits for a control message of the given type that satisfies want.
 func (b *fakeBrowser) await(t *testing.T, typ string, want func(map[string]any) bool, d time.Duration) map[string]any {
 	t.Helper()

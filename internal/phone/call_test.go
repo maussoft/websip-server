@@ -237,3 +237,120 @@ func index(h, n string) int {
 	}
 	return -1
 }
+
+// TestAnIncomingCallIsAcceptedAfterAnOutgoingOne is the sequence a person
+// actually performs: make a call, hang up, then be called back. Everything the
+// first call touched has to be given up cleanly or the second one is refused.
+func TestAnIncomingCallIsAcceptedAfterAnOutgoingOne(t *testing.T) {
+	bn := newBench(t, "again-room", 41300)
+
+	// One outgoing call, answered and then ended from this end.
+	bn.b.say(map[string]any{"type": "state", "active": true, "muted": false})
+	bn.b.say(map[string]any{"type": "sip-dial", "target": "0201234567"})
+	select {
+	case <-bn.pbx.invited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no INVITE reached the pbx")
+	}
+	bn.b.await(t, "peer-state", func(m map[string]any) bool { return m["active"] == true },
+		5*time.Second)
+
+	bn.b.say(map[string]any{"type": "bye"})
+	select {
+	case <-bn.pbx.byes:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hanging up did not send a BYE")
+	}
+	// The browser is back on hook but still on its line.
+	bn.b.await(t, "peer-leave", nil, 5*time.Second)
+	bn.b.say(map[string]any{"type": "state", "active": false, "muted": false})
+	time.Sleep(300 * time.Millisecond)
+
+	// Now somebody calls in.
+	mark := bn.b.mark()
+	bn.pbx.ring("call-after-outgoing", "0612345678")
+
+	bn.b.awaitFrom(t, mark, "peer-join", nil, 5*time.Second)
+	info := bn.b.awaitFrom(t, mark, "peer-info", nil, 5*time.Second)
+	if info["number"] != "0612345678" {
+		t.Errorf("caller id: %v", info["number"])
+	}
+	bn.b.awaitFrom(t, mark, "peer-state", func(m map[string]any) bool {
+		return m["active"] == true
+	}, 5*time.Second)
+
+	// And it can be answered and carries audio, like any other.
+	before, _, _ := bn.b.counts()
+	bn.b.say(map[string]any{"type": "state", "active": true, "muted": false})
+	stop := make(chan struct{})
+	bn.sendSilence(hub.CodecPCMA, stop)
+	time.Sleep(1500 * time.Millisecond)
+	close(stop)
+
+	packets, _, _ := bn.b.counts()
+	if got := packets - before; got < 40 {
+		t.Fatalf("the second call carried only %d packets", got)
+	} else {
+		t.Logf("the call back carried %d packets", got)
+	}
+}
+
+// TestTheLineIsFreeAgainAfterACallThatWasRefused is the case that breaks a
+// phone quietly: a call that fails before it ever rings. If the line does not
+// let go of it, nothing can get in afterwards and there is nothing on screen
+// to say why.
+func TestTheLineIsFreeAgainAfterACallThatWasRefused(t *testing.T) {
+	bn := newBench(t, "refused-room", 41400)
+	bn.pbx.refuse = 486 // busy here, arriving immediately
+
+	bn.b.say(map[string]any{"type": "state", "active": true, "muted": false})
+	bn.b.say(map[string]any{"type": "sip-dial", "target": "0201234567"})
+	select {
+	case <-bn.pbx.invited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no INVITE reached the pbx")
+	}
+	bn.b.await(t, "sip-ended", nil, 5*time.Second)
+	time.Sleep(300 * time.Millisecond)
+
+	// The line must be free. Somebody calls in.
+	bn.pbx.refuse = 0
+	mark := bn.b.mark()
+	bn.pbx.ring("call-after-refusal", "0612345678")
+	bn.b.awaitFrom(t, mark, "peer-join", nil, 5*time.Second)
+	bn.b.awaitFrom(t, mark, "peer-state", func(m map[string]any) bool {
+		return m["active"] == true
+	}, 5*time.Second)
+}
+
+// TestTheLineIsFreeAgainAfterTheFarEndHangsUp is the same question for the
+// ordinary ending, where the other party puts the phone down first.
+func TestTheLineIsFreeAgainAfterTheFarEndHangsUp(t *testing.T) {
+	bn := newBench(t, "farend-room", 41500)
+
+	bn.b.say(map[string]any{"type": "state", "active": true, "muted": false})
+	bn.b.say(map[string]any{"type": "sip-dial", "target": "0201234567"})
+	var contact string
+	select {
+	case h := <-bn.pbx.invited:
+		contact = uriIn(h["contact"])
+	case <-time.After(5 * time.Second):
+		t.Fatal("no INVITE reached the pbx")
+	}
+	bn.b.await(t, "peer-state", func(m map[string]any) bool { return m["active"] == true },
+		5*time.Second)
+
+	// The switch hangs up.
+	bn.pbx.bye("", contact)
+	bn.b.await(t, "sip-ended", nil, 5*time.Second)
+	bn.b.await(t, "peer-leave", nil, 5*time.Second)
+	bn.b.say(map[string]any{"type": "state", "active": false, "muted": false})
+	time.Sleep(300 * time.Millisecond)
+
+	mark := bn.b.mark()
+	bn.pbx.ring("call-after-farend", "0612345678")
+	bn.b.awaitFrom(t, mark, "peer-join", nil, 5*time.Second)
+	bn.b.awaitFrom(t, mark, "peer-state", func(m map[string]any) bool {
+		return m["active"] == true
+	}, 5*time.Second)
+}
