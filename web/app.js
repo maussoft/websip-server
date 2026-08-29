@@ -808,6 +808,9 @@ function renderDevices() {
 }
 
 async function selectOutput(deviceId, label) {
+  // The choice is made, so the panel has done its job either way. What
+  // happened is reported in the log rather than by leaving it hanging open.
+  $('devices').hidden = true;
   try {
     if (outputApi === 'context') await ctx.setSinkId(deviceId);
     else if (outputApi === 'element') await sinkEl.setSinkId(deviceId);
