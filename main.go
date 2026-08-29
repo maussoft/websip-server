@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"math/big"
@@ -26,11 +27,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/mevdschee/websocket-audio-server/internal/hub"
+	"github.com/mevdschee/websocket-audio-server/internal/phone"
 	"github.com/mevdschee/websocket-audio-server/internal/ws"
 )
 
@@ -116,6 +119,9 @@ func main() {
 	maxRooms := flag.Int("max-rooms", 1024, "maximum concurrent calls, 0 for unlimited")
 	bitrate := flag.Int("bitrate", 24000, "Opus bitrate in bits per second")
 	frameMs := flag.Int("frame-ms", 20, "Opus frame duration in milliseconds")
+	sipEnabled := flag.Bool("sip", true, "let a browser register this server as a SIP phone")
+	sipPorts := flag.String("sip-rtp", "40000-40200", "UDP port range for call audio")
+	sipHost := flag.String("sip-host", "", "public address to advertise to the SIP server, when it cannot be worked out")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -144,6 +150,27 @@ func main() {
 		PingInterval: 10 * time.Second,
 		Logger:       log,
 	})
+
+	// The telephone line. Nothing registers anywhere until a browser hands
+	// over an account, so this only builds the machinery that would.
+	var lines *phone.Manager
+	if *sipEnabled {
+		low, high, err := parsePortRange(*sipPorts)
+		if err != nil {
+			log.Error("bad -sip-rtp range", "err", err)
+			os.Exit(1)
+		}
+		lines = phone.New(h, phone.Config{
+			RTPLow:     low,
+			RTPHigh:    high,
+			PublicHost: *sipHost,
+			FrameMs:    *frameMs,
+			Bitrate:    *bitrate,
+			Logger:     log,
+		})
+		h.SetLines(lines)
+		log.Info("sip enabled", "rtp_ports", *sipPorts)
+	}
 
 	upgrader := &ws.Upgrader{
 		// An Opus packet at these settings is well under 200 bytes; 8 KiB is
@@ -216,9 +243,33 @@ func main() {
 
 	<-ctx.Done()
 	log.Info("shutting down")
+	// Unregister first. A registrar that is not told keeps sending calls at a
+	// process that has gone, and the caller hears nothing at all.
+	if lines != nil {
+		lines.Shutdown()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+}
+
+// parsePortRange reads a "low-high" pair of UDP ports for call audio.
+func parsePortRange(s string) (low, high int, err error) {
+	lowText, highText, ok := strings.Cut(s, "-")
+	if !ok {
+		return 0, 0, fmt.Errorf("want low-high, got %q", s)
+	}
+	if low, err = strconv.Atoi(strings.TrimSpace(lowText)); err != nil {
+		return 0, 0, err
+	}
+	if high, err = strconv.Atoi(strings.TrimSpace(highText)); err != nil {
+		return 0, 0, err
+	}
+	// One call takes two ports, RTP and the RTCP above it.
+	if low < 1024 || high > 65534 || high-low < 1 {
+		return 0, 0, fmt.Errorf("%q is not a usable range", s)
+	}
+	return low, high, nil
 }
 
 // selfSignedCert mints a certificate for the given names so a call can be

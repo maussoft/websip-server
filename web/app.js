@@ -112,6 +112,23 @@ let currentSink = '';
 
 let txLevel = 0, rxLevel = 0, txShown = 0, rxShown = 0;
 
+// The codec in use with the other party. Two browsers always speak Opus; a
+// telephone call speaks whatever its network chose, which is usually G.711.
+let codec = 'opus';
+let narrowband = null;   // the G.711 path, built only when it is needed
+let earlyMedia = false;  // the network is sending audio before anyone answered
+
+// Who is on the far end, when the far end is a telephone rather than a browser.
+let callerNumber = '', callerName = '';
+
+// The telephone line: the account this server registers with on our behalf,
+// and where that stands.
+let sipStatus = { state: 'off' };
+let dialNumber = '';
+
+// CODEC_TYPE is the first byte of a binary message, which names what follows.
+const CODEC_TYPE = { opus: 0x01, pcmu: 0x02, pcma: 0x03 };
+
 let ringCtx = null;      // a context of its own, so ringing needs no call
 let ringGain = null;
 let ringOsc = [];
@@ -420,7 +437,7 @@ function updateRinging() {
   let want = null;
   if (state === 'idle' && peerActive) want = 'incoming';
   else if (busyActive()) want = 'busy';
-  else if (state === 'live' && !peerActive) want = 'ringback';
+  else if (state === 'live' && !peerActive && !earlyMedia) want = 'ringback';
 
   if (want === ringWanted) return;
   ringWanted = want;
@@ -481,14 +498,17 @@ function render() {
       msg = 'starting';
       break;
     case 'idle':
-      if (peerActive) { cls = 'ringing'; msg = 'incoming call from: ' + peerId; }
+      if (peerActive) { cls = 'ringing'; msg = 'incoming call from: ' + peerLabel(); }
       else if (!peerId) msg = 'press the green key to start the call';
-      else msg = 'press the green key to call: ' + peerId;
+      else msg = 'press the green key to call: ' + peerLabel();
       break;
     case 'live':
       if (busyActive()) { cls = 'ended'; msg = 'the other party hung up'; }
       else if (!peerId) { cls = 'ringing'; msg = 'on the line, nobody else here yet'; }
-      else if (!peerActive) { cls = 'ringing'; msg = 'ringing: ' + peerId; }
+      else if (!peerActive) {
+        cls = 'ringing';
+        msg = earlyMedia ? 'connecting: ' + peerLabel() : 'ringing: ' + peerLabel();
+      }
       else { cls = 'live'; msg = peerMuted ? 'connected, they are muted' : 'connected'; }
       break;
     case 'ended':
@@ -518,6 +538,8 @@ function render() {
 
   $('mute').disabled = !live;
   $('mute').classList.toggle('on', muted);
+  $('keypad-title').textContent = live ? 'keypad' : 'dial';
+  renderLine();
   $('speaker').disabled = !live || !outputApi;
   if (!live) $('devices').hidden = true;
 
