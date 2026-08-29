@@ -58,6 +58,11 @@ var staticPayloads = map[int]Format{
 func Parse(b []byte) (*Session, error) {
 	s := &Session{}
 	var m *Media
+	// A session level direction applies to every stream that does not state
+	// its own. It is recorded rather than applied as it is read, because RFC
+	// 4566 puts session level attributes before the first m= line: at the
+	// moment one is seen there is not yet a stream to apply it to.
+	sessionDir := ""
 	for _, line := range strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n") {
 		line = strings.TrimSpace(line)
 		if len(line) < 2 || line[1] != '=' {
@@ -87,12 +92,9 @@ func Parse(b []byte) (*Session, error) {
 			}
 		case 'a':
 			if m == nil {
-				// Session level attributes: only the direction matters, and it
-				// is inherited by every stream that does not override it.
+				// Session level attributes: only the direction matters here.
 				if d, ok := direction(value); ok {
-					for i := range s.Media {
-						s.Media[i].Direction = d
-					}
+					sessionDir = d
 				}
 				continue
 			}
@@ -113,6 +115,10 @@ func Parse(b []byte) (*Session, error) {
 			}
 		}
 		if s.Media[i].Direction == "" {
+			s.Media[i].Direction = sessionDir
+		}
+		if s.Media[i].Direction == "" {
+			// The default when nobody said: both ways.
 			s.Media[i].Direction = "sendrecv"
 		}
 	}

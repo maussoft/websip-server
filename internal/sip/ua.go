@@ -201,6 +201,12 @@ type clientTx struct {
 type serverTx struct {
 	response *Message
 	dst      net.Addr
+	// callID and cseq identify the dialog rather than the transaction. They
+	// exist because the ACK to a 2xx is a transaction of its own and carries a
+	// branch of its own, so it can only be matched to the answer it
+	// acknowledges by the dialog the two share.
+	callID string
+	cseq   int
 	// retransmit is set for a 2xx to an INVITE, which is the one response a
 	// user agent has to repeat until it is acknowledged.
 	retransmit bool
@@ -604,9 +610,12 @@ func (p *Phone) reply(req *Message, m *Message, dst net.Addr) {
 		return // provisional responses are never repeated
 	}
 	key := req.Branch() + " " + req.Method
+	seq, _ := req.CSeq()
 	tx := &serverTx{
 		response:  m,
 		dst:       dst,
+		callID:    req.CallID(),
+		cseq:      seq,
 		expiresAt: time.Now().Add(32 * time.Second),
 	}
 	if req.Method == "INVITE" && m.Status/100 == 2 && !p.tp.Reliable() {
@@ -1086,9 +1095,20 @@ func (p *Phone) onInvite(m *Message, from net.Addr) {
 }
 
 func (p *Phone) onACK(m *Message) {
-	// The ACK completes the answer, and stops us repeating the 200.
-	delete(p.answered, m.Branch()+" INVITE")
-	if c := p.call; c != nil && c.ID == m.CallID() && c.state == callAnswering {
+	// The ACK completes the answer and stops us repeating the 200. It cannot
+	// be matched by branch: RFC 3261 makes the ACK to a 2xx a new transaction
+	// with a new branch, so the only thing tying it to the answer it
+	// acknowledges is the dialog and the sequence number they share. Matching
+	// on the branch instead looks right and quietly leaves the 200 being
+	// retransmitted for the next half minute.
+	seq, _ := m.CSeq()
+	callID := m.CallID()
+	for key, tx := range p.answered {
+		if tx.callID == callID && tx.cseq == seq && strings.HasSuffix(key, " INVITE") {
+			delete(p.answered, key)
+		}
+	}
+	if c := p.call; c != nil && c.ID == callID && c.state == callAnswering {
 		c.state = callUp
 	}
 }

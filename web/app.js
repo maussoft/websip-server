@@ -703,6 +703,9 @@ function resetDecoder() {
   lastSeq = null;
   sawFirstPacket = false;
   if (playbackNode) playbackNode.port.postMessage('reset');
+  // The resampler carries the tail of the previous stream in its history, and
+  // a new one has nothing to do with it.
+  if (narrowband) narrowband.reset();
   if (!decoder || decoder.state === 'closed') return;
   try {
     decoder.reset();
@@ -847,9 +850,18 @@ async function selectOutput(deviceId, label) {
 
 // ----------------------------------------------------------- audio in, out --
 
-// onCaptured encodes one frame of microphone audio.
+// onCaptured encodes one frame of microphone audio, with whichever codec the
+// other party turned out to speak.
 function onCaptured(pcm) {
   txLevel = muted ? 0 : level(pcm);
+  if (codec !== 'opus') {
+    micTs += frameUs;
+    if (muted || !narrowband) return;
+    // G.711 is a lookup away, so there is no encoder to be configured and no
+    // callback to wait for: the payload exists by the end of this line.
+    sendAudio(CODEC_TYPE[codec], narrowband.encode(pcm));
+    return;
+  }
   if (muted || !encoder || encoder.state !== 'configured') {
     micTs += frameUs; // keep the clock running so timestamps stay continuous
     return;
@@ -870,8 +882,17 @@ function onCaptured(pcm) {
   }
 }
 
-// onEncoded frames an Opus packet and puts it on the wire.
+// onEncoded puts a finished Opus packet on the wire.
 function onEncoded(chunk) {
+  const payload = new Uint8Array(chunk.byteLength);
+  chunk.copyTo(payload);
+  sendAudio(CODEC_TYPE.opus, payload);
+}
+
+// sendAudio frames one payload and sends it. The first byte says which codec
+// it is, so the far end never has to guess and neither side has to wait for a
+// handshake before it can change.
+function sendAudio(kind, payload) {
   if (!sock || sock.readyState !== WebSocket.OPEN) return;
 
   // A socket that cannot keep up will queue everything handed to it, and that
@@ -883,15 +904,34 @@ function onEncoded(chunk) {
     return;
   }
 
-  const buf = new ArrayBuffer(5 + chunk.byteLength);
+  const buf = new ArrayBuffer(5 + payload.byteLength);
   const view = new DataView(buf);
-  view.setUint8(0, 0x01);         // message type: audio
+  view.setUint8(0, kind);
   view.setUint32(1, txSeq >>> 0); // sequence number
-  chunk.copyTo(new Uint8Array(buf, 5));
+  new Uint8Array(buf, 5).set(payload);
   txSeq = (txSeq + 1) >>> 0;
   sock.send(buf);
   txPackets++;
   txBytes += buf.byteLength;
+}
+
+// setCodec switches what this page speaks. It is called when the server says
+// what the telephone at the other end negotiated, which it only learns once
+// the call is being set up.
+function setCodec(name) {
+  if (!CODEC_TYPE[name]) name = 'opus';
+  if (name === codec && (name === 'opus' || narrowband)) return;
+  codec = name;
+  if (name === 'opus') {
+    narrowband = null;
+    ok('codec: opus, which the server relays without looking inside it');
+  } else {
+    narrowband = new Telephony.NarrowbandCodec(name, audio.sampleRate);
+    ok('codec: g.711 ' + (name === 'pcma' ? 'a-law' : 'mu-law') +
+       ', encoded here because the server carries no codecs');
+    log('codec: ' + audio.sampleRate + 'Hz <-> 8000Hz either side of it');
+  }
+  resetDecoder();
 }
 
 // onDecoded hands PCM to the jitter buffer running in the audio thread.
@@ -913,7 +953,9 @@ function onDecoded(frame) {
 
 function onAudioMessage(buf) {
   const bytes = new Uint8Array(buf);
-  if (bytes.length <= 5 || bytes[0] !== 0x01) return;
+  if (bytes.length <= 5) return;
+  const kind = bytes[0];
+  if (kind !== CODEC_TYPE.opus && kind !== CODEC_TYPE.pcmu && kind !== CODEC_TYPE.pcma) return;
   const seq = new DataView(buf).getUint32(1);
 
   if (lastSeq !== null) {
@@ -928,7 +970,21 @@ function onAudioMessage(buf) {
   rxBytes += bytes.length;
   if (!sawFirstPacket) {
     sawFirstPacket = true;
-    ok('rx: first packet, ' + (bytes.length - 5) + ' byte opus frame');
+    const name = kind === CODEC_TYPE.opus ? 'opus'
+      : kind === CODEC_TYPE.pcma ? 'g.711 a-law' : 'g.711 mu-law';
+    ok('rx: first packet, ' + (bytes.length - 5) + ' byte ' + name + ' frame');
+  }
+
+  if (kind !== CODEC_TYPE.opus) {
+    // A telephone can start talking before the server has told us which law
+    // it settled on, so the packet itself is taken as the answer.
+    const law = kind === CODEC_TYPE.pcma ? 'pcma' : 'pcmu';
+    if (!narrowband || codec !== law) setCodec(law);
+    if (!playbackNode || !narrowband) return;
+    const pcm = narrowband.decode(bytes.subarray(5));
+    rxLevel = level(pcm);
+    playbackNode.port.postMessage(pcm, [pcm.buffer]);
+    return;
   }
 
   if (!decoder || decoder.state !== 'configured') return;
@@ -966,6 +1022,9 @@ function onControl(msg) {
          (isFirst ? ' (first here, you hold the line)' : ' (second here, they hold the line)'));
       log('net: negotiated opus ' + audio.sampleRate + 'Hz ' + audio.channels + 'ch ' +
           audio.frameMs + 'ms ' + audio.bitrate + 'bps');
+      // The server needs the account before it can register, and it holds it
+      // only in memory, so it is handed over again on every reconnect.
+      sendSipConfig();
       break;
     case 'role':
       isFirst = !!msg.first;
@@ -984,12 +1043,42 @@ function onControl(msg) {
       log('peer: ' + (msg.peer || peerId) + ' left');
       peerId = null;
       peerActive = false;
+      callerNumber = callerName = '';
+      earlyMedia = false;
+      setCodec('opus'); // the next party in this room is a browser until told otherwise
       rxLevel = 0;
       resetDecoder();
       if (state === 'live' && everConnected) {
         everConnected = false;
         startBusy();
       }
+      break;
+    case 'peer-codec':
+      // The far end is a telephone, and its network chose the codec. This is
+      // the only moment either side learns what to speak.
+      setCodec(msg.codec || 'opus');
+      break;
+    case 'peer-info':
+      callerNumber = msg.number || '';
+      callerName = msg.name || '';
+      if (callerNumber || callerName) log('line: the caller is ' + peerLabel());
+      break;
+    case 'sip-status':
+      sipStatus = msg;
+      log('line: ' + msg.state + (msg.detail ? ' \u2014 ' + msg.detail : '') +
+          (msg.account ? ' [' + msg.account + ']' : ''),
+          msg.state === 'failed' ? 'err' : msg.state === 'registered' ? 'ok' : null);
+      renderLine();
+      break;
+    case 'sip-progress':
+      // The network is playing its own ringback, or an announcement saying
+      // why this call is not going to work. Either is worth more than a tone
+      // we generate, so stop making one over the top of it.
+      earlyMedia = true;
+      log('line: audio from the network, using it instead of our own ringback');
+      break;
+    case 'sip-ended':
+      log('line: the telephone call ended' + (msg.detail ? ': ' + msg.detail : ''));
       break;
     case 'peer-bye':
       // The other party put its handset down. Do the same, and beep for a
@@ -1237,6 +1326,8 @@ function hangUp(tell = true) {
   everConnected = false;
   const wasLive = state === 'live';
   active = false;
+  earlyMedia = false;
+  callerNumber = callerName = '';
   // Say plainly that the call is over rather than only that the microphone
   // stopped, or the other party reads it as a call it is still placing and
   // sits there listening to ringback.
@@ -1319,6 +1410,274 @@ function startStats() {
   }, 5000);
 }
 
+// ------------------------------------------------------- the telephone line --
+
+// The account this server registers with on our behalf. It is kept in this
+// browser, because it belongs to the person sitting here rather than to the
+// server: the server holds it only while this page is open, and a second
+// browser opening the same call URL has its own, or none.
+const SIP_KEY = 'websocket-audio-server.sip';
+
+const BLANK_SIP = {
+  enabled: false,
+  server: '',
+  port: 5060,
+  transport: 'udp',
+  domain: '',
+  user: '',
+  authUser: '',
+  password: '',
+  displayName: '',
+  register: true,
+  expires: 300,
+};
+
+function loadSip() {
+  try {
+    const raw = localStorage.getItem(SIP_KEY);
+    if (!raw) return { ...BLANK_SIP };
+    return { ...BLANK_SIP, ...JSON.parse(raw) };
+  } catch (e) {
+    // Private mode, storage switched off, or something else wrote nonsense
+    // here. A phone with no line is still a phone.
+    return { ...BLANK_SIP };
+  }
+}
+
+let sipSettings = loadSip();
+
+function saveSip() {
+  try {
+    localStorage.setItem(SIP_KEY, JSON.stringify(sipSettings));
+  } catch (e) {
+    err('line: could not save the settings: ' + e.message);
+  }
+}
+
+// sendSipConfig hands the account to the server, which is the only way it can
+// log in for us. It goes over the same socket the call does.
+function sendSipConfig() {
+  if (!sock || sock.readyState !== WebSocket.OPEN) return;
+  send({ type: 'sip-configure', sip: sipSettings });
+}
+
+// peerLabel is who the other party is, preferring the name a telephone network
+// supplied over the anonymous id a browser gets.
+function peerLabel() {
+  if (callerName && callerNumber) return callerName + ' (' + callerNumber + ')';
+  return callerName || callerNumber || peerId || 'nobody';
+}
+
+// renderLine draws the badge that says where the line stands, which is the
+// only part of the telephone that is worth screen space when it is idle.
+function renderLine() {
+  const chip = $('line-chip');
+  if (!chip) return;
+  if (!sipSettings.enabled) {
+    chip.hidden = true;
+    return;
+  }
+  chip.hidden = false;
+
+  const s = sipStatus || {};
+  let cls = 'work';
+  let label = s.state || 'connecting';
+  switch (s.state) {
+    case 'registered':
+      cls = 'on';
+      label = s.account || 'registered';
+      break;
+    case 'off':
+      cls = '';
+      label = sipSettings.register ? 'line off' : 'outbound only';
+      break;
+    case 'failed':
+      cls = 'bad';
+      label = 'line failed';
+      break;
+    case 'registering':
+      label = 'registering';
+      break;
+    case 'connecting':
+      label = 'connecting';
+      break;
+  }
+  chip.className = 'chip ' + cls;
+  $('line-chip-text').textContent = label;
+  chip.title = [s.account, s.server, s.transport, s.detail]
+    .filter(Boolean).join(' — ') || 'telephone line';
+}
+
+// fillSettings puts the stored account into the form.
+function fillSettings() {
+  $('sip-enabled').checked = !!sipSettings.enabled;
+  $('sip-server').value = sipSettings.server || '';
+  $('sip-port').value = sipSettings.port || '';
+  $('sip-transport').value = sipSettings.transport || 'udp';
+  $('sip-expires').value = sipSettings.expires || '';
+  $('sip-user').value = sipSettings.user || '';
+  $('sip-password').value = sipSettings.password || '';
+  $('sip-domain').value = sipSettings.domain || '';
+  $('sip-authuser').value = sipSettings.authUser || '';
+  $('sip-name').value = sipSettings.displayName || '';
+  $('sip-register').checked = sipSettings.register !== false;
+
+  const s = sipStatus || {};
+  const state = $('settings-state');
+  if (!sipSettings.enabled) {
+    state.textContent = 'This phone can register with a SIP server and answer the calls ' +
+      'that arrive on it, the way a desk phone does.';
+  } else if (s.detail) {
+    state.textContent = s.state + ': ' + s.detail;
+  } else {
+    state.textContent = s.state || 'connecting';
+  }
+}
+
+// readSettings takes the form back into the stored account.
+function readSettings() {
+  const port = parseInt($('sip-port').value, 10);
+  const expires = parseInt($('sip-expires').value, 10);
+  return {
+    enabled: $('sip-enabled').checked,
+    server: $('sip-server').value.trim(),
+    port: Number.isFinite(port) && port > 0 ? port : (
+      $('sip-transport').value === 'tcp' ? 5060 : 5060),
+    transport: $('sip-transport').value,
+    domain: $('sip-domain').value.trim(),
+    user: $('sip-user').value.trim(),
+    authUser: $('sip-authuser').value.trim(),
+    password: $('sip-password').value,
+    displayName: $('sip-name').value.trim(),
+    register: $('sip-register').checked,
+    expires: Number.isFinite(expires) && expires >= 30 ? expires : 300,
+  };
+}
+
+function openSettings() {
+  fillSettings();
+  $('keypad').hidden = true;
+  $('settings').hidden = false;
+}
+
+function applySettings() {
+  sipSettings = readSettings();
+  saveSip();
+  $('settings').hidden = true;
+  renderLine();
+  if (!sock || sock.readyState !== WebSocket.OPEN) {
+    err('line: not connected to the server, the account will go over on the next connection');
+    return;
+  }
+  sendSipConfig();
+  log(sipSettings.enabled
+    ? 'line: registering ' + sipSettings.user + '@' +
+      (sipSettings.domain || sipSettings.server) + ' over ' + sipSettings.transport.toUpperCase()
+    : 'line: switched off');
+}
+
+function forgetSettings() {
+  sipSettings = { ...BLANK_SIP };
+  try {
+    localStorage.removeItem(SIP_KEY);
+  } catch (e) { /* nothing stored is the state we wanted anyway */ }
+  sipStatus = { state: 'off' };
+  fillSettings();
+  renderLine();
+  sendSipConfig(); // an empty account tells the server to let the line go
+  log('line: the credentials have been forgotten');
+}
+
+// -------------------------------------------------------------- the keypad --
+
+// The letters are what a telephone has printed on it. They do nothing, and
+// leaving them off makes the thing look like a calculator.
+const PAD_KEYS = [
+  ['1', ''], ['2', 'ABC'], ['3', 'DEF'],
+  ['4', 'GHI'], ['5', 'JKL'], ['6', 'MNO'],
+  ['7', 'PQRS'], ['8', 'TUV'], ['9', 'WXYZ'],
+  ['*', ''], ['0', '+'], ['#', ''],
+];
+
+function buildPad() {
+  const pad = $('pad');
+  pad.textContent = '';
+  for (const [digit, letters] of PAD_KEYS) {
+    const b = document.createElement('button');
+    b.append(document.createTextNode(digit));
+    const i = document.createElement('i');
+    i.textContent = letters;
+    b.append(i);
+
+    // Holding zero types a plus, which is how every phone does it and the
+    // only way to reach a country code on a keypad this size.
+    let held = null;
+    const press = () => {
+      if (digit === '0') {
+        held = setTimeout(() => { held = null; pressKey('+'); }, 500);
+        return;
+      }
+      pressKey(digit);
+    };
+    b.onpointerdown = press;
+    b.onpointerup = () => {
+      if (held) {
+        clearTimeout(held);
+        held = null;
+        pressKey('0');
+      }
+    };
+    b.onpointercancel = () => { clearTimeout(held); held = null; };
+    pad.append(b);
+  }
+}
+
+// pressKey is a digit going somewhere: into the number being dialled, or down
+// the line as a tone if there is already a call to send it on.
+function pressKey(digit) {
+  if (state === 'live' && peerId) {
+    send({ type: 'sip-digits', digits: digit });
+    log('keypad: sent ' + digit);
+    return;
+  }
+  if (dialNumber.length >= 32) return;
+  dialNumber += digit;
+  paintDial();
+}
+
+function paintDial() {
+  $('dial-number').textContent = dialNumber;
+}
+
+function openKeypad() {
+  $('settings').hidden = true;
+  $('keypad').hidden = false;
+  paintDial();
+}
+
+// dialOut places a call over the telephone line. The microphone has to be
+// running before the call goes out, both because there would otherwise be
+// nothing to send and because building the audio graph inside the click is
+// what keeps the autoplay policy out of the way.
+async function dialOut() {
+  const target = dialNumber.trim();
+  if (!target) return;
+  if (!sipSettings.enabled) {
+    err('line: there is no telephone line configured, open the cog first');
+    return;
+  }
+  $('keypad').hidden = true;
+  if (state !== 'live') {
+    await pickUp();
+    if (state !== 'live') return; // the microphone was refused
+  }
+  callerNumber = target;
+  callerName = '';
+  send({ type: 'sip-dial', target });
+  log('line: dialling ' + target);
+  render();
+}
+
 // -------------------------------------------------------------------- boot --
 
 function wireControls() {
@@ -1329,6 +1688,19 @@ function wireControls() {
     const panel = $('devices');
     if (panel.hidden) await refreshOutputs();
     panel.hidden = !panel.hidden;
+  };
+
+  $('cog').onclick = openSettings;
+  $('settings-x').onclick = () => { $('settings').hidden = true; };
+  $('sip-save').onclick = applySettings;
+  $('sip-forget').onclick = forgetSettings;
+
+  $('keypad-key').onclick = openKeypad;
+  $('keypad-x').onclick = () => { $('keypad').hidden = true; };
+  $('dial-go').onclick = dialOut;
+  $('dial-back').onclick = () => {
+    dialNumber = dialNumber.slice(0, -1);
+    paintDial();
   };
 
   $('copy').onclick = async () => {
@@ -1350,8 +1722,28 @@ function wireControls() {
   window.addEventListener('keydown', primeRinger);
 
   window.addEventListener('keydown', (e) => {
-    if (e.target.tagName === 'BUTTON') return;
-    if (e.key === 'm' || e.key === 'M') toggleMute();
+    const tag = e.target.tagName;
+    if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT') return;
+    if (e.key === 'm' || e.key === 'M') { toggleMute(); return; }
+    if (e.key === 'Escape') {
+      $('settings').hidden = true;
+      $('keypad').hidden = true;
+      return;
+    }
+    // Typing a number is dialling it, which is what a keyboard is for on a
+    // page shaped like a telephone.
+    if (/^[0-9*#+]$/.test(e.key)) {
+      if ($('settings').hidden) {
+        if (state !== 'live') openKeypad();
+        pressKey(e.key);
+      }
+      return;
+    }
+    if (e.key === 'Backspace' && !$('keypad').hidden) {
+      dialNumber = dialNumber.slice(0, -1);
+      paintDial();
+    }
+    if (e.key === 'Enter' && !$('keypad').hidden) dialOut();
   });
 
   window.addEventListener('beforeunload', () => {
@@ -1366,6 +1758,8 @@ async function boot() {
   link.textContent = location.href;
 
   wireControls();
+  buildPad();
+  renderLine();
   startTimer();
   startStats();
   startEchoProbe();
