@@ -530,9 +530,11 @@ function render() {
   call.disabled = state === 'boot' || state === 'error';
 
   const role = $('role');
-  role.hidden = state === 'boot' || state === 'error';
   // Who holds the line, which is a fact about the room rather than a
-  // permission: either party may press the green key.
+  // permission: either party may press the green key. The telephone line
+  // chip stands in the same corner and means something else by "line", so
+  // the badge steps aside whenever that chip is up.
+  role.hidden = state === 'boot' || state === 'error' || sipSettings.enabled;
   role.textContent = isFirst ? 'your line' : 'their line';
   role.classList.toggle('owns', isFirst);
 
@@ -1570,7 +1572,7 @@ function applySettings() {
   sipSettings = readSettings();
   saveSip();
   $('settings').hidden = true;
-  renderLine();
+  render();
   if (!sock || sock.readyState !== WebSocket.OPEN) {
     err('line: not connected to the server, the account will go over on the next connection');
     return;
@@ -1589,7 +1591,7 @@ function forgetSettings() {
   } catch (e) { /* nothing stored is the state we wanted anyway */ }
   sipStatus = { state: 'off' };
   fillSettings();
-  renderLine();
+  render();
   sendSipConfig(); // an empty account tells the server to let the line go
   log('line: the credentials have been forgotten');
 }
