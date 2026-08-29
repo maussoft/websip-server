@@ -85,6 +85,11 @@ func (l *leg) pushControl(v any) {
 
 // ReadMessage delivers what the call has to say to the hub.
 func (l *leg) ReadMessage() (byte, []byte, error) {
+	// Whatever is already queued goes out before the end of the stream. A
+	// single select over both would choose between them at random, and the
+	// message waiting there at the end is the goodbye: a call ends by saying
+	// so and then closing, so the two are always ready together. Losing it
+	// leaves the page believing it is still on a call that is over.
 	select {
 	case m := <-l.in:
 		return m.op, m.data, nil
