@@ -1,0 +1,1252 @@
+'use strict';
+
+// The dialer. The page holds a call between exactly two browsers; everything
+// underneath is Opus over a WebSocket, and the console pane shows it happening.
+
+const BOOT = performance.now();
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+const sinkEl = $('sink');
+const ROOM = location.pathname.replace(/^\/c\//, '');
+
+// ---------------------------------------------------------------- console --
+
+function stamp() {
+  const t = (performance.now() - BOOT) / 1000;
+  return '[' + t.toFixed(3).padStart(8, ' ') + ']';
+}
+
+function log(msg, cls, href) {
+  // Follow the tail only when the reader is already there, so scrolling back
+  // through the log is not yanked away on the next line.
+  const atTail = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 24;
+
+  const line = document.createElement('div');
+  const time = document.createElement('span');
+  time.className = 't';
+  time.textContent = stamp() + ' ';
+  const text = document.createElement('span');
+  if (cls) text.className = cls;
+  text.textContent = msg;
+  line.append(time, text);
+  if (href) {
+    const a = document.createElement('a');
+    a.href = href;
+    a.textContent = href;
+    line.append(a);
+  }
+  logEl.append(line);
+  if (atTail) logEl.scrollTop = logEl.scrollHeight;
+}
+
+const ok = (m) => log(m, 'ok');
+const err = (m) => log(m, 'err');
+
+function probe(name, present) {
+  log(('probe: ' + name + ' ').padEnd(40, '.') + (present ? ' ok' : ' MISSING'), present ? null : 'err');
+  return !!present;
+}
+
+// ------------------------------------------------------------------ state --
+
+// Negotiated by the server so both browsers always agree.
+let audio = { sampleRate: 48000, channels: 1, frameMs: 20, bitrate: 24000 };
+let frameSize = 960;
+let frameUs = 20000;
+
+let state = 'boot'; // boot, idle, live, ended, error
+let stateError = '';
+
+let ctx, stream, micTrack, sock;
+let encoder, decoder, decoderConfig;
+let captureNode, playbackNode, silentSink, sourceNode, streamDest;
+
+let selfId = null, peerId = null, peerActive = false, peerMuted = false;
+let isFirst = false; // arrived first, and so is the one who may place the call
+let active = false, muted = false, callStart = 0;
+
+let txSeq = 0, txPackets = 0, txBytes = 0;
+let rxPackets = 0, rxBytes = 0, rxLost = 0, rxTs = 0, lastSeq = null;
+let queued = 0, underruns = 0, shed = 0, sawFirstPacket = false;
+let txStalled = 0;   // packets dropped because the socket was backed up
+let rtt = null;      // round trip through the server, null until measured
+let micTs = 0;
+
+let reconnectDelay = 1000;
+let stopped = false; // the server turned us away, or we hung up
+
+let outputApi = null;  // 'context', 'element', or null
+let outputs = [];
+let currentSink = '';
+
+let txLevel = 0, rxLevel = 0, txShown = 0, rxShown = 0;
+
+let ringCtx = null;      // a context of its own, so ringing needs no call
+let ringGain = null;
+let ringOsc = [];
+let ringTimer = null;
+let ringWanted = null;   // 'incoming', 'ringback', 'busy', or null
+let ringComplained = false;
+let titleTimer = null;
+let busyUntil = 0;       // beep until this moment after the far end hangs up
+let busyTimer = null;
+let everConnected = false;
+
+// ----------------------------------------------------------------- ringing --
+
+// Two cadences, both at 425 Hz, the European tone. Ringback is the slow pulse
+// the caller hears while the far phone is ringing; incoming is the double ring
+// the called party hears.
+const CADENCE = {
+  // A steady 425 Hz for the network tones, and a struck bell for the ring.
+  ringback: { period: 5.0, bursts: [[0, 1.0]], voice: 'tone', peak: 0.16 },
+  incoming: { period: 3.2, bursts: [[0, 0.45], [0.65, 0.45]], voice: 'bell', peak: 0.22 },
+  busy: { period: 1.0, bursts: [[0, 0.5]], voice: 'tone', peak: 0.16 },
+};
+
+// buildVoice makes the sound itself. The oscillators run continuously and the
+// cadence is cut into them later by the envelope.
+function buildVoice(c, voice, dest) {
+  const running = [];
+
+  if (voice !== 'bell') {
+    const osc = c.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.value = 425;
+    osc.connect(dest);
+    osc.start();
+    running.push(osc);
+    return running;
+  }
+
+  // A telephone bell is a striker bouncing between two gongs, which is heard
+  // as a fast warble over a metallic tone. A low frequency oscillator on the
+  // gain gives the warble; the partials give it the metal.
+  const warble = c.createGain();
+  warble.gain.value = 0.45;
+  warble.connect(dest);
+
+  const lfo = c.createOscillator();
+  lfo.type = 'sine';
+  lfo.frequency.value = 21;
+  const depth = c.createGain();
+  depth.gain.value = 0.45;
+  lfo.connect(depth).connect(warble.gain);
+  lfo.start();
+  running.push(lfo);
+
+  for (const [hz, weight] of [[1046, 0.6], [1318, 0.4], [2093, 0.12]]) {
+    const osc = c.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.value = hz;
+    const level = c.createGain();
+    level.gain.value = weight;
+    osc.connect(level).connect(warble);
+    osc.start();
+    running.push(osc);
+  }
+  return running;
+}
+
+// mayInitiate reports whether this browser is allowed to place the call. Only
+// the party that arrived first owns the line; the second one can answer.
+function mayInitiate() {
+  return isFirst || peerActive;
+}
+
+// alertable reports whether there is something worth ringing about: somebody to
+// call if you own the line, or somebody calling you if you do not.
+function alertable() {
+  return isFirst ? !!peerId : peerActive;
+}
+
+// busyActive reports whether the line is still beeping at the far end's exit.
+function busyActive() {
+  return busyUntil > 0 && performance.now() < busyUntil;
+}
+
+// startBusy beeps for a while after the other party hangs up, the way a phone
+// does, then falls quiet rather than nagging forever.
+function startBusy() {
+  busyUntil = performance.now() + 8000;
+  if (busyTimer) clearTimeout(busyTimer);
+  busyTimer = setTimeout(() => {
+    busyTimer = null;
+    busyUntil = 0;
+    // The far end ended the call, so end this one too. Ringing at a line
+    // nobody is on would be worse than putting the handset down.
+    if (state === 'live' && !peerId) hangUp();
+    else render();
+  }, 8100);
+}
+
+function clearBusy() {
+  busyUntil = 0;
+  if (busyTimer) {
+    clearTimeout(busyTimer);
+    busyTimer = null;
+  }
+}
+
+function stopTone() {
+  if (ringTimer) {
+    clearInterval(ringTimer);
+    ringTimer = null;
+  }
+  for (const osc of ringOsc) {
+    try { osc.stop(); osc.disconnect(); } catch (e) { /* already stopped */ }
+  }
+  ringOsc = [];
+  if (ringGain) {
+    try { ringGain.disconnect(); } catch (e) { /* already gone */ }
+    ringGain = null;
+  }
+}
+
+// startTone runs an oscillator continuously and shapes the cadence with the
+// gain, which keeps the rhythm on the audio clock rather than a timer.
+function startTone(c, kind) {
+  stopTone();
+  const cadence = CADENCE[kind];
+
+  ringGain = c.createGain();
+  ringGain.gain.value = 0;
+  ringGain.connect(c.destination);
+  ringOsc = buildVoice(c, cadence.voice, ringGain);
+
+  const schedule = () => {
+    const base = c.currentTime + 0.02;
+    for (const [at, length] of cadence.bursts) {
+      const on = base + at;
+      const gain = ringGain.gain;
+      gain.setValueAtTime(0, on);
+      // A quick attack, so a bell sounds struck rather than faded in.
+      gain.linearRampToValueAtTime(cadence.peak, on + (cadence.voice === 'bell' ? 0.008 : 0.02));
+      if (cadence.voice === 'bell') {
+        // And a decay across the burst, the way a struck bell dies away.
+        gain.exponentialRampToValueAtTime(cadence.peak * 0.28, on + length);
+      } else {
+        gain.setValueAtTime(cadence.peak, on + length - 0.02);
+      }
+      gain.linearRampToValueAtTime(0, on + length + 0.012);
+    }
+  };
+  schedule();
+  ringTimer = setInterval(schedule, cadence.period * 1000);
+}
+
+// ensureRingCtx prepares the ringer. A browser will not make noise on a page
+// nobody has touched, so this can legitimately fail before the first click.
+async function ensureRingCtx() {
+  if (!ringCtx) ringCtx = new AudioContext();
+  if (ringCtx.state === 'suspended') {
+    try {
+      await ringCtx.resume();
+    } catch (e) { /* still held */ }
+  }
+  return ringCtx.state === 'running';
+}
+
+// A tab nobody is looking at can still be flagged, and a title needs no
+// permission and no audio, so it works even when ringing does not.
+function startTitleFlash() {
+  if (titleTimer) return;
+  let lit = false;
+  titleTimer = setInterval(() => {
+    lit = !lit;
+    document.title = lit ? '\u260e INCOMING CALL' : 'websocket-audio-server';
+  }, 800);
+}
+
+function stopTitleFlash() {
+  if (titleTimer) {
+    clearInterval(titleTimer);
+    titleTimer = null;
+  }
+  document.title = 'websocket-audio-server';
+}
+
+// armRinger tries, at load, to win the right to make a sound, so a call that
+// arrives later can ring on its own.
+//
+// A browser will not let an untouched page make noise, and there is no API to
+// ask for an exemption. There is one door: a site that has been granted the
+// microphone is trusted to play audio. A phone page is granted the microphone
+// as soon as it has placed one call, so from the second visit onward this
+// usually succeeds.
+async function armRinger() {
+  let permission = 'unknown';
+  try {
+    const status = await navigator.permissions.query({ name: 'microphone' });
+    permission = status.state;
+    // If the grant arrives later, take the chance to arm the ringer then.
+    status.onchange = () => {
+      permission = status.state;
+      if (status.state === 'granted') primeRinger();
+    };
+  } catch (e) {
+    // Not every browser reports microphone permission this way.
+  }
+  log('ringer: microphone permission is ' + permission);
+
+  if (await ensureRingCtx()) {
+    ok('ringer: armed, this page may ring without being clicked');
+    return;
+  }
+  log('ringer: the browser will not let an untouched page make a sound');
+  if (permission !== 'granted') {
+    log('ringer: allow the microphone for this site, ticking "remember this ' +
+        'decision", and it will ring by itself from then on');
+  }
+  log('ringer: or set this site\'s autoplay permission to allow audio');
+  log('ringer: the overlay is asking for the click that lifts this');
+}
+
+// showRingGate asks for the one click the browser insists on before a page may
+// make a sound, and says plainly why it is asking. The click is the whole
+// point, so any click on the overlay will do. The rest of the phone carries on
+// behind it, so ignoring it costs ringing and nothing else.
+function showRingGate() {
+  const gate = $('gate');
+  gate.hidden = false;
+  log('ringer: waiting for a click, which is the only thing that lets a page ring');
+
+  let dismissed = false;
+  gate.onclick = async () => {
+    if (dismissed) return;
+    dismissed = true;
+    gate.hidden = true;
+    if (await ensureRingCtx()) {
+      ok('ringer: armed by your click, this phone can ring now');
+      primeRinger(); // a call may already have been waiting for this
+    } else {
+      err('ringer: still blocked, set this site\'s autoplay permission to allow audio');
+    }
+  };
+}
+
+// primeRinger arms the ringer on the first interaction of any kind, so a call
+// arriving later can actually be heard.
+function primeRinger() {
+  ensureRingCtx().then((ready) => {
+    // A ring that was held back when it started should begin now rather than
+    // wait for the call to change state again.
+    if (ready && ringWanted === 'incoming' && ringOsc.length === 0) {
+      startTone(ringCtx, 'incoming');
+      log('ringer: released by your click, ringing now');
+    }
+  });
+}
+
+function updateRinging() {
+  // Somebody being on the line is reason enough to ring: you can call them
+  // whether or not they have picked up yet. And once you have picked up, you
+  // hear ringback for as long as you are waiting for the other side.
+  let want = null;
+  if (busyActive()) want = 'busy';
+  else if (state === 'idle' && alertable()) want = 'incoming';
+  else if (state === 'live' && !peerActive) want = 'ringback';
+
+  if (want === ringWanted) return;
+  ringWanted = want;
+  stopTone();
+
+  if (want === 'incoming') startTitleFlash();
+  else stopTitleFlash();
+
+  if (!want) {
+    log('ringer: stopped');
+    return;
+  }
+  if (want === 'busy') {
+    const c = ctx || ringCtx;
+    if (c) {
+      startTone(c, 'busy');
+      log('ringer: busy tone, the other party hung up');
+    }
+    return;
+  }
+  if (want === 'ringback') {
+    // The caller just clicked to pick up, so the call context is running.
+    if (ctx) {
+      startTone(ctx, 'ringback');
+      log('ringer: ringback, waiting for the other party' +
+          (peerId ? ' to answer' : ' to arrive'));
+    }
+    return;
+  }
+  ensureRingCtx().then((ready) => {
+    if (ringWanted !== 'incoming') return; // the call moved on while we waited
+    if (!ready) {
+      if (!ringComplained) {
+        ringComplained = true;
+        log('ringer: the browser holds audio until this page is clicked once');
+      }
+      return;
+    }
+    startTone(ringCtx, 'incoming');
+    log('ringer: ' + (peerActive ? 'the other party is calling' :
+        'the other party is on the line, pick up to call them'));
+  });
+}
+
+// --------------------------------------------------------------- rendering --
+
+function render() {
+  const status = $('status');
+  const call = $('call');
+
+  // Remember that a real conversation happened, so a departure can be told
+  // apart from somebody who never picked up in the first place.
+  if (state === 'live' && peerActive) everConnected = true;
+
+  let cls = 'idle';
+  let msg = '';
+  switch (state) {
+    case 'boot':
+      msg = 'starting';
+      break;
+    case 'idle':
+      if (peerActive) { cls = 'ringing'; msg = 'incoming call from: ' + peerId; }
+      else if (!mayInitiate()) msg = 'the other party places the call, waiting for them';
+      else if (!peerId) msg = 'press the green key to start the call';
+      else { cls = 'ringing'; msg = 'about to place a call to: ' + peerId; }
+      break;
+    case 'live':
+      if (busyActive()) { cls = 'ended'; msg = 'the other party hung up'; }
+      else if (!peerId) { cls = 'ringing'; msg = 'on the line, nobody else here yet'; }
+      else if (!peerActive) { cls = 'ringing'; msg = 'ringing: ' + peerId; }
+      else { cls = 'live'; msg = peerMuted ? 'connected, they are muted' : 'connected'; }
+      break;
+    case 'ended':
+      cls = 'ended';
+      msg = 'call ended';
+      break;
+    case 'error':
+      cls = 'error';
+      msg = stateError || 'error';
+      break;
+  }
+  status.className = 'status ' + cls;
+  $('status-text').textContent = msg;
+
+  const live = state === 'live';
+  call.className = 'key big ' + (live ? 'hangup' : 'answer') +
+    (state === 'idle' && alertable() ? ' ring' : '');
+  call.title = live ? 'hang up' : (peerActive ? 'answer' : 'call');
+  // The second party into the room may answer but may not place the call.
+  call.disabled = state === 'boot' || state === 'error' ||
+    (state === 'idle' && !mayInitiate());
+
+  const role = $('role');
+  role.hidden = state === 'boot' || state === 'error';
+  role.textContent = isFirst ? 'your line' : 'answering only';
+  role.classList.toggle('owns', isFirst);
+
+  $('mute').disabled = !live;
+  $('mute').classList.toggle('on', muted);
+  $('speaker').disabled = !live || !outputApi;
+  if (!live) $('devices').hidden = true;
+
+  updateRinging();
+}
+
+function setState(s) {
+  state = s;
+  render();
+}
+
+function paintMeters() {
+  txShown = Math.max(txLevel, txShown * 0.86);
+  rxShown = Math.max(rxLevel, rxShown * 0.86);
+  $('tx-level').style.width = (txShown * 100).toFixed(1) + '%';
+  $('rx-level').style.width = (rxShown * 100).toFixed(1) + '%';
+  requestAnimationFrame(paintMeters);
+}
+
+// level turns a block of samples into something a bar can show.
+function level(samples) {
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+  const rms = Math.sqrt(sum / samples.length);
+  return Math.min(1, Math.sqrt(rms) * 1.7);
+}
+
+// latencyParts breaks the delay down into the pieces this program controls, so
+// the figure on screen can be explained rather than merely displayed.
+function latencyParts() {
+  const network = rtt === null ? 0 : rtt / 2; // one way, half the measured trip
+  const buffer = queued * audio.frameMs;    // audio waiting in the jitter buffer
+  const frame = audio.frameMs;              // gathered before encoding can start
+  const output = ctx ? (ctx.outputLatency || ctx.baseLatency || 0) * 1000 : 0;
+  return { network, buffer, frame, output, total: network + buffer + frame + output };
+}
+
+// grade colours a figure the way a call feels: comfortable, noticeable, bad.
+function grade(el, ms, fair, poor) {
+  el.classList.remove('good', 'fair', 'poor');
+  el.classList.add(ms >= poor ? 'poor' : ms >= fair ? 'fair' : 'good');
+}
+
+function paintFigures() {
+  const latency = $('fig-latency');
+  const buffer = $('fig-buffer');
+  const trip = $('fig-rtt');
+
+  if (state !== 'live') {
+    for (const el of [latency, buffer, trip]) {
+      el.textContent = '\u2014';
+      el.classList.remove('good', 'fair', 'poor');
+    }
+    return;
+  }
+
+  const p = latencyParts();
+  latency.textContent = Math.round(p.total) + ' ms';
+  grade(latency, p.total, 150, 300);
+
+  buffer.textContent = Math.round(p.buffer) + ' ms';
+  grade(buffer, p.buffer, 100, 200);
+
+  if (rtt !== null) {
+    trip.textContent = Math.round(rtt) + ' ms';
+    grade(trip, rtt, 100, 250);
+  } else {
+    trip.textContent = '\u2014';
+    trip.classList.remove('good', 'fair', 'poor');
+  }
+}
+
+function startTimer() {
+  setInterval(() => {
+    if (state !== 'live') {
+      $('timer').textContent = '';
+      return;
+    }
+
+    const s = Math.floor((performance.now() - callStart) / 1000);
+    $('timer').textContent =
+      String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+  }, 250);
+
+  setInterval(paintFigures, 400);
+}
+
+// ------------------------------------------------------------------ codecs --
+
+// opusHead builds the identification header a decoder may ask for when packets
+// arrive raw instead of inside an Ogg or WebM container.
+function opusHead(channels) {
+  const b = new Uint8Array(19);
+  b.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64]); // "OpusHead"
+  b[8] = 1;             // version
+  b[9] = channels;
+  b[10] = 312 & 0xff;   // pre-skip, the usual libopus lookahead
+  b[11] = 312 >> 8;
+  b[12] = 48000 & 0xff; // original input rate
+  b[13] = (48000 >> 8) & 0xff;
+  b[14] = (48000 >> 16) & 0xff;
+  b[15] = (48000 >> 24) & 0xff;
+  b[16] = 0; b[17] = 0; // output gain
+  b[18] = 0;            // channel mapping family
+  return b;
+}
+
+// firstSupported walks candidate configs and returns the first the browser
+// accepts, so a missing tuning knob degrades instead of failing.
+async function firstSupported(kind, candidates) {
+  const api = kind === 'encoder' ? AudioEncoder : AudioDecoder;
+  for (const cfg of candidates) {
+    try {
+      const res = await api.isConfigSupported(cfg);
+      if (res && res.supported) return cfg;
+    } catch (e) {
+      // An unknown enum value throws; try the next, simpler candidate.
+    }
+  }
+  return null;
+}
+
+async function setupEncoder() {
+  encoder = new AudioEncoder({ output: onEncoded, error: (e) => err('encoder: ' + e.message) });
+  const base = {
+    codec: 'opus',
+    sampleRate: audio.sampleRate,
+    numberOfChannels: audio.channels,
+    bitrate: audio.bitrate,
+  };
+  const cfg = await firstSupported('encoder', [
+    { ...base, opus: { frameDuration: frameUs, application: 'voip', useinbandfec: true, complexity: 9 } },
+    { ...base, opus: { frameDuration: frameUs, useinbandfec: true } },
+    { ...base, opus: { frameDuration: frameUs } },
+    base,
+  ]);
+  if (!cfg) throw new Error('no usable opus encoder configuration');
+  encoder.configure(cfg);
+  ok('encoder: opus ' + cfg.sampleRate + 'Hz ' + cfg.numberOfChannels + 'ch ' +
+     cfg.bitrate + 'bps frame=' + audio.frameMs + 'ms [' +
+     (cfg.opus ? Object.keys(cfg.opus).join(',') : 'defaults') + ']');
+}
+
+async function setupDecoder() {
+  decoder = new AudioDecoder({ output: onDecoded, error: (e) => err('decoder: ' + e.message) });
+  const base = { codec: 'opus', sampleRate: audio.sampleRate, numberOfChannels: audio.channels };
+  decoderConfig = await firstSupported('decoder', [
+    { ...base, description: opusHead(audio.channels) },
+    base,
+  ]);
+  if (!decoderConfig) throw new Error('no usable opus decoder configuration');
+  decoder.configure(decoderConfig);
+  ok('decoder: opus ' + base.sampleRate + 'Hz ' + base.numberOfChannels + 'ch' +
+     (decoderConfig.description ? ' [OpusHead]' : ' [no description]'));
+}
+
+// resetDecoder clears codec state when the stream on the wire restarts, which
+// happens whenever the other party reloads or a new one arrives.
+function resetDecoder() {
+  rxTs = 0;
+  lastSeq = null;
+  sawFirstPacket = false;
+  if (playbackNode) playbackNode.port.postMessage('reset');
+  if (!decoder || decoder.state === 'closed') return;
+  try {
+    decoder.reset();
+    decoder.configure(decoderConfig);
+  } catch (e) {
+    err('decoder: reset failed ' + e.message);
+  }
+}
+
+// ------------------------------------------------------------- audio graph --
+
+function setupGraph() {
+  captureNode = new AudioWorkletNode(ctx, 'capture-processor', {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    outputChannelCount: [1],
+    processorOptions: { frameSize },
+  });
+  captureNode.port.onmessage = (e) => onCaptured(e.data);
+
+  sourceNode = ctx.createMediaStreamSource(stream);
+  sourceNode.connect(captureNode);
+
+  // The capture node emits nothing, but a node only runs while it is part of a
+  // path to the destination, so route it there through a silent gain.
+  silentSink = ctx.createGain();
+  silentSink.gain.value = 0;
+  captureNode.connect(silentSink).connect(ctx.destination);
+
+  playbackNode = new AudioWorkletNode(ctx, 'playback-processor', {
+    numberOfInputs: 0,
+    numberOfOutputs: 1,
+    outputChannelCount: [1],
+    processorOptions: {
+      targetFrames: 3,
+      highFrames: 5,
+      maxFrames: 25,
+      statEvery: Math.round(audio.sampleRate / 128),
+    },
+  });
+  playbackNode.port.onmessage = (e) => {
+    if (e.data && e.data.stat) {
+      queued = e.data.queued;
+      if (e.data.underruns > underruns) {
+        underruns = e.data.underruns;
+        log('jitter: underrun, refilling buffer (' + underruns + ' total)');
+      }
+      if (e.data.shed > shed) {
+        const gave = (e.data.shed - shed) * audio.frameMs;
+        shed = e.data.shed;
+        log('jitter: buffer too deep, gave back ' + gave + 'ms of delay');
+      }
+    }
+  };
+
+  log('graph: mic -> capture(' + frameSize + ') -> encoder -> ws');
+  log('graph: ws -> decoder -> jitter(3 frames, ' + 3 * audio.frameMs + 'ms) -> out');
+}
+
+// routeOutput decides how playback reaches the speakers, picking whichever
+// device selection API this browser offers.
+async function routeOutput() {
+  if (typeof ctx.setSinkId === 'function') {
+    outputApi = 'context';
+    playbackNode.connect(ctx.destination);
+    log('output: AudioContext.setSinkId available, device is selectable');
+  } else if (typeof sinkEl.setSinkId === 'function') {
+    outputApi = 'element';
+    // Route through a media element, the only object older browsers let you
+    // point at a specific output device.
+    streamDest = ctx.createMediaStreamDestination();
+    playbackNode.connect(streamDest);
+    sinkEl.srcObject = streamDest.stream;
+    try {
+      await sinkEl.play();
+    } catch (e) {
+      err('output: media element refused to start: ' + e.message);
+    }
+    log('output: HTMLMediaElement.setSinkId available, device is selectable');
+  } else {
+    outputApi = null;
+    playbackNode.connect(ctx.destination);
+    log('output: no setSinkId in this browser, following the system default');
+  }
+  // There is no web API for the earpiece and loudspeaker switch on a phone;
+  // setSinkId picks a device, and on mobile the system owns the routing.
+  await refreshOutputs();
+}
+
+async function refreshOutputs() {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    outputs = devices.filter((d) => d.kind === 'audiooutput');
+    log('output: ' + outputs.length + ' device(s) offered by the browser');
+  } catch (e) {
+    outputs = [];
+    err('output: could not list devices: ' + e.message);
+  }
+  renderDevices();
+}
+
+function renderDevices() {
+  const list = $('device-list');
+  list.textContent = '';
+  if (!outputApi) {
+    const p = document.createElement('p');
+    p.textContent = 'This browser cannot choose an output device.';
+    list.append(p);
+    return;
+  }
+  if (outputs.length === 0) {
+    const p = document.createElement('p');
+    p.textContent = 'No selectable outputs. The system decides where audio goes, ' +
+      'and the earpiece or loudspeaker switch on a phone is not exposed to the web.';
+    list.append(p);
+    return;
+  }
+  outputs.forEach((d, i) => {
+    const b = document.createElement('button');
+    b.textContent = d.label || ('output ' + (i + 1));
+    b.setAttribute('aria-checked', String(d.deviceId === currentSink ||
+      (currentSink === '' && (d.deviceId === 'default' || i === 0))));
+    b.onclick = () => selectOutput(d.deviceId, b.textContent);
+    list.append(b);
+  });
+}
+
+async function selectOutput(deviceId, label) {
+  try {
+    if (outputApi === 'context') await ctx.setSinkId(deviceId);
+    else if (outputApi === 'element') await sinkEl.setSinkId(deviceId);
+    currentSink = deviceId;
+    ok('output: switched to ' + label);
+  } catch (e) {
+    err('output: could not switch: ' + e.message);
+  }
+  renderDevices();
+}
+
+// ----------------------------------------------------------- audio in, out --
+
+// onCaptured encodes one frame of microphone audio.
+function onCaptured(pcm) {
+  txLevel = muted ? 0 : level(pcm);
+  if (muted || !encoder || encoder.state !== 'configured') {
+    micTs += frameUs; // keep the clock running so timestamps stay continuous
+    return;
+  }
+  const data = new AudioData({
+    format: 'f32',
+    sampleRate: audio.sampleRate,
+    numberOfFrames: pcm.length,
+    numberOfChannels: audio.channels,
+    timestamp: micTs,
+    data: pcm,
+  });
+  micTs += frameUs;
+  try {
+    encoder.encode(data);
+  } finally {
+    data.close();
+  }
+}
+
+// onEncoded frames an Opus packet and puts it on the wire.
+function onEncoded(chunk) {
+  if (!sock || sock.readyState !== WebSocket.OPEN) return;
+
+  // A socket that cannot keep up will queue everything handed to it, and that
+  // queue is pure latency: the listener hears audio recorded seconds ago. Drop
+  // instead, so a stall costs a gap rather than permanent delay.
+  const ceiling = Math.max(512, Math.round(audio.bitrate / 8 * 0.2));
+  if (sock.bufferedAmount > ceiling) {
+    txStalled++;
+    return;
+  }
+
+  const buf = new ArrayBuffer(5 + chunk.byteLength);
+  const view = new DataView(buf);
+  view.setUint8(0, 0x01);         // message type: audio
+  view.setUint32(1, txSeq >>> 0); // sequence number
+  chunk.copyTo(new Uint8Array(buf, 5));
+  txSeq = (txSeq + 1) >>> 0;
+  sock.send(buf);
+  txPackets++;
+  txBytes += buf.byteLength;
+}
+
+// onDecoded hands PCM to the jitter buffer running in the audio thread.
+function onDecoded(frame) {
+  const opts = { planeIndex: 0, format: 'f32-planar' };
+  let pcm;
+  try {
+    pcm = new Float32Array(frame.allocationSize(opts) / 4);
+    frame.copyTo(pcm, opts);
+  } catch (e) {
+    frame.close();
+    err('decoder: copy failed ' + e.message);
+    return;
+  }
+  frame.close();
+  rxLevel = level(pcm);
+  playbackNode.port.postMessage(pcm, [pcm.buffer]);
+}
+
+function onAudioMessage(buf) {
+  const bytes = new Uint8Array(buf);
+  if (bytes.length <= 5 || bytes[0] !== 0x01) return;
+  const seq = new DataView(buf).getUint32(1);
+
+  if (lastSeq !== null) {
+    const gap = (seq - lastSeq - 1) >>> 0;
+    // A large value means reordering rather than loss; TCP rules that out, so
+    // only count small forward gaps.
+    if (gap > 0 && gap < 1000) rxLost += gap;
+  }
+  lastSeq = seq;
+
+  rxPackets++;
+  rxBytes += bytes.length;
+  if (!sawFirstPacket) {
+    sawFirstPacket = true;
+    ok('rx: first packet, ' + (bytes.length - 5) + ' byte opus frame');
+  }
+
+  if (!decoder || decoder.state !== 'configured') return;
+  decoder.decode(new EncodedAudioChunk({
+    type: 'key', // every Opus packet stands alone
+    timestamp: rxTs,
+    duration: frameUs,
+    data: buf.slice(5),
+  }));
+  rxTs += frameUs;
+}
+
+// -------------------------------------------------------------- signalling --
+
+function send(obj) {
+  if (sock && sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(obj));
+}
+
+function sendState() {
+  send({ type: 'state', muted, active });
+}
+
+function onControl(msg) {
+  switch (msg.type) {
+    case 'hello':
+      selfId = msg.self;
+      peerId = msg.peer || null;
+      peerActive = false;
+      peerMuted = false;
+      isFirst = !!msg.first;
+      if (msg.audio) audio = msg.audio;
+      frameSize = Math.round(audio.sampleRate * audio.frameMs / 1000);
+      frameUs = audio.frameMs * 1000;
+      ok('net: session ' + selfId + ' room ' + msg.room +
+         (isFirst ? ' (first here, you place the call)' : ' (second here, you answer)'));
+      log('net: negotiated opus ' + audio.sampleRate + 'Hz ' + audio.channels + 'ch ' +
+          audio.frameMs + 'ms ' + audio.bitrate + 'bps');
+      break;
+    case 'role':
+      isFirst = !!msg.first;
+      log('role: ' + (isFirst ? 'you now have the line and may place the call'
+                              : 'the other party has the line'));
+      break;
+    case 'peer-join':
+      peerId = msg.peer;
+      peerActive = false;
+      peerMuted = false;
+      clearBusy(); // somebody is back, stop beeping at the empty line
+      ok('peer: ' + peerId + ' joined');
+      resetDecoder();
+      break;
+    case 'peer-leave':
+      log('peer: ' + (msg.peer || peerId) + ' left');
+      peerId = null;
+      peerActive = false;
+      rxLevel = 0;
+      resetDecoder();
+      if (state === 'live' && everConnected) {
+        everConnected = false;
+        startBusy();
+      }
+      break;
+    case 'peer-state':
+      peerMuted = !!msg.muted;
+      peerActive = !!msg.active;
+      log('peer: ' + (peerActive ? 'picked up' : 'on the line') +
+          ', microphone ' + (peerMuted ? 'muted' : 'live'));
+      break;
+    case 'peer-echo':
+      // Hand the far side's own timestamp straight back to it.
+      send({ type: 'echo-reply', t: msg.t });
+      break;
+    case 'peer-echo-reply':
+      // Timer precision is deliberately coarse in browsers, so a loopback
+      // call legitimately measures zero. Zero is an answer, not a missing one.
+      rtt = Math.max(0, performance.now() - msg.t);
+      break;
+    case 'error':
+      err('server: ' + msg.code + ': ' + msg.message);
+      stateError = msg.message;
+      stopped = true; // a refusal is final, reconnecting would be refused too
+      break;
+  }
+  render();
+}
+
+// connect opens the socket and resolves once the server has said hello.
+function connect() {
+  const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') +
+    location.host + '/ws/' + ROOM;
+  log('net: connecting ' + url);
+
+  return new Promise((resolve, reject) => {
+    let greeted = false;
+    sock = new WebSocket(url);
+    sock.binaryType = 'arraybuffer';
+
+    sock.onopen = () => ok('net: websocket open');
+
+    sock.onmessage = (e) => {
+      if (typeof e.data === 'string') {
+        let msg;
+        try {
+          msg = JSON.parse(e.data);
+        } catch (_) {
+          return;
+        }
+        onControl(msg);
+        if (msg.type === 'hello' && !greeted) {
+          greeted = true;
+          resolve();
+        }
+        return;
+      }
+      onAudioMessage(e.data);
+    };
+
+    sock.onerror = () => err('net: socket error');
+
+    sock.onclose = (e) => {
+      log('net: closed code=' + e.code + (e.reason ? ' reason=' + e.reason : ''),
+          e.code === 1000 ? null : 'err');
+      peerId = null;
+      peerActive = false;
+      if (!greeted) {
+        reject(new Error(stopped ? 'refused by the server' : 'closed before hello'));
+        return;
+      }
+      if (stopped) return;
+      scheduleReconnect();
+      render();
+    };
+  });
+}
+
+function scheduleReconnect() {
+  if (stopped) return;
+  log('net: reconnecting in ' + (reconnectDelay / 1000).toFixed(1) + 's');
+  setTimeout(async () => {
+    try {
+      await connect();
+      reconnectDelay = 1000;
+      resetDecoder();
+      sendState();
+      ok('net: reconnected');
+    } catch (e) {
+      reconnectDelay = Math.min(reconnectDelay * 2, 10000);
+      scheduleReconnect();
+    }
+  }, reconnectDelay);
+}
+
+// -------------------------------------------------------------- the dialer --
+
+async function startAudio() {
+  log('mic: requesting access');
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      channelCount: audio.channels,
+      sampleRate: audio.sampleRate,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+    video: false,
+  });
+  micTrack = stream.getAudioTracks()[0];
+  const s = micTrack.getSettings();
+  ok('mic: ' + (micTrack.label || 'default device'));
+  log('mic: ' + (s.sampleRate || audio.sampleRate) + 'Hz ' + (s.channelCount || 1) + 'ch' +
+      ' aec=' + (s.echoCancellation ? 'on' : 'off') +
+      ' ns=' + (s.noiseSuppression ? 'on' : 'off') +
+      ' agc=' + (s.autoGainControl ? 'on' : 'off'));
+
+  // Built inside the click that picked up, and with the microphone already
+  // live, so the context starts without running into the autoplay policy.
+  ctx = new AudioContext({ sampleRate: audio.sampleRate, latencyHint: 'interactive' });
+  ctx.onstatechange = () => log('audio: state ' + ctx.state);
+  log('audio: context rate=' + ctx.sampleRate + 'Hz state=' + ctx.state +
+      ' latency=' + ((ctx.baseLatency || 0) * 1000).toFixed(1) + 'ms');
+  if (ctx.sampleRate !== audio.sampleRate) {
+    throw new Error('opus needs ' + audio.sampleRate + 'Hz, this device gave ' + ctx.sampleRate + 'Hz');
+  }
+  if (ctx.state === 'suspended') await ctx.resume();
+
+  await ctx.audioWorklet.addModule('/worklets/capture-processor.js');
+  log('worklet: capture-processor registered');
+  await ctx.audioWorklet.addModule('/worklets/playback-processor.js');
+  log('worklet: playback-processor registered');
+
+  await setupEncoder();
+  await setupDecoder();
+  setupGraph();
+  await routeOutput();
+}
+
+function stopAudio() {
+  try {
+    if (encoder && encoder.state !== 'closed') encoder.close();
+    if (decoder && decoder.state !== 'closed') decoder.close();
+  } catch (e) {
+    // Closing a codec that already failed is not worth reporting.
+  }
+  encoder = decoder = null;
+
+  for (const node of [sourceNode, captureNode, playbackNode, silentSink, streamDest]) {
+    if (node) node.disconnect();
+  }
+  sourceNode = captureNode = playbackNode = silentSink = streamDest = null;
+
+  if (sinkEl.srcObject) sinkEl.srcObject = null;
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = null;
+  micTrack = null;
+
+  if (ctx) {
+    ctx.close();
+    ctx = null;
+  }
+  txLevel = rxLevel = 0;
+  muted = false;
+  outputApi = null;
+  outputs = [];
+}
+
+async function pickUp() {
+  $('call').disabled = true;
+  log('call: picking up');
+  try {
+    await startAudio();
+  } catch (e) {
+    err('panic: ' + (e.name === 'NotAllowedError' ? 'microphone permission denied' : e.message));
+    stateError = 'could not start audio';
+    stopAudio();
+    setState('error');
+    return;
+  }
+  active = true;
+  callStart = performance.now();
+  sendState();
+  setState('live');
+  ok('call: audio running, press m to mute');
+}
+
+function hangUp() {
+  log('call: hanging up');
+  stopTone();
+  ringWanted = null;
+  clearBusy();
+  everConnected = false;
+  active = false;
+  sendState();
+  stopAudio();
+  stopped = true;
+  if (sock) sock.close(1000, 'hung up');
+  sock = null;
+  peerId = null;
+  peerActive = false;
+  setState('ended');
+}
+
+async function onCallKey() {
+  if (state === 'live') return hangUp();
+  if (state === 'ended') {
+    log('call: redialling');
+    stopped = false;
+    reconnectDelay = 1000;
+    try {
+      await connect();
+    } catch (e) {
+      err('panic: ' + e.message);
+      stateError = 'could not reach the server';
+      setState('error');
+      return;
+    }
+    setState('idle');
+    if (!mayInitiate()) {
+      log('call: the other party has the line now, waiting for them to call');
+      return;
+    }
+  }
+  await pickUp();
+}
+
+function toggleMute() {
+  if (state !== 'live') return;
+  muted = !muted;
+  if (micTrack) micTrack.enabled = !muted;
+  sendState();
+  log('mic: ' + (muted ? 'muted' : 'live'));
+  render();
+}
+
+// ------------------------------------------------------------------- stats --
+
+function startEchoProbe() {
+  setInterval(() => {
+    if (state !== 'live' || !peerId) {
+      rtt = null;
+      return;
+    }
+    send({ type: 'echo', t: performance.now() });
+  }, 2000);
+}
+
+let lastStat = { tx: 0, rx: 0, at: performance.now() };
+function startStats() {
+  setInterval(() => {
+    const now = performance.now();
+    const dt = (now - lastStat.at) / 1000;
+    const txKbps = (txBytes - lastStat.tx) * 8 / dt / 1000;
+    const rxKbps = (rxBytes - lastStat.rx) * 8 / dt / 1000;
+    const moved = txBytes !== lastStat.tx || rxBytes !== lastStat.rx;
+    lastStat = { tx: txBytes, rx: rxBytes, at: now };
+    if (!moved) return;
+    const p = latencyParts();
+    log('lat: mouth to ear about ' + Math.round(p.total) + 'ms = net ' +
+        Math.round(p.network) + ' + jitter ' + Math.round(p.buffer) +
+        ' + frame ' + Math.round(p.frame) + ' + output ' + Math.round(p.output));
+    log('stat: tx ' + txPackets + 'p ' + txKbps.toFixed(1) + 'kbit/s | ' +
+        'rx ' + rxPackets + 'p ' + rxKbps.toFixed(1) + 'kbit/s | ' +
+        'jbuf ' + queued + 'f/' + queued * audio.frameMs + 'ms' +
+        (rtt === null ? '' : ' | rtt ' + rtt.toFixed(0) + 'ms') +
+        ' | shed ' + shed + ' | underruns ' + underruns +
+        ' | lost ' + rxLost +
+        (txStalled ? ' | tx-stalled ' + txStalled : ''));
+  }, 5000);
+}
+
+// -------------------------------------------------------------------- boot --
+
+function wireControls() {
+  $('call').onclick = onCallKey;
+  $('mute').onclick = toggleMute;
+
+  $('speaker').onclick = async () => {
+    const panel = $('devices');
+    if (panel.hidden) await refreshOutputs();
+    panel.hidden = !panel.hidden;
+  };
+
+  $('copy').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(location.href);
+      $('copy').textContent = 'copied';
+      setTimeout(() => ($('copy').textContent = 'copy'), 1200);
+    } catch (e) {
+      err('could not copy the url: ' + e.message);
+    }
+  };
+
+  window.addEventListener('pointerdown', primeRinger);
+  window.addEventListener('keydown', primeRinger);
+
+  window.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'BUTTON') return;
+    if (e.key === 'm' || e.key === 'M') toggleMute();
+  });
+
+  window.addEventListener('beforeunload', () => {
+    if (sock) sock.close(1000, 'page closed');
+  });
+}
+
+async function boot() {
+  $('line-id').textContent = ROOM;
+  const link = $('share-link');
+  link.href = location.href;
+  link.textContent = location.href;
+
+  wireControls();
+  startTimer();
+  startStats();
+  startEchoProbe();
+  requestAnimationFrame(paintMeters);
+
+  log('websocket-audio-server: two party opus over a websocket');
+  log('room: ' + ROOM);
+  log('share this url with the other party: ', null, location.href);
+
+  const checks = [
+    probe('secure context', window.isSecureContext),
+    probe('AudioContext', typeof AudioContext !== 'undefined'),
+    probe('AudioWorklet', typeof AudioWorkletNode !== 'undefined'),
+    probe('mediaDevices.getUserMedia', !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)),
+    probe('WebCodecs AudioEncoder', typeof AudioEncoder !== 'undefined'),
+    probe('WebCodecs AudioDecoder', typeof AudioDecoder !== 'undefined'),
+  ];
+  if (checks.includes(false)) {
+    err('panic: this browser is missing what the call needs');
+    if (!window.isSecureContext) err('hint: microphones need https, or localhost');
+    if (typeof AudioEncoder === 'undefined') err('hint: WebCodecs is in Chrome, Edge, and Firefox 130+');
+    stateError = 'browser not supported';
+    setState('error');
+    return;
+  }
+
+  showRingGate();
+  await armRinger();
+
+  try {
+    await connect();
+  } catch (e) {
+    if (stopped) err('panic: this call already has two parties, open a new url');
+    else err('panic: could not reach the server: ' + e.message);
+    stateError = stopped ? 'the call is full' : 'no connection to the server';
+    setState('error');
+    return;
+  }
+
+  setState('idle');
+  log('call: press the green key to pick up');
+}
+
+boot().catch((e) => {
+  err('panic: ' + (e && e.message ? e.message : e));
+  stateError = 'startup failed';
+  setState('error');
+});

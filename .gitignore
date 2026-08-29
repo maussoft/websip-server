@@ -1,0 +1,3 @@
+# Local development certificates and keys are generated, never committed.
+deploy/certs/
+websocket-audio-server

@@ -1,0 +1,319 @@
+// Command websocket-audio-server serves a two party audio call over a
+// WebSocket. Opening /new mints a random call URL; share that URL with the one
+// other party and the two browsers stream Opus to each other through this
+// process. The server relays packets, it never decodes them, so it needs no
+// cgo and no dependencies outside the standard library.
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"io/fs"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/mevdschee/websocket-audio-server/internal/hub"
+	"github.com/mevdschee/websocket-audio-server/internal/ws"
+)
+
+//go:embed web
+var embeddedWeb embed.FS
+
+// idAlphabet leaves out characters that are easy to misread when a call URL is
+// dictated over the phone: i, l, o, 0 and 1.
+const idAlphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+
+const (
+	idGroups   = 3
+	idGroupLen = 4
+)
+
+// newRoomID returns an id like "k7f3-9q2m-x4bt", roughly 59 bits of entropy.
+func newRoomID() string {
+	n := idGroups * idGroupLen
+	out := make([]byte, 0, n+idGroups-1)
+	buf := make([]byte, 1)
+	for i := 0; i < n; i++ {
+		if i > 0 && i%idGroupLen == 0 {
+			out = append(out, '-')
+		}
+		// Rejection sampling keeps every character equally likely.
+		for {
+			if _, err := rand.Read(buf); err != nil {
+				panic("no entropy available: " + err.Error())
+			}
+			if int(buf[0]) < 256-256%len(idAlphabet) {
+				out = append(out, idAlphabet[int(buf[0])%len(idAlphabet)])
+				break
+			}
+		}
+	}
+	return string(out)
+}
+
+// validRoomID checks the shape of an id from a URL before it reaches the hub.
+func validRoomID(id string) bool {
+	if len(id) != idGroups*idGroupLen+idGroups-1 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if (i+1)%(idGroupLen+1) == 0 {
+			if id[i] != '-' {
+				return false
+			}
+			continue
+		}
+		if !strings.ContainsRune(idAlphabet, rune(id[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+func main() {
+	addr := flag.String("addr", ":8080", "address to listen on")
+	dev := flag.Bool("dev", false, "serve web assets from ./web instead of the embedded copy")
+	certFile := flag.String("cert", "", "TLS certificate file")
+	keyFile := flag.String("key", "", "TLS key file")
+	selfTLS := flag.Bool("tls", false, "serve https with a self-signed certificate generated at startup")
+	tlsHosts := flag.String("tls-hosts", "localhost,127.0.0.1,::1", "comma separated names and IPs to put in the self-signed certificate")
+	maxRooms := flag.Int("max-rooms", 1024, "maximum concurrent calls, 0 for unlimited")
+	bitrate := flag.Int("bitrate", 24000, "Opus bitrate in bits per second")
+	frameMs := flag.Int("frame-ms", 20, "Opus frame duration in milliseconds")
+	flag.Parse()
+
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	var webFS fs.FS
+	if *dev {
+		webFS = os.DirFS("web")
+		log.Info("serving web assets from disk", "dir", "./web")
+	} else {
+		sub, err := fs.Sub(embeddedWeb, "web")
+		if err != nil {
+			log.Error("embedded assets unavailable", "err", err)
+			os.Exit(1)
+		}
+		webFS = sub
+	}
+
+	h := hub.New(hub.Config{
+		Audio: hub.AudioConfig{
+			SampleRate: 48000,
+			Channels:   1,
+			FrameMs:    *frameMs,
+			Bitrate:    *bitrate,
+		},
+		MaxRooms:     *maxRooms,
+		PingInterval: 15 * time.Second,
+		Logger:       log,
+	})
+
+	upgrader := &ws.Upgrader{
+		// An Opus packet at these settings is well under 200 bytes; 8 KiB is
+		// generous and still refuses anything that looks like an attack.
+		MaxMessageSize: 8 << 10,
+		ReadTimeout:    45 * time.Second,
+		WriteTimeout:   10 * time.Second,
+	}
+
+	callPage, err := fs.ReadFile(webFS, "call.html")
+	if err != nil && !*dev {
+		log.Error("call.html missing from assets", "err", err)
+		os.Exit(1)
+	}
+
+	mux := routes(serverDeps{
+		hub:      h,
+		upgrader: upgrader,
+		webFS:    webFS,
+		dev:      *dev,
+		callPage: callPage,
+		log:      log,
+	})
+
+	tlsConfig := &tls.Config{}
+	useTLS := *certFile != ""
+	if *selfTLS && *certFile == "" {
+		cert, fingerprint, err := selfSignedCert(strings.Split(*tlsHosts, ","))
+		if err != nil {
+			log.Error("could not generate certificate", "err", err)
+			os.Exit(1)
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
+		useTLS = true
+		log.Info("generated self-signed certificate", "hosts", *tlsHosts, "sha256", fingerprint)
+		log.Info("the browser will warn about it; accepting the warning still yields a secure context")
+	}
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig:         tlsConfig,
+		// Hijacking a connection needs HTTP/1.1, so keep HTTP/2 off even
+		// when serving TLS.
+		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		scheme := "http"
+		if useTLS {
+			scheme = "https"
+		}
+		log.Info("listening", "addr", *addr, "url", scheme+"://localhost"+*addr+"/new")
+		var err error
+		if useTLS {
+			// Empty strings make ListenAndServeTLS use TLSConfig.Certificates.
+			err = srv.ListenAndServeTLS(*certFile, *keyFile)
+		} else {
+			err = srv.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("server stopped", "err", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	log.Info("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+
+// selfSignedCert mints a certificate for the given names so a call can be
+// tested over https on a hostname the browser would otherwise refuse to treat
+// as a secure context. It returns the SHA-256 fingerprint for verification.
+func selfSignedCert(hosts []string) (tls.Certificate, string, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	tmpl := x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{Organization: []string{"websocket-audio-server"}},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().AddDate(1, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			continue
+		}
+		if ip := net.ParseIP(h); ip != nil {
+			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
+		} else {
+			tmpl.DNSNames = append(tmpl.DNSNames, h)
+		}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	sum := sha256.Sum256(der)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, hex.EncodeToString(sum[:]), nil
+}
+
+// serverDeps is everything the HTTP routes need, gathered so tests can build
+// the same handler main does.
+type serverDeps struct {
+	hub      *hub.Hub
+	upgrader *ws.Upgrader
+	webFS    fs.FS
+	dev      bool
+	callPage []byte
+	log      *slog.Logger
+}
+
+// routes wires the four things this server does: mint a call URL, serve the
+// call page, carry the audio, and report what it is carrying.
+func routes(d serverDeps) *http.ServeMux {
+	mux := http.NewServeMux()
+
+	// Everything not matched below is a static asset.
+	mux.Handle("GET /", http.FileServer(http.FS(d.webFS)))
+
+	// The bare root has nothing to show: go straight to a fresh call.
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/new", http.StatusSeeOther)
+	})
+
+	// Minting a call URL is the entry point: land on a fresh random room.
+	mux.HandleFunc("GET /new", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, "/c/"+newRoomID(), http.StatusSeeOther)
+	})
+
+	// The call page itself. Both parties open the same URL.
+	mux.HandleFunc("GET /c/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !validRoomID(r.PathValue("id")) {
+			http.NotFound(w, r)
+			return
+		}
+		page := d.callPage
+		if d.dev {
+			// Reread on every request so edits show up without a restart.
+			if b, err := fs.ReadFile(d.webFS, "call.html"); err == nil {
+				page = b
+			}
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write(page)
+	})
+
+	// The audio transport.
+	mux.HandleFunc("GET /ws/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if !validRoomID(id) {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := d.upgrader.Upgrade(w, r)
+		if err != nil {
+			d.log.Info("handshake failed", "err", err, "addr", r.RemoteAddr)
+			return
+		}
+		d.hub.Serve(id, conn)
+	})
+
+	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		enc.Encode(map[string]any{"rooms": d.hub.Snapshot()})
+	})
+
+	return mux
+}

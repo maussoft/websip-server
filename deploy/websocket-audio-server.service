@@ -1,0 +1,43 @@
+# systemd unit for websocket-audio-server.
+#
+#   install -m 0755 websocket-audio-server /usr/local/bin/
+#   install -m 0644 deploy/websocket-audio-server.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now websocket-audio-server
+#
+# Apache terminates TLS, so this listens on the loopback only and speaks plain
+# HTTP. Nothing outside the machine can reach it directly.
+
+[Unit]
+Description=websocket-audio-server, two party opus calls over a websocket
+Documentation=https://github.com/mevdschee/websocket-audio-server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/websocket-audio-server -addr 127.0.0.1:8080
+Restart=on-failure
+RestartSec=2
+
+# The web assets are embedded in the binary and calls are held in memory, so
+# the service needs no files, no state and no privileges of any kind.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
