@@ -94,11 +94,12 @@ type outMsg struct {
 
 // Peer is one browser in a call.
 type Peer struct {
-	id   string
-	room *room
-	conn *ws.Conn
-	out  chan outMsg
-	done chan struct{}
+	id    string
+	token string // stable across reconnects, so a returning party is recognised
+	room  *room
+	conn  *ws.Conn
+	out   chan outMsg
+	done  chan struct{}
 
 	muted  atomic.Bool
 	active atomic.Bool // the browser has picked up, not merely opened the page
@@ -176,15 +177,26 @@ func newPeerID() string {
 }
 
 // Serve runs one browser's connection until it disconnects. It blocks.
-func (h *Hub) Serve(roomID string, conn *ws.Conn) {
+//
+// The token identifies the browser rather than the connection, so a party that
+// changed network can take its own slot back instead of being turned away by
+// the corpse of its previous connection.
+func (h *Hub) Serve(roomID, token string, conn *ws.Conn) {
 	p := &Peer{
-		id:   newPeerID(),
-		conn: conn,
-		out:  make(chan outMsg, h.cfg.SendQueue),
-		done: make(chan struct{}),
+		id:    newPeerID(),
+		token: token,
+		conn:  conn,
+		out:   make(chan outMsg, h.cfg.SendQueue),
+		done:  make(chan struct{}),
 	}
 
-	other, err := h.join(roomID, p)
+	other, stale, err := h.join(roomID, p)
+	if stale != nil {
+		// The same browser on a new connection. Drop the old one without
+		// telling the other party, because nobody actually left.
+		h.log.Info("reclaimed slot", "room", roomID, "peer", p.id, "replaced", stale.id)
+		_ = stale.conn.Close(ws.CloseGoingAway, "replaced by a new connection")
+	}
 	if err != nil {
 		b, _ := json.Marshal(map[string]string{
 			"type":    "error",
@@ -325,31 +337,50 @@ func (h *Hub) handleControl(p *Peer, data []byte) {
 	}
 }
 
-// join adds p to a room, creating it if needed, and returns the party already
-// there, if any.
-func (h *Hub) join(roomID string, p *Peer) (*Peer, error) {
+// join adds p to a room, creating it if needed. It returns the party already
+// there, and any earlier connection of p's own that it displaced.
+func (h *Hub) join(roomID string, p *Peer) (other, stale *Peer, err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r := h.rooms[roomID]
 	if r == nil {
 		if h.cfg.MaxRooms > 0 && len(h.rooms) >= h.cfg.MaxRooms {
-			return nil, ErrRoomFull
+			return nil, nil, ErrRoomFull
 		}
 		r = &room{id: roomID}
 		h.rooms[roomID] = r
 	}
-	if len(r.peers) >= 2 {
-		return nil, ErrRoomFull
+
+	// A browser whose network dropped reconnects before the server has noticed
+	// the old connection is dead. That is the same party returning, not a
+	// third one arriving, so give it its slot back.
+	if p.token != "" {
+		for i, q := range r.peers {
+			if q.token == p.token {
+				stale = q
+				stale.room = nil // its own teardown must not announce a departure
+				r.peers = append(r.peers[:i:i], r.peers[i+1:]...)
+				break
+			}
+		}
 	}
-	var other *Peer
+
+	if len(r.peers) >= 2 {
+		return nil, nil, ErrRoomFull
+	}
 	if len(r.peers) == 1 {
 		other = r.peers[0]
 	}
-	// Whoever finds the room empty owns the line.
-	p.first.Store(len(r.peers) == 0)
+	// Whoever finds the room empty owns the line. A party reclaiming its slot
+	// keeps whatever role it had.
+	if stale != nil {
+		p.first.Store(stale.first.Load())
+	} else {
+		p.first.Store(len(r.peers) == 0)
+	}
 	r.peers = append(r.peers, p)
 	p.room = r
-	return other, nil
+	return other, stale, nil
 }
 
 // leave removes p and tells the other party, dropping the room once empty.

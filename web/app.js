@@ -9,6 +9,28 @@ const logEl = $('log');
 const sinkEl = $('sink');
 const ROOM = location.pathname.replace(/^\/c\//, '');
 
+function randomHex(chars) {
+  const bytes = new Uint8Array(chars / 2);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// SESSION identifies this browser rather than this connection, so that moving
+// from wifi to mobile data reconnects as the same party instead of arriving as
+// a third one. It is kept per tab and survives a reload.
+const SESSION = (() => {
+  const key = 'websocket-audio-server.session';
+  try {
+    const stored = sessionStorage.getItem(key);
+    if (stored && /^[0-9a-f]{8,64}$/.test(stored)) return stored;
+    const fresh = randomHex(16);
+    sessionStorage.setItem(key, fresh);
+    return fresh;
+  } catch (e) {
+    return randomHex(16); // private mode, or storage switched off
+  }
+})();
+
 // ---------------------------------------------------------------- console --
 
 function stamp() {
@@ -73,7 +95,11 @@ let rtt = null;      // round trip through the server, null until measured
 let micTs = 0;
 
 let reconnectDelay = 1000;
-let stopped = false; // the server turned us away, or we hung up
+let stopped = false;  // the server turned us away, or we hung up
+let lineBusy = false; // the room looked full, which may only be temporary
+
+const BUSY_ATTEMPTS = 8;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let outputApi = null;  // 'context', 'element', or null
 let outputs = [];
@@ -302,6 +328,46 @@ async function armRinger() {
   log('ringer: the overlay is asking for the click that lifts this');
 }
 
+// ------------------------------------------------------------ the handheld --
+
+function isHandheld() {
+  return window.matchMedia('(pointer: coarse)').matches;
+}
+
+// enterFullscreen takes the whole screen on a phone. It must be called while
+// the tap is still on the stack, which is why it comes before anything that
+// awaits. iOS has no fullscreen for ordinary elements; installing the page to
+// the home screen is the way there, which the manifest already provides for.
+function enterFullscreen() {
+  if (!isHandheld()) return;
+  const el = document.documentElement;
+  if (!el.requestFullscreen) return;
+  el.requestFullscreen({ navigationUI: 'hide' })
+    .then(() => log('screen: fullscreen'))
+    .catch(() => { /* refused, and the page is fine without it */ });
+}
+
+// A call is a long stretch of not touching the screen, which is exactly when a
+// phone would otherwise lock itself.
+let wakeLock = null;
+
+async function keepScreenAwake() {
+  if (!navigator.wakeLock || wakeLock) return;
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.onrelease = () => { wakeLock = null; };
+    log('screen: staying awake for the call');
+  } catch (e) {
+    // Only allowed on a visible page, and not everywhere.
+  }
+}
+
+function releaseScreen() {
+  if (!wakeLock) return;
+  wakeLock.release().catch(() => {});
+  wakeLock = null;
+}
+
 // showRingGate asks for the one click the browser insists on before a page may
 // make a sound, and says plainly why it is asking. The click is the whole
 // point, so any click on the overlay will do. The rest of the phone carries on
@@ -316,6 +382,7 @@ function showRingGate() {
     if (dismissed) return;
     dismissed = true;
     gate.hidden = true;
+    enterFullscreen(); // first, while the tap still counts as one
     if (await ensureRingCtx()) {
       ok('ringer: armed by your click, this phone can ring now');
       primeRinger(); // a call may already have been waiting for this
@@ -911,7 +978,11 @@ function onControl(msg) {
     case 'error':
       err('server: ' + msg.code + ': ' + msg.message);
       stateError = msg.message;
-      stopped = true; // a refusal is final, reconnecting would be refused too
+      // A full room is not necessarily final. A party that dropped off the
+      // network still holds its slot until the server times it out, so this
+      // is worth waiting on; anything else is a real refusal.
+      if (msg.code === 'room_full') lineBusy = true;
+      else stopped = true;
       break;
   }
   render();
@@ -920,7 +991,7 @@ function onControl(msg) {
 // connect opens the socket and resolves once the server has said hello.
 function connect() {
   const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') +
-    location.host + '/ws/' + ROOM;
+    location.host + '/ws/' + ROOM + '?s=' + SESSION;
   log('net: connecting ' + url);
 
   return new Promise((resolve, reject) => {
@@ -966,12 +1037,36 @@ function connect() {
   });
 }
 
+// dial connects, waiting out a line that only looks full.
+async function dial() {
+  let wait = 1000;
+  for (let attempt = 1; attempt <= BUSY_ATTEMPTS; attempt++) {
+    lineBusy = false;
+    try {
+      await connect();
+      return true;
+    } catch (e) {
+      if (stopped || !lineBusy) throw e;
+      if (attempt === BUSY_ATTEMPTS) break;
+      log('net: the line is busy, trying again in ' + (wait / 1000).toFixed(1) + 's');
+      await sleep(wait);
+      wait = Math.min(wait * 1.6, 8000);
+    }
+  }
+  stopped = true;
+  return false;
+}
+
 function scheduleReconnect() {
   if (stopped) return;
   log('net: reconnecting in ' + (reconnectDelay / 1000).toFixed(1) + 's');
   setTimeout(async () => {
     try {
-      await connect();
+      if (!await dial()) {
+        stateError = 'the call is full';
+        setState('error');
+        return;
+      }
       reconnectDelay = 1000;
       resetDecoder();
       sendState();
@@ -1050,6 +1145,7 @@ function stopAudio() {
     ctx.close();
     ctx = null;
   }
+  releaseScreen();
   txLevel = rxLevel = 0;
   muted = false;
   outputApi = null;
@@ -1072,6 +1168,7 @@ async function pickUp() {
   callStart = performance.now();
   sendState();
   setState('live');
+  keepScreenAwake();
   ok('call: audio running, press m to mute');
 }
 
@@ -1099,7 +1196,7 @@ async function onCallKey() {
     stopped = false;
     reconnectDelay = 1000;
     try {
-      await connect();
+      await dial();
     } catch (e) {
       err('panic: ' + e.message);
       stateError = 'could not reach the server';
@@ -1182,6 +1279,11 @@ function wireControls() {
     }
   };
 
+  // A wake lock is dropped whenever the page is hidden, so take it again.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state === 'live') keepScreenAwake();
+  });
+
   window.addEventListener('pointerdown', primeRinger);
   window.addEventListener('keydown', primeRinger);
 
@@ -1208,7 +1310,7 @@ async function boot() {
   requestAnimationFrame(paintMeters);
 
   log('websocket-audio-server: two party opus over a websocket');
-  log('room: ' + ROOM);
+  log('room: ' + ROOM + '  session: ' + SESSION);
   log('share this url with the other party: ', null, location.href);
 
   const checks = [
@@ -1221,8 +1323,15 @@ async function boot() {
   ];
   if (checks.includes(false)) {
     err('panic: this browser is missing what the call needs');
-    if (!window.isSecureContext) err('hint: microphones need https, or localhost');
-    if (typeof AudioEncoder === 'undefined') err('hint: WebCodecs is in Chrome, Edge, and Firefox 130+');
+    if (!window.isSecureContext) {
+      err('hint: a microphone needs https, or localhost');
+    }
+    if (typeof AudioEncoder === 'undefined' || typeof AudioDecoder === 'undefined') {
+      err('hint: WebCodecs is missing, which is what encodes and decodes the opus');
+      err('hint: Chrome and Edge have it everywhere; Firefox has it on the desktop');
+      err('hint: from 130, and Firefox on Android has trailed the desktop here');
+    }
+    log('agent: ' + navigator.userAgent);
     stateError = 'browser not supported';
     setState('error');
     return;
@@ -1232,11 +1341,15 @@ async function boot() {
   await armRinger();
 
   try {
-    await connect();
+    if (!await dial()) {
+      err('panic: this call already has two parties, open a new url');
+      stateError = 'the call is full';
+      setState('error');
+      return;
+    }
   } catch (e) {
-    if (stopped) err('panic: this call already has two parties, open a new url');
-    else err('panic: could not reach the server: ' + e.message);
-    stateError = stopped ? 'the call is full' : 'no connection to the server';
+    err('panic: could not reach the server: ' + e.message);
+    stateError = 'no connection to the server';
     setState('error');
     return;
   }

@@ -69,6 +69,24 @@ func newRoomID() string {
 	return string(out)
 }
 
+// validToken checks the reconnect token a browser supplies to identify itself
+// across a change of network. It is opaque to the server, so only its shape
+// matters: enough to be unguessable, short enough not to be a place to put
+// anything else.
+func validToken(t string) bool {
+	if len(t) < 8 || len(t) > 64 {
+		return false
+	}
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // validRoomID checks the shape of an id from a URL before it reaches the hub.
 func validRoomID(id string) bool {
 	if len(id) != idGroups*idGroupLen+idGroups-1 {
@@ -123,7 +141,7 @@ func main() {
 			Bitrate:    *bitrate,
 		},
 		MaxRooms:     *maxRooms,
-		PingInterval: 15 * time.Second,
+		PingInterval: 10 * time.Second,
 		Logger:       log,
 	})
 
@@ -131,7 +149,7 @@ func main() {
 		// An Opus packet at these settings is well under 200 bytes; 8 KiB is
 		// generous and still refuses anything that looks like an attack.
 		MaxMessageSize: 8 << 10,
-		ReadTimeout:    45 * time.Second,
+		ReadTimeout:    30 * time.Second,
 		WriteTimeout:   10 * time.Second,
 	}
 
@@ -299,12 +317,18 @@ func routes(d serverDeps) *http.ServeMux {
 			http.NotFound(w, r)
 			return
 		}
+		// Identifies the browser rather than the connection, so one that
+		// changed network can take its own slot back.
+		token := r.URL.Query().Get("s")
+		if !validToken(token) {
+			token = ""
+		}
 		conn, err := d.upgrader.Upgrade(w, r)
 		if err != nil {
 			d.log.Info("handshake failed", "err", err, "addr", r.RemoteAddr)
 			return
 		}
-		d.hub.Serve(id, conn)
+		d.hub.Serve(id, token, conn)
 	})
 
 	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {

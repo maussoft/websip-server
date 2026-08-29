@@ -1,6 +1,14 @@
 <!doctype html>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a0c0f">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="belfabriek">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
 <title>websocket-audio-server</title>
 <style>
   :root {
@@ -22,6 +30,9 @@
     display: grid;
     place-items: center;
     padding: 16px;
+    /* A phone is held, tapped and never zoomed into. */
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
     background: radial-gradient(1200px 600px at 50% -10%, #16202b 0%, var(--bg) 60%);
     color: var(--text);
     font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -347,6 +358,41 @@
     cursor: pointer;
   }
   .gate-card button.go:hover { background: #46e08f; }
+
+  button { touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+
+  /* On a handheld, and in an installed app, the dialer is the whole screen
+     rather than a card floating on one. */
+  @media (max-width: 520px), (display-mode: standalone) {
+    body {
+      padding: 0;
+      display: block;
+      /* Dynamic units, so the collapsing browser bar does not cut the page. */
+      min-height: 100dvh;
+    }
+    .phone {
+      max-width: none;
+      min-height: 100dvh;
+      border: 0;
+      border-radius: 0;
+      box-shadow: none;
+      display: flex;
+      flex-direction: column;
+      padding: calc(14px + env(safe-area-inset-top))
+               calc(16px + env(safe-area-inset-right))
+               calc(16px + env(safe-area-inset-bottom))
+               calc(16px + env(safe-area-inset-left));
+    }
+    .line-id { font-size: 24px; }
+    /* The console takes whatever room is left over. */
+    .console { flex: 1; height: auto; min-height: 90px; }
+    .keys { gap: 30px; margin-top: 20px; }
+    .key { width: 60px; height: 60px; }
+    .key svg { width: 25px; height: 25px; }
+    .key.big { width: 78px; height: 78px; }
+    .key.big svg { width: 32px; height: 32px; }
+    .devices { left: 16px; right: 16px; bottom: calc(160px + env(safe-area-inset-bottom)); }
+  }
 
   [hidden] { display: none !important; }
 </style>

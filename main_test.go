@@ -335,6 +335,55 @@ func TestLineOwnershipMovesWhenTheFirstPartyLeaves(t *testing.T) {
 	}
 }
 
+func TestAReturningPartyReclaimsItsOwnSlot(t *testing.T) {
+	base := newTestServer(t)
+	room := newRoomID()
+	const aliceToken = "a1b2c3d4e5f60718"
+
+	alice := dial(t, base, "/ws/"+room+"?s="+aliceToken)
+	alice.expect("hello")
+	bob := dial(t, base, "/ws/"+room+"?s=00112233445566ff")
+	bob.expect("hello")
+	alice.expect("peer-join")
+
+	// Alice's phone moved from wifi to mobile data. Her old connection is
+	// still open as far as the server can tell, so a room that only counted
+	// its occupants would turn her away as a third party.
+	again := dial(t, base, "/ws/"+room+"?s="+aliceToken)
+	hello := again.expect("hello")
+	if hello["first"] != true {
+		t.Errorf("the returning party got first=%v, want the role it had", hello["first"])
+	}
+	if hello["peer"] == nil {
+		t.Error("the returning party should still see the other one")
+	}
+
+	// The connection she left behind is closed out rather than left to rot.
+	alice.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		op, _, err := alice.readFrame()
+		if err != nil || op == 0x8 {
+			break
+		}
+	}
+
+	// And the other party was never told that anybody left, because nobody did.
+	bob.conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	for {
+		op, payload, err := bob.readFrame()
+		if err != nil {
+			break
+		}
+		if op != ws.OpText {
+			continue
+		}
+		var msg map[string]any
+		if json.Unmarshal(payload, &msg) == nil && msg["type"] == "peer-leave" {
+			t.Fatal("the other party was told somebody left, but nobody did")
+		}
+	}
+}
+
 func TestPeerLeaveIsAnnounced(t *testing.T) {
 	base := newTestServer(t)
 	room := newRoomID()

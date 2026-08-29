@@ -114,6 +114,15 @@ The server sends `hello` on connect, then `peer-join`, `peer-leave` and
 `peer-state` as the other side comes and goes. A third browser opening the same
 URL gets an `error` with code `room_full` and is closed with status 4001.
 
+The socket carries a session token, `/ws/<id>?s=<token>`, which identifies the
+browser rather than the connection. A phone that moves from wifi to mobile data
+reconnects long before the server has noticed the old connection is dead, and
+without the token it would be counted as a third party and refused from its own
+call. With it the returning browser takes its own slot back, keeping the role
+it had, and the other party is never told that anybody left. The client also
+treats `room_full` as something to wait out rather than a refusal, because a
+slot held by a connection that is already gone frees itself.
+
 ## The page
 
 A dialer. The call URL is the line; opening it puts you on that line without
