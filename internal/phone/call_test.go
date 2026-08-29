@@ -301,7 +301,7 @@ func TestAnIncomingCallIsAcceptedAfterAnOutgoingOne(t *testing.T) {
 // to say why.
 func TestTheLineIsFreeAgainAfterACallThatWasRefused(t *testing.T) {
 	bn := newBench(t, "refused-room", 41400)
-	bn.pbx.refuse = 486 // busy here, arriving immediately
+	bn.pbx.refuse.Store(486) // busy here, arriving immediately
 
 	bn.b.say(map[string]any{"type": "state", "active": true, "muted": false})
 	bn.b.say(map[string]any{"type": "sip-dial", "target": "0201234567"})
@@ -314,7 +314,7 @@ func TestTheLineIsFreeAgainAfterACallThatWasRefused(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 
 	// The line must be free. Somebody calls in.
-	bn.pbx.refuse = 0
+	bn.pbx.refuse.Store(0)
 	mark := bn.b.mark()
 	bn.pbx.ring("call-after-refusal", "0612345678")
 	bn.b.awaitFrom(t, mark, "peer-join", nil, 5*time.Second)

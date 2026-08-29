@@ -558,8 +558,12 @@ func (l *line) digits(digits string) {
 // the dial that asked has returned.
 func (l *line) attach(md *media) bool {
 	l.mu.Lock()
-	if md.call != nil && l.endedEarly == md.call.ID {
-		l.endedEarly = ""
+	over := md.call != nil && l.endedEarly == md.call.ID
+	// Clear it either way. A call that was refused before it ever reached a
+	// room leaves a note behind too, and a note nobody comes to collect should
+	// not be waiting here for the next call.
+	l.endedEarly = ""
+	if over {
 		l.mu.Unlock()
 		l.log.Info("sip: the call was over before it reached the room")
 		close(md.left)

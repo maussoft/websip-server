@@ -182,6 +182,22 @@ func TestBytesAlwaysWritesOneCorrectContentLength(t *testing.T) {
 	}
 }
 
+func TestResponseWithAnEmptyReasonPhrase(t *testing.T) {
+	// Legal, and sent by real stacks. Rejecting it loses the final response to
+	// a call, which then hangs until the transaction times out.
+	m, err := ParseMessage([]byte("SIP/2.0 486 \r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if m.Status != 486 {
+		t.Errorf("status: %d", m.Status)
+	}
+	// The customary phrase fills in on the way back out.
+	if got := ReasonPhrase(m.Status); got != "Busy Here" {
+		t.Errorf("reason: %q", got)
+	}
+}
+
 func TestMalformedMessagesAreRejected(t *testing.T) {
 	for _, raw := range []string{
 		"",

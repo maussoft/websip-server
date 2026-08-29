@@ -167,6 +167,13 @@ Building the audio graph inside the click that picks up is also what keeps the
 autoplay policy out of the way. A page that already holds a microphone stream
 may start audio without asking for a further gesture.
 
+### The keypad
+
+The keypad dials out over the telephone line, and once a call is up the same
+keys send the tones an IVR asks for. On a desktop the number keys work
+straight from the keyboard: the first digit opens the keypad, backspace
+deletes, and enter dials.
+
 ### Who calls whom
 
 Either party may place the call. Whoever presses the green key first is the
@@ -297,6 +304,7 @@ routing patterns.
 
     go test ./...
     node telephony_test.js
+    node dialer_test.js
 
 The tests drive the server with their own WebSocket client rather than the one
 in `internal/ws`, so both ends of the framing get checked against each other.
@@ -308,6 +316,16 @@ That is not a hypothetical; it is what caught the phone matching the ACK to a
 
 `node telephony_test.js` checks the browser's G.711 and the filters around it,
 which is the only real signal processing anywhere in this program.
+`node dialer_test.js` runs the page itself against a stub browser, driving it
+through a call placed, a call received, a call refused and the keyboard. Both
+need only node, no framework and no browser.
+
+That last one earns its keep. The failure that prompted it was a call arriving
+after an outgoing one and being turned away, and it took two bugs at once: a
+switch that refuses a number answers before the dial that asked has returned,
+so the line was left holding a call that was already over, and a response whose
+reason phrase is empty, which is legal, was being rejected by the parser and
+never seen at all.
 
 There is also a test that registers with a real provider, skipped unless you
 point it at one:

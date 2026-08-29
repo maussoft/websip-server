@@ -5,10 +5,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
-	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -30,10 +30,9 @@ type testPBX struct {
 	pass  string
 
 	// refuse makes every INVITE fail with this status instead of being
-	// answered, which is what a wrong number or a busy extension does.
-	refuse int
-	// hangupAfter ends a call from this end once it is up.
-	hangupAfter time.Duration
+	// answered, which is what a wrong number or a busy extension does. It is
+	// set from the test and read on the switch's own goroutine.
+	refuse atomic.Int32
 
 	mu         sync.Mutex
 	contact    string       // where the phone said it can be reached
@@ -175,10 +174,10 @@ func (p *testPBX) onRequest(m sipMsg, from *net.UDPAddr) {
 		case p.invited <- m.header:
 		default:
 		}
-		if p.refuse != 0 {
+		if code := int(p.refuse.Load()); code != 0 {
 			// Straight to a final response, with no ringing in between: the
 			// switch already knows this call is not happening.
-			p.reply(m, from, strconv.Itoa(p.refuse)+" "+http.StatusText(p.refuse), "", "")
+			p.reply(m, from, strconv.Itoa(code)+" "+refusalPhrase(code), "", "")
 			return
 		}
 		p.reply(m, from, "180 Ringing", "Contact: <sip:pbx@"+p.addr()+">\r\n", "")
@@ -311,6 +310,19 @@ func (p *testPBX) ring(callID, fromNumber string) {
 		"Content-Type: application/sdp\r\n" +
 		"Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
 	p.conn.WriteToUDP([]byte(invite), to)
+}
+
+// refusalPhrase is the text a switch puts next to a refusal.
+func refusalPhrase(code int) string {
+	switch code {
+	case 404:
+		return "Not Found"
+	case 486:
+		return "Busy Here"
+	case 603:
+		return "Decline"
+	}
+	return "Refused"
 }
 
 // bye ends a call from the switch's side, which is the other way a call ends.

@@ -579,6 +579,13 @@ func ParseMessage(b []byte) (*Message, error) {
 
 	m := &Message{}
 	parts := strings.SplitN(lines[0], " ", 3)
+	// A response may carry an empty reason phrase, which RFC 3261 permits and
+	// some stacks send. Trailing whitespace has already been trimmed off by
+	// then, so it arrives as two fields rather than three, and insisting on
+	// three throws away a perfectly good final response.
+	if len(parts) == 2 && strings.HasPrefix(strings.ToUpper(parts[0]), "SIP/") {
+		parts = append(parts, "")
+	}
 	if len(parts) < 3 {
 		return nil, fmt.Errorf("%w: bad start line %q", ErrMalformed, lines[0])
 	}

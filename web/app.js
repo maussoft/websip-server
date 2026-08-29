@@ -1079,6 +1079,13 @@ function onControl(msg) {
       break;
     case 'sip-ended':
       log('line: the telephone call ended' + (msg.detail ? ': ' + msg.detail : ''));
+      // A call that was refused, or that failed before it ever reached this
+      // room, has no party to say goodbye on its behalf. Without this the
+      // page sits listening to its own ringback at a line that is not there.
+      if (state === 'live' && !peerActive) {
+        hangUp(false);
+        startBusy();
+      }
       break;
     case 'peer-bye':
       // The other party put its handset down. Do the same, and beep for a
@@ -1673,6 +1680,10 @@ async function dialOut() {
   callerNumber = target;
   callerName = '';
   send({ type: 'sip-dial', target });
+  // The number has gone to the call, so the pad is clear for the next one
+  // rather than quietly prefixing it with this one.
+  dialNumber = '';
+  paintDial();
   log('line: dialling ' + target);
   render();
 }
@@ -1722,27 +1733,40 @@ function wireControls() {
 
   window.addEventListener('keydown', (e) => {
     const tag = e.target.tagName;
-    if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT') return;
-    if (e.key === 'm' || e.key === 'M') { toggleMute(); return; }
+    // Typing into the settings form is typing, not dialling.
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    // Leave the browser's own shortcuts alone.
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+
     if (e.key === 'Escape') {
       $('settings').hidden = true;
       $('keypad').hidden = true;
       return;
     }
-    // Typing a number is dialling it, which is what a keyboard is for on a
-    // page shaped like a telephone.
+    if (e.key === 'm' || e.key === 'M') { toggleMute(); return; }
+
+    // The number keys dial. A telephone with a keyboard in front of it should
+    // let you use the keyboard, so the keypad opens on the first digit and
+    // fills in as you type. Note that a button keeps focus after it is
+    // clicked: refusing keys while one has it would mean the keyboard stopped
+    // working the moment you touched the keypad button with the mouse.
     if (/^[0-9*#+]$/.test(e.key)) {
-      if ($('settings').hidden) {
-        if (state !== 'live') openKeypad();
-        pressKey(e.key);
-      }
+      if (!$('settings').hidden) return;
+      if (state !== 'live') openKeypad();
+      pressKey(e.key);
+      e.preventDefault();
       return;
     }
-    if (e.key === 'Backspace' && !$('keypad').hidden) {
+    if ($('keypad').hidden) return;
+    if (e.key === 'Backspace') {
       dialNumber = dialNumber.slice(0, -1);
       paintDial();
+      e.preventDefault();
+      return;
     }
-    if (e.key === 'Enter' && !$('keypad').hidden) dialOut();
+    // Enter on a focused button is that button being pressed, and the browser
+    // is about to do it.
+    if (e.key === 'Enter' && tag !== 'BUTTON') dialOut();
   });
 
   window.addEventListener('beforeunload', () => {
