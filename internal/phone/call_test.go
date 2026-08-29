@@ -330,10 +330,10 @@ func TestTheLineIsFreeAgainAfterTheFarEndHangsUp(t *testing.T) {
 
 	bn.b.say(map[string]any{"type": "state", "active": true, "muted": false})
 	bn.b.say(map[string]any{"type": "sip-dial", "target": "0201234567"})
-	var contact string
+	var contact, callID string
 	select {
 	case h := <-bn.pbx.invited:
-		contact = uriIn(h["contact"])
+		contact, callID = uriIn(h["contact"]), h["call-id"]
 	case <-time.After(5 * time.Second):
 		t.Fatal("no INVITE reached the pbx")
 	}
@@ -341,7 +341,7 @@ func TestTheLineIsFreeAgainAfterTheFarEndHangsUp(t *testing.T) {
 		5*time.Second)
 
 	// The switch hangs up.
-	bn.pbx.bye("", contact)
+	bn.pbx.bye(callID, contact)
 	bn.b.await(t, "sip-ended", nil, 5*time.Second)
 	bn.b.await(t, "peer-leave", nil, 5*time.Second)
 	bn.b.say(map[string]any{"type": "state", "active": false, "muted": false})

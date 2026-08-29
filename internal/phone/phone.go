@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mevdschee/websocket-audio-server/internal/hub"
 	"github.com/mevdschee/websocket-audio-server/internal/opus"
@@ -219,6 +220,13 @@ type line struct {
 	regDetail string
 	call      *media
 	stopped   bool
+	// endedEarly is the id of a call that finished before the line had
+	// finished taking hold of it. A far end that refuses the moment it sees an
+	// INVITE gets its answer back before the dial has returned, so the ending
+	// arrives first and finds nothing to end. Without this note the attach
+	// that follows claims the line for a call that is already over, and
+	// nothing can get in afterwards.
+	endedEarly string
 }
 
 func (l *line) start() {
@@ -363,7 +371,9 @@ func (l *line) Incoming(c *sip.Call, offer []byte) {
 		Ptime:     l.m.cfg.FrameMs,
 	}.Build()
 
-	l.attach(md)
+	if !l.attach(md) {
+		return // the caller gave up while we were getting ready
+	}
 	l.log.Info("sip: ringing the browser",
 		"from", c.Remote.URI.User, "codec", choice.name)
 
@@ -429,18 +439,33 @@ func (l *line) Answered(c *sip.Call, answer []byte) {
 func (l *line) Ended(c *sip.Call, reason string) {
 	l.mu.Lock()
 	md := l.call
-	if md == nil || md.call != c {
-		l.mu.Unlock()
-		return
+	attached := md != nil && md.call == c
+	if !attached {
+		l.endedEarly = c.ID
 	}
-	l.call = nil
 	l.mu.Unlock()
 
-	l.log.Info("sip: call ended", "reason", reason)
-	// Tell the browser the call is over before the leg disappears, so its
-	// phone goes on hook rather than watching a party vanish.
-	md.leg.pushControl(map[string]any{"type": "bye"})
-	md.close()
+	l.log.Info("sip: call ended", "reason", reason, "attached", attached)
+	if attached {
+		// Tell the browser the call is over before the leg disappears, so its
+		// phone goes on hook rather than watching a party vanish.
+		md.leg.pushControl(map[string]any{"type": "bye"})
+		md.close()
+		// Keep hold of the line until the room has actually given the seat
+		// back. Clearing it any sooner lets the next call in to find a room
+		// that still has two parties in it, and it is turned away for a
+		// reason that has already stopped being true.
+		select {
+		case <-md.left:
+		case <-time.After(2 * time.Second):
+			l.log.Info("sip: the room was slow to release the call")
+		}
+		l.mu.Lock()
+		if l.call == md {
+			l.call = nil
+		}
+		l.mu.Unlock()
+	}
 	l.m.status(l.room, statusMsg{Type: "sip-ended", Detail: reason})
 	l.report()
 }
@@ -489,7 +514,11 @@ func (l *line) dial(target string) {
 	}
 	md.call = c
 	md.setState("calling")
-	l.attach(md)
+	if !l.attach(md) {
+		// The far end had already refused by the time the dial returned, so
+		// there is no call to put in the room; the ending has been reported.
+		return
+	}
 	l.log.Info("sip: dialling", "target", target)
 
 	// The browser is the caller here, so the line stays quiet until the far
@@ -523,8 +552,20 @@ func (l *line) digits(digits string) {
 }
 
 // attach puts the call into the room and wires the two directions together.
-func (l *line) attach(md *media) {
+//
+// It reports false when the call ended while this was being set up, which is
+// not as unlikely as it sounds: a switch that refuses a number answers before
+// the dial that asked has returned.
+func (l *line) attach(md *media) bool {
 	l.mu.Lock()
+	if md.call != nil && l.endedEarly == md.call.ID {
+		l.endedEarly = ""
+		l.mu.Unlock()
+		l.log.Info("sip: the call was over before it reached the room")
+		close(md.left)
+		md.close()
+		return false
+	}
 	l.call = md
 	l.mu.Unlock()
 
@@ -538,7 +579,12 @@ func (l *line) attach(md *media) {
 		md.rtp.Close()
 	}
 	go md.rtp.Receive(md.fromNetwork)
-	go l.m.h.ServeLine(l.room, md.leg)
+	go func() {
+		l.m.h.ServeLine(l.room, md.leg)
+		// The room has let go of the seat, which is what the ending waits for.
+		close(md.left)
+	}()
+	return true
 }
 
 // fromBrowserControl is the browser talking to the call: picking up, hanging
@@ -595,6 +641,8 @@ type media struct {
 
 	sentFirst bool
 	once      sync.Once
+	// left is closed once the room has released this call's seat.
+	left chan struct{}
 }
 
 // setState records how far the call has got.
@@ -646,6 +694,7 @@ func (l *line) openMedia(c *sip.Call, choice codecChoice) (*media, error) {
 		leg:   newLeg(sipAddr{l.settings.Server}),
 		codec: choice,
 		state: "ringing",
+		left:  make(chan struct{}),
 	}
 	return md, nil
 }
