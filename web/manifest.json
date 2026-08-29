@@ -1,0 +1,19 @@
+{
+  "name": "websocket-audio-server",
+  "short_name": "belfabriek",
+  "description": "Two party opus calls over a websocket",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0a0c0f",
+  "theme_color": "#0a0c0f",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
