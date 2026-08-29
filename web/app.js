@@ -184,19 +184,25 @@ function busyActive() {
   return busyUntil > 0 && performance.now() < busyUntil;
 }
 
-// startBusy beeps for a while after the other party hangs up, the way a phone
-// does, then falls quiet rather than nagging forever.
+// BUSY_MS is how long the busy tone beeps after the far end hangs up. It is
+// short on purpose: it is an explanation, not a punishment, and the line has
+// to be free again quickly because the other party may well be calling
+// straight back.
+const BUSY_MS = 3000;
+
+// startBusy beeps for a moment after the other party hangs up, the way a phone
+// does, and then puts this handset down too.
 function startBusy() {
-  busyUntil = performance.now() + 8000;
+  busyUntil = performance.now() + BUSY_MS;
   if (busyTimer) clearTimeout(busyTimer);
   busyTimer = setTimeout(() => {
     busyTimer = null;
     busyUntil = 0;
-    // The far end ended the call, so end this one too. Ringing at a line
-    // nobody is on would be worse than putting the handset down.
-    if (state === 'live' && !peerId) hangUp();
+    // The far end ended the call, so end this one too, and go back to waiting
+    // rather than ringing at a line nobody is on.
+    if (state === 'live') hangUp(false);
     else render();
-  }, 8100);
+  }, BUSY_MS + 100);
 }
 
 function clearBusy() {
@@ -408,9 +414,12 @@ function updateRinging() {
   // Either party may place the call, so the ring follows the green key rather
   // than the line: the one who pressed it first is the caller and hears
   // ringback, and the other one's phone rings until it picks up.
+  // A call arriving outranks the tail of a busy tone. The far end hanging up
+  // and calling straight back is common, and a leftover tone must not swallow
+  // the ring that follows it.
   let want = null;
-  if (busyActive()) want = 'busy';
-  else if (state === 'idle' && peerActive) want = 'incoming';
+  if (state === 'idle' && peerActive) want = 'incoming';
+  else if (busyActive()) want = 'busy';
   else if (state === 'live' && !peerActive) want = 'ringback';
 
   if (want === ringWanted) return;
@@ -960,6 +969,19 @@ function onControl(msg) {
         startBusy();
       }
       break;
+    case 'peer-bye':
+      // The other party put its handset down. Do the same, and beep for a
+      // moment so it is clear the call ended rather than merely went quiet.
+      log('peer: hung up');
+      peerActive = false;
+      peerMuted = false;
+      rxLevel = 0;
+      resetDecoder();
+      if (state === 'live') {
+        hangUp(false);
+        startBusy();
+      }
+      break;
     case 'peer-state':
       peerMuted = !!msg.muted;
       peerActive = !!msg.active;
@@ -1172,21 +1194,32 @@ async function pickUp() {
   ok('call: audio running, press m to mute');
 }
 
-function hangUp() {
+// hangUp puts the handset down. The line stays open, because the socket is
+// what keeps this browser on its call URL and a phone that has hung up is
+// still a phone that can be rung. Closing the socket instead is what leaves
+// the room, and after that nothing can reach this page until somebody presses
+// a key: the other party's ring would arrive at a browser that is no longer
+// there to hear it.
+//
+// tell is false when the far end is the one that ended the call, so that a
+// goodbye is not bounced straight back at it.
+function hangUp(tell = true) {
   log('call: hanging up');
   stopTone();
   ringWanted = null;
   clearBusy();
   everConnected = false;
+  const wasLive = state === 'live';
   active = false;
+  // Say plainly that the call is over rather than only that the microphone
+  // stopped, or the other party reads it as a call it is still placing and
+  // sits there listening to ringback.
+  if (tell && wasLive && peerId) send({ type: 'bye' });
   sendState();
   stopAudio();
-  stopped = true;
-  if (sock) sock.close(1000, 'hung up');
-  sock = null;
-  peerId = null;
   peerActive = false;
-  setState('ended');
+  // Back to waiting, unless the connection itself is what went away.
+  setState(sock && sock.readyState === WebSocket.OPEN ? 'idle' : 'ended');
 }
 
 async function onCallKey() {
