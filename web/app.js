@@ -1499,9 +1499,11 @@ function lineActive() {
 // only part of the telephone that is worth screen space when it is idle.
 function renderLine() {
   const chip = $('line-chip');
+  const notice = $('line-error');
   if (!chip) return;
   if (!sipSettings.enabled) {
     chip.hidden = true;
+    notice.hidden = true;
     return;
   }
   chip.hidden = false;
@@ -1533,6 +1535,16 @@ function renderLine() {
   $('line-chip-text').textContent = label;
   chip.title = [s.account, s.server, s.transport, s.detail]
     .filter(Boolean).join(' — ') || 'telephone line';
+
+  // A refused registration is nearly always a wrong password, and the chip is
+  // too small to say so. Put what the registrar answered on the page itself,
+  // where it is read, and let it lead back to the form that caused it.
+  const failed = s.state === 'failed';
+  notice.hidden = !failed;
+  if (failed) {
+    $('line-error-text').textContent =
+      'the telephone line was refused: ' + (s.detail || 'registration failed');
+  }
 }
 
 // fillSettings puts the stored account into the form.
@@ -1722,6 +1734,7 @@ function wireControls() {
   };
 
   $('cog').onclick = openSettings;
+  $('line-error').onclick = openSettings;
   $('settings-x').onclick = () => { $('settings').hidden = true; };
   $('sip-save').onclick = applySettings;
   $('sip-forget').onclick = forgetSettings;

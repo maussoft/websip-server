@@ -105,6 +105,27 @@
   }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
 
+  /* What the registrar said when it refused the account. A wrong password is
+     the commonest thing to get wrong here, and a tooltip on a small chip is
+     not somewhere anybody looks. */
+  .notice {
+    display: block;
+    width: 100%;
+    margin-top: 8px;
+    padding: 9px 12px;
+    background: #1d1113;
+    border: 1px solid #6b2b2b;
+    border-radius: 10px;
+    color: #f3b7b7;
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .notice:hover { background: #251517; }
+  .notice b { display: block; color: var(--red); font-weight: 600; }
+  .notice span { color: var(--dim); }
+
   .meters { margin-top: 12px; display: grid; gap: 6px; }
   .meter { display: flex; align-items: center; gap: 8px; }
   .meter span {
@@ -611,6 +632,11 @@
     <span id="status-text">starting</span>
     <span id="timer"></span>
   </div>
+
+  <button class="notice" id="line-error" hidden>
+    <b id="line-error-text"></b>
+    <span>check the account behind the cog</span>
+  </button>
 
   <div class="meters">
     <div class="meter"><span>you</span><div class="bar"><i id="tx-level"></i></div></div>

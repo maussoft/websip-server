@@ -220,8 +220,20 @@ async function dial(digits) {
   check('the pad stays dead until the line is up', els['keypad-key'].disabled === true,
         els['keypad-key'].title);
 
+  deliver({ type: 'sip-status', state: 'failed', detail: '403 Forbidden',
+            account: '1001@pbx.test' });
+  await sleep(20);
+  check('a refused registration says so on the page',
+        els['line-error'].hidden === false &&
+        els['line-error-text'].textContent.includes('403 Forbidden'),
+        els['line-error-text'].textContent);
+  check('and leaves the pad dead', els['keypad-key'].disabled === true,
+        els['keypad-key'].title);
+
   deliver({ type: 'sip-status', state: 'registered', account: '1001@pbx.test' });
   await sleep(20);
+  check('the refusal clears when the line comes up', els['line-error'].hidden === true,
+        els['line-error-text'].textContent);
   check('and comes alive once the line registers', els['keypad-key'].disabled === false,
         els['keypad-key'].title);
 
