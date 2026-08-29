@@ -345,13 +345,19 @@ function enterFullscreen() {
 let wakeLock = null;
 
 async function keepScreenAwake() {
-  if (!navigator.wakeLock || wakeLock) return;
+  if (!navigator.wakeLock) return;
+  // Safari drops the lock whenever the tab is backgrounded, even briefly, and
+  // the release event does not always arrive before the page is visible
+  // again. Trust the sentinel's own flag rather than our record of it, or a
+  // stale reference stops the lock from ever being taken again.
+  if (wakeLock && !wakeLock.released) return;
   try {
     wakeLock = await navigator.wakeLock.request('screen');
     wakeLock.onrelease = () => { wakeLock = null; };
     log('screen: staying awake for the call');
   } catch (e) {
-    // Only allowed on a visible page, and not everywhere.
+    // Only allowed on a visible page, and refused outright where the API is
+    // present but the platform will not honour it.
   }
 }
 
