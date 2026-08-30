@@ -8,7 +8,9 @@ the Go server relays the packets between them.
 It is also a telephone. Behind the badge in the header is a SIP account; give
 it one and the server registers with your provider and the calls that arrive
 ring the page, the way a desk phone does. The keypad dials out over the same
-line.
+line. Tick the notifications box and it rings with the page closed too: the
+server holds the line and pushes the call at the handset, with no Firebase
+project, no Apple developer account and no service to sign up for.
 
 The server is pure Go: standard library only, no dependencies, no cgo. It never
 decodes audio, not even for a telephone call. It checks that each packet is
@@ -39,7 +41,15 @@ serve the web assets from disk instead of the copy embedded in the binary.
 For the telephone line: `-sip=false` turns it off entirely, `-sip-rtp` sets the
 UDP port range call audio runs on (`40000-40200` by default) and `-sip-host`
 overrides the address advertised to the SIP server, for the cases where it
-cannot be worked out.
+cannot be worked out. `-sip-park` is how long a line stays registered after its
+page has closed (24h), and `-sip-ring` how long a call is held ringing while
+the handset it was pushed at wakes up (30s).
+
+For the notifications: `-push=false` turns them off, `-push-key` says where the
+signing keypair lives (`$STATE_DIRECTORY/vapid.key` under systemd, `vapid.key`
+otherwise), `-push-subject` sets the contact address put in the signed token,
+and `-push-local` allows push endpoints on private addresses, which only a test
+bench needs.
 
 `GET /api/stats` reports the live calls and what each party is sending.
 
@@ -72,8 +82,11 @@ Then, on the machine:
     certbot --apache -d ws.belfabriek.app
 
 Redeploying later is `scp` the new binary and `systemctl restart
-websocket-audio-server`. Calls in progress drop; there is nothing else to
-migrate, because a room exists only while its two browsers are connected.
+websocket-audio-server`. Calls in progress drop and so do the push
+subscriptions, which every browser sends again the next time it opens its call
+URL. The one thing that must survive is the signing key in the unit's
+`StateDirectory`: replace it and every browser that had subscribed goes quiet
+until it visits again.
 
 ### The one setting that will catch you
 
@@ -89,6 +102,7 @@ and it is a line in the vhost.
     systemctl status websocket-audio-server
     curl -sI https://ws.belfabriek.app/new | head -1        # expect 303
     curl -s https://ws.belfabriek.app/api/stats             # expect {"rooms":[]}
+    curl -s https://ws.belfabriek.app/api/push/key          # expect a base64url key
     journalctl -u websocket-audio-server -f              # joins, leaves, packet counts
 
 ## How it fits together
@@ -110,7 +124,9 @@ checked is how a server ends up forwarding whatever anyone sends.
     internal/sdp         session descriptions, enough of RFC 4566 for one stream
     internal/rtp         the audio of a telephone call, and its keypad tones
     internal/phone       the glue: a telephone call as a party in a room
+    internal/push        Web Push, so a call can ring a page nobody has open
     web/                 the page, which is only a boot log
+    web/sw.js            the service worker, which is the ring with no page
     web/telephony.js     G.711 and the resampling either side of it
     web/worklets/        capture framing and the jitter buffer
 
@@ -224,7 +240,8 @@ page tries to arm the ringer at load and reports which case it is in: armed,
 or waiting for the microphone grant, the site's autoplay permission, or a
 click. A flashing tab title runs alongside it, because it needs no permission
 at all and a tab that is not on screen may not be heard even when the page is
-allowed to ring.
+allowed to ring. None of this reaches a page that is not open at all, which is
+what the notifications below are for.
 
 ### About latency
 
@@ -258,8 +275,9 @@ Behind the badge in the header is a SIP account: the server, the credentials,
 and whether to register. They are kept in this browser's local storage and sent to the server
 over the same socket the call runs on, because the server is the thing that has
 to log in. It holds them in memory, never writes them anywhere and never logs
-them, and gives the account up as soon as the page closes. A line nobody is
-behind should not stay logged in.
+them. It gives the account up when the page closes, unless somebody has asked
+to be notified about that room, in which case the registration is held so the
+call can still be pushed at them.
 
 A call that arrives becomes the second party in the room, so the page rings, the
 green key answers and the red key hangs up, all of it the code that was already
@@ -325,6 +343,69 @@ code that is meant to be one particular phone.
 It is a working account with its password in it, so the code is worth the same
 care as the password: anyone who photographs it has the line.
 
+### Being rung with the page closed
+
+A telephone that only rings while its page is open is not much of a telephone.
+The notifications box in the settings is what fixes that, and it needs no
+account anywhere. The browser subscribes with its own vendor's push service and
+hands back an endpoint and two keys; the server posts to that endpoint a
+message encrypted to those keys and signed with a keypair it generated for
+itself. Chrome's endpoint is at Google, Firefox's at Mozilla and Safari's at
+Apple, and none of the three is signed up with, configured, or able to read a
+word of what it carries. Since iOS 16.4 that includes iPhones, for a page that
+has been added to the home screen.
+
+It is four short RFCs and no dependency: 8030 for the protocol, 8188 for the
+content encoding, 8291 for the key agreement that feeds it, and 8292 for the
+signature that says who sent it. `crypto/ecdh`, `crypto/ecdsa`, `crypto/aes`
+and thirty lines of HKDF over `crypto/hmac` cover all of it. The examples in
+8188 and 8291 are in the tests, byte for byte.
+
+The keypair is the server's whole identity to those push services. It is
+generated on first run and written to `vapid.key`, mode 0600, because every
+subscription a browser has made is bound to the public half. Generate a new one
+and every handset that had subscribed goes quiet. The page notices, at least:
+it compares the key it subscribed with against the one the server is offering
+and subscribes again when they differ, so a lost key costs a visit rather than
+being permanent.
+
+Behind that sits the other half of it, which is that the line now outlives the
+page. When the last browser leaves a room the registration is kept standing for
+`-sip-park`, so the call still arrives. The notification goes out with the
+caller id on it, the caller hears ringback for `-sip-ring` while a telephone in
+somebody's pocket lights up, and tapping the notification opens the call URL,
+at which point the page takes its line back and finds the call still ringing.
+If nobody comes the caller is told so with a 480 rather than left listening to
+a phone that is never going to be picked up.
+
+A line nobody has subscribed to is given up the moment the room empties, as it
+always was. Holding a registration open in order to ring an empty room is worse
+than useless, because the caller waits on it.
+
+The push goes out even when the page is open. On a handset a page that is not
+the thing on screen is asleep within seconds, and a sleeping page cannot make a
+sound. The service worker looks for a visible window on the same call before it
+shows anything, so nobody is told twice.
+
+One thing to know: the installed app starts at `/`, which mints a fresh call
+URL, so launching it from the home screen is not the way back to the room the
+notifications were arranged for. The notification is: it carries the call URL
+and opens it. Keep the URL you subscribed on, the way you would keep a
+telephone number.
+
+The endpoint a browser hands over is a URL this server will afterwards fetch,
+which is worth being careful with. The subscribe route takes only https, only
+for a room id of the right shape, and only from this site's own origin. The
+client that posts to it refuses loopback, private and link local addresses, and
+it decides that on the address the name actually resolved to rather than on the
+name, which is the only check a second lookup cannot walk around. `-push-local`
+lifts it for a push service on a bench, and `-push=false` turns the feature off
+altogether.
+
+The subscriptions themselves are memory, like the rooms and like the accounts.
+A browser sends its own again on every visit, so a restart costs at most the
+calls between it and the next time somebody opens the page.
+
 ### The codec, and why the server still has none
 
 Two browsers speak Opus and the server passes the packets along without looking
@@ -375,6 +456,11 @@ putting it on the public internet: `-sip=false` turns it off.
 WebCodecs, which means Chrome, Edge, or Firefox 130 and later. Go 1.22 for the
 routing patterns.
 
+Notifications need a service worker and a push subscription, which those same
+browsers have. On iOS it is Safari 16.4 and later, and only for a page that has
+been added to the home screen and opened from there; the settings box says so
+when it finds itself in a browser that will not carry them.
+
 ## Tests
 
     go test ./...
@@ -392,9 +478,10 @@ That is not a hypothetical; it is what caught the phone matching the ACK to a
 `node telephony_test.js` checks the browser's G.711 and the filters around it,
 which is the only real signal processing anywhere in this program.
 `node dialer_test.js` runs the page itself against a stub browser, driving it
-through a call placed, a call received, a call refused, the keyboard, and a
-line that arrives in the URL. Both need only node, no framework and no
-browser.
+through a call placed, a call received, a call refused, the keyboard, a line
+that arrives in the URL, and the notification toggle, down to what it does when
+the server turns out to have a different signing key than the one this browser
+subscribed with. Both need only node, no framework and no browser.
 
 That last one earns its keep. The failure that prompted it was a call arriving
 after an outgoing one and finding a phone that would not ring, and underneath

@@ -13,14 +13,22 @@ import (
 // bench wires a hub, a line manager and one browser to a test PBX, which is
 // every piece of the telephone except the page itself.
 type bench struct {
-	t   *testing.T
-	pbx *testPBX
-	h   *hub.Hub
-	m   *Manager
-	b   *fakeBrowser
+	t    *testing.T
+	pbx  *testPBX
+	h    *hub.Hub
+	m    *Manager
+	b    *fakeBrowser
+	room string
+	sip  Settings
 }
 
 func newBench(t *testing.T, room string, rtpLow int) *bench {
+	return newBenchWith(t, room, rtpLow, nil)
+}
+
+// newBenchWith is newBench with a say in how the manager is configured, for
+// the tests about what a line does when the page it belongs to has gone.
+func newBenchWith(t *testing.T, room string, rtpLow int, tune func(*Config)) *bench {
 	t.Helper()
 	level := slog.LevelWarn
 	if testing.Verbose() {
@@ -34,10 +42,14 @@ func newBench(t *testing.T, room string, rtpLow int) *bench {
 		PingInterval: time.Minute,
 		Logger:       log,
 	})
-	m := New(h, Config{
+	cfg := Config{
 		RTPLow: rtpLow, RTPHigh: rtpLow + 20,
 		FrameMs: 20, Bitrate: 24000, Logger: log,
-	})
+	}
+	if tune != nil {
+		tune(&cfg)
+	}
+	m := New(h, cfg)
 	h.SetLines(m)
 	t.Cleanup(m.Shutdown)
 
@@ -47,11 +59,12 @@ func newBench(t *testing.T, room string, rtpLow int) *bench {
 
 	host, portText, _ := splitHostPortForTest(pbx.addr())
 	port, _ := strconv.Atoi(portText)
-	b.say(map[string]any{"type": "sip-configure", "sip": Settings{
+	account := Settings{
 		Enabled: true, Server: host, Port: port, Transport: "udp",
 		Domain: pbx.realm, User: "1001", Password: "s3cret",
 		Register: true, Expires: 300,
-	}})
+	}
+	b.say(map[string]any{"type": "sip-configure", "sip": account})
 
 	got := b.await(t, "sip-status", func(m map[string]any) bool {
 		return m["state"] == "registered" || m["state"] == "failed"
@@ -64,7 +77,19 @@ func newBench(t *testing.T, room string, rtpLow int) *bench {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the pbx never saw a registration")
 	}
-	return &bench{t: t, pbx: pbx, h: h, m: m, b: b}
+	return &bench{t: t, pbx: pbx, h: h, m: m, b: b, room: room, sip: account}
+}
+
+// reopen is the page being opened again: a new browser in the same room,
+// handing over the same account, which is how a parked line is taken back.
+func (bn *bench) reopen() *fakeBrowser {
+	bn.t.Helper()
+	b := newFakeBrowser()
+	go bn.h.Serve(bn.room, "fedcba9876543210", b)
+	b.await(bn.t, "hello", nil, 3*time.Second)
+	b.say(map[string]any{"type": "sip-configure", "sip": bn.sip})
+	bn.b = b
+	return b
 }
 
 func splitHostPortForTest(addr string) (host, port string, err error) {

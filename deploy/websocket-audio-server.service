@@ -18,8 +18,14 @@ ExecStart=/usr/local/bin/websocket-audio-server -addr 127.0.0.1:8080
 Restart=on-failure
 RestartSec=2
 
-# The web assets are embedded in the binary and calls are held in memory, so
-# the service needs no files, no state and no privileges of any kind.
+# The one file it keeps is the VAPID keypair the push notifications are signed
+# with, which has to survive a restart or every browser that subscribed has to
+# subscribe again. StateDirectory gives it somewhere to put it and sets
+# $STATE_DIRECTORY, which is where the server looks. Everything else is
+# embedded in the binary or held in memory.
+StateDirectory=websocket-audio-server
+StateDirectoryMode=0700
+
 DynamicUser=yes
 NoNewPrivileges=yes
 ProtectSystem=strict

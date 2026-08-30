@@ -92,9 +92,47 @@ function makeEnv(href) {
   const hist = { last: null, replaceState: (state, title, url) => { hist.last = url; } };
   global.history = hist;
   const track = { label: 'stub mic', enabled: true, getSettings: () => ({ sampleRate: 48000, channelCount: 1 }), stop() {} };
+  // Notifications. The page only reaches for any of this behind the toggle in
+  // the settings, so it is here to be watched rather than to work.
+  const push = { subscribed: false, told: [], calls: [], permission: 'granted', key: VAPID };
+  global.PushManager = class {};
+  global.Notification = {
+    get permission() { return push.permission; },
+    requestPermission: async () => push.permission,
+  };
+  const subscription = {
+    endpoint: 'https://push.test/abc',
+    options: { applicationServerKey: null },
+    toJSON: () => ({ endpoint: 'https://push.test/abc', keys: { p256dh: 'p', auth: 'a' } }),
+    unsubscribe: async () => { push.subscribed = false; return true; },
+  };
+  const registration = {
+    active: { postMessage: (m) => push.told.push(m) },
+    pushManager: {
+      getSubscription: async () => (push.subscribed ? subscription : null),
+      subscribe: async (opts) => {
+        push.subscribed = true;
+        subscription.options.applicationServerKey = opts.applicationServerKey;
+        return subscription;
+      },
+    },
+  };
+  global.fetch = async (url, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : null;
+    push.calls.push({ url, body });
+    if (url === '/api/push/key') return { ok: true, json: async () => ({ key: push.key }) };
+    return { ok: true, status: 204 };
+  };
+
   // Node has its own read-only navigator, so plain assignment is ignored.
   const nav = {
     userAgent: 'stub',
+    serviceWorker: {
+      register: async () => registration,
+      ready: Promise.resolve(registration),
+      addEventListener() {},
+      controller: null,
+    },
     mediaDevices: {
       getUserMedia: async () => ({ getAudioTracks: () => [track], getTracks: () => [track] }),
       enumerateDevices: async () => [],
@@ -116,7 +154,7 @@ function makeEnv(href) {
     send(d) { sent.push(typeof d === 'string' ? JSON.parse(d) : d); }
     close() { this.readyState = 3; if (this.onclose) this.onclose({ code: 1000, reason: '' }); }
   };
-  return sent;
+  return { sent, push };
 }
 
 // codecInUse reads back what the page decided to speak. app.js keeps that in a
@@ -152,14 +190,18 @@ function deliver(msg) {
 function load(href) {
   const els = makeDom();
   makeAudio();
-  const sent = makeEnv(href);
+  const { sent, push } = makeEnv(href);
   for (const f of ['/telephony.js', '/app.js']) delete require.cache[require.resolve(WEB + f)];
   require(WEB + '/telephony.js');
   require(WEB + '/app.js');
-  return { els, sent };
+  return { els, sent, push };
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// A real application server key, so the page's base64url decoding is doing
+// something. It is the sender's public key from the example in RFC 8291.
+const VAPID = 'BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8';
 
 
 // ---------------------------------------------------------------- the run --
@@ -439,6 +481,59 @@ async function dial(digits) {
     line.children.map((c) => c.textContent).join('').includes('not base64url encoded json'));
   check('a broken config says so and leaves the phone standing',
         complained && three.els['role'].hidden === false, 'complained');
+
+  // ---- being told about a call with the page closed ----------------------
+  const notify = load();
+  await sleep(120);
+  deliver(HELLO);
+  await sleep(60);
+
+  const toggle = notify.els['push-enabled'];
+  await toggle.onchange({ target: { checked: true } });
+  const subscribed = notify.push.calls.find((c) => c.url === '/api/push/subscribe');
+  check('the toggle subscribes this browser and tells the server which room',
+        !!subscribed && subscribed.body.room === 'abcd-efgh-jkmn' &&
+        subscribed.body.subscription.endpoint === 'https://push.test/abc',
+        JSON.stringify(subscribed && subscribed.body.room));
+  check('and it hands the push service the key the server signs with',
+        notify.push.subscribed && notify.push.calls.some((c) => c.url === '/api/push/key'),
+        'subscribed');
+  check('the worker is told the room too, for when it is the only one left',
+        notify.push.told.some((m) => m.type === 'push-room' && m.room === 'abcd-efgh-jkmn'),
+        JSON.stringify(notify.push.told));
+  check('and the choice survives the page being closed',
+        localStorage.getItem('websocket-audio-server.push') === 'on', 'remembered');
+
+  await toggle.onchange({ target: { checked: false } });
+  const dropped = notify.push.calls.find((c) => c.url === '/api/push/unsubscribe');
+  check('switching it off tells the server to forget this room',
+        !!dropped && dropped.body.room === 'abcd-efgh-jkmn' &&
+        dropped.body.endpoint === 'https://push.test/abc',
+        JSON.stringify(dropped && dropped.body.room));
+  check('but the subscription itself stays, because other rooms share it',
+        notify.push.subscribed === true, 'kept');
+
+  // A server that lost its key cannot send to a subscription made against the
+  // old one, and the symptom of not noticing is a phone that never rings.
+  const rekeyed = load();
+  await sleep(120);
+  rekeyed.push.subscribed = true;
+  rekeyed.push.key = 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4';
+  await rekeyed.els['push-enabled'].onchange({ target: { checked: true } });
+  const noticed = [...rekeyed.els['log'].children].some((line) =>
+    line.children.map((c) => c.textContent).join('').includes('the server has a new key'));
+  check('a server with a new key makes the browser subscribe again', noticed, 'resubscribed');
+
+  // A browser that will not show notifications must not leave the setting on,
+  // or the page promises a ring it cannot deliver on the next visit.
+  const refused = load();
+  await sleep(120);
+  refused.push.permission = 'denied';
+  await refused.els['push-enabled'].onchange({ target: { checked: true } });
+  check('a refused permission leaves the toggle off rather than lying',
+        refused.els['push-enabled'].checked === false &&
+        localStorage.getItem('websocket-audio-server.push') !== 'on',
+        'off');
 
   console.log(failures ? '\n' + failures + ' failure(s)' : '\nall checks passed');
   process.exit(failures ? 1 : 0);

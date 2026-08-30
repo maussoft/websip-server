@@ -37,6 +37,33 @@ type Config struct {
 	FrameMs    int    // packet length, which becomes the ptime we ask for
 	Bitrate    int    // the Opus rate the browser was told to encode at
 	Logger     *slog.Logger
+
+	// Park is how long the line stays registered after the last browser has
+	// left the room. It is what lets a call reach a telephone whose page is
+	// closed: the registration is still standing, so the call still arrives,
+	// and Pusher is what wakes the handset to take it. A line with nobody
+	// subscribed to wake is given up at once whatever this says, because
+	// holding it would only mean ringing an empty room.
+	Park time.Duration
+
+	// RingWait is how long an incoming call is held ringing while the browser
+	// that was pushed comes back to answer it.
+	RingWait time.Duration
+
+	// Pusher wakes the browsers that asked to be told. Nil means a call can
+	// only ring a page that is already open and awake.
+	Pusher Pusher
+}
+
+// Pusher is the notification service seen from here: something that can reach
+// a browser which is not on the other end of a WebSocket, or is but is asleep.
+type Pusher interface {
+	// Subscribed reports whether any browser has asked to be told about this
+	// room. A line with nobody to wake is not worth keeping registered.
+	Subscribed(room string) bool
+	// Ring notifies them all, and reports how many it went to. Zero means
+	// there is nothing out there listening.
+	Ring(room, name, number string) int
 }
 
 // Settings are the credentials a browser hands over. They are held in memory
@@ -81,6 +108,9 @@ func New(h *hub.Hub, cfg Config) *Manager {
 	if cfg.RTPLow <= 0 {
 		cfg.RTPLow, cfg.RTPHigh = 40000, 40200
 	}
+	if cfg.RingWait <= 0 {
+		cfg.RingWait = 30 * time.Second
+	}
 	return &Manager{h: h, cfg: cfg, log: cfg.Logger, lines: map[string]*line{}}
 }
 
@@ -90,6 +120,7 @@ func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	lines := make([]*line, 0, len(m.lines))
 	for _, l := range m.lines {
+		l.unparkLocked()
 		lines = append(lines, l)
 	}
 	m.lines = map[string]*line{}
@@ -117,14 +148,25 @@ func (m *Manager) Configure(room, owner string, raw []byte) {
 
 	m.mu.Lock()
 	existing := m.lines[room]
-	if existing != nil && existing.owner != owner {
+	if existing != nil && existing.owner != "" && existing.owner != owner {
 		// The line belongs to the browser that set it up. The other party in
 		// the room is a guest on it and does not get to change it.
 		m.mu.Unlock()
 		return
 	}
 	if !s.usable() {
+		if existing != nil && existing.owner == "" {
+			// A parked line, and this browser is not the one that parked it:
+			// somebody else has opened the call URL and has no account of
+			// their own. Switching a line off is the owner's to do.
+			m.mu.Unlock()
+			m.status(room, statusMsg{Type: "sip-status", State: "off"})
+			return
+		}
 		delete(m.lines, room)
+		if existing != nil {
+			existing.unparkLocked()
+		}
 		m.mu.Unlock()
 		if existing != nil {
 			go existing.stop()
@@ -135,12 +177,20 @@ func (m *Manager) Configure(room, owner string, raw []byte) {
 	if existing != nil && existing.settings == s {
 		// Nothing changed; the browser has merely said hello again, which it
 		// does on every reconnect. Repeat where we stand and leave the
-		// registration alone rather than dropping and remaking it.
+		// registration alone rather than dropping and remaking it. When the
+		// line was parked this is the handset coming back to it, which is
+		// also how a call left ringing gets picked up.
+		existing.owner = owner
+		existing.unparkLocked()
 		m.mu.Unlock()
 		existing.report()
+		existing.resume()
 		return
 	}
 	l := &line{m: m, room: room, owner: owner, settings: s, log: m.log.With("room", room)}
+	if existing != nil {
+		existing.unparkLocked()
+	}
 	m.lines[room] = l
 	m.mu.Unlock()
 
@@ -168,17 +218,50 @@ func (m *Manager) Digits(room, owner, digits string) {
 	}
 }
 
-// Release is the room emptying out. There is nobody left to talk to, so the
-// line goes with it.
+// Release is the room emptying out.
+//
+// A telephone whose owner has closed the page is still a telephone, so the
+// registration is kept standing for a while: a call that arrives now can be
+// pushed at the handset, and the handset can come back and answer it. That is
+// only worth doing if there is something out there to wake, so a room nobody
+// has subscribed to gives its line up at once, as it always did.
 func (m *Manager) Release(room string) {
+	hold := m.cfg.Park > 0 && m.cfg.Pusher != nil && m.cfg.Pusher.Subscribed(room)
+
 	m.mu.Lock()
 	l := m.lines[room]
-	delete(m.lines, room)
-	m.mu.Unlock()
-	if l != nil {
+	if l == nil {
+		m.mu.Unlock()
+		return
+	}
+	if !hold {
+		delete(m.lines, room)
+		l.unparkLocked()
+		m.mu.Unlock()
 		l.log.Info("sip: the room emptied, giving up the line")
 		go l.stop()
+		return
 	}
+	// Nobody owns it now: whoever opens the call URL next takes it back.
+	l.owner = ""
+	l.unparkLocked()
+	l.park = time.AfterFunc(m.cfg.Park, func() { m.expire(room, l) })
+	m.mu.Unlock()
+	l.log.Info("sip: the room emptied, holding the line", "for", m.cfg.Park)
+}
+
+// expire gives up a parked line nobody came back to.
+func (m *Manager) expire(room string, l *line) {
+	m.mu.Lock()
+	if m.lines[room] != l || l.owner != "" {
+		m.mu.Unlock()
+		return
+	}
+	delete(m.lines, room)
+	l.park = nil
+	m.mu.Unlock()
+	l.log.Info("sip: nobody came back for the line, giving it up")
+	l.stop()
 }
 
 func (m *Manager) lineFor(room, owner string) *line {
@@ -210,9 +293,15 @@ func (m *Manager) status(room string, s statusMsg) { m.h.Notify(room, s) }
 type line struct {
 	m        *Manager
 	room     string
-	owner    string
 	settings Settings
 	log      *slog.Logger
+
+	// owner and park belong to the Manager and are guarded by its lock. owner
+	// is the browser that set the line up, and is empty while the line is
+	// parked: the room has emptied and the registration is being held for
+	// whoever opens the call URL next. park is the countdown to giving up.
+	owner string
+	park  *time.Timer
 
 	mu        sync.Mutex
 	ph        *sip.Phone
@@ -227,6 +316,26 @@ type line struct {
 	// that follows claims the line for a call that is already over, and
 	// nothing can get in afterwards.
 	endedEarly string
+	// pending is a call being held ringing while the handset that was pushed
+	// comes back to answer it.
+	pending *pending
+}
+
+// pending is an incoming call with nobody in the room to take it. The caller
+// has been told we are ringing and the handset has been pushed; what happens
+// next is either a browser arriving to answer, or the timer giving up.
+type pending struct {
+	call  *sip.Call
+	offer []byte
+	timer *time.Timer
+}
+
+// unparkLocked cancels the countdown on a parked line. The caller holds m.mu.
+func (l *line) unparkLocked() {
+	if l.park != nil {
+		l.park.Stop()
+		l.park = nil
+	}
 }
 
 func (l *line) start() {
@@ -272,10 +381,14 @@ func (l *line) stop() {
 		return
 	}
 	l.stopped = true
-	ph, md := l.ph, l.call
-	l.call = nil
+	ph, md, held := l.ph, l.call, l.pending
+	l.call, l.pending = nil, nil
 	l.mu.Unlock()
 
+	if held != nil {
+		held.timer.Stop()
+		held.call.Reject(480, "")
+	}
 	if md != nil {
 		md.close()
 	}
@@ -319,39 +432,143 @@ func (l *line) Registration(state sip.RegState, detail string) {
 	l.report()
 }
 
+// Incoming decides who, if anybody, this call can be put in front of.
 func (l *line) Incoming(c *sip.Call, offer []byte) {
-	if !l.m.h.HasBrowser(l.room) {
-		// The page is gone; there is nobody here to ring.
-		c.Reject(480, "")
-		return
-	}
 	l.mu.Lock()
-	busy := l.call != nil
+	busy := l.call != nil || l.pending != nil
 	l.mu.Unlock()
 	if busy {
 		c.Reject(486, "")
 		return
 	}
 
-	session, err := sdp.Parse(offer)
-	if err != nil {
+	// Whether there is anything here that can carry this call is settled
+	// before anybody is woken, so a call that was never going to work is
+	// refused where it stands rather than lighting up a telephone on its way
+	// to failing.
+	session, stream, choice, ok := l.choose(c, offer)
+	if !ok {
+		return
+	}
+
+	// The push goes out even when the page is open. On a handset a page that
+	// is not the thing on screen is asleep within seconds, and a sleeping
+	// page cannot make a sound; the notification is what puts the call in
+	// front of somebody. The service worker stays quiet when the page is in
+	// view, so nobody gets told twice.
+	reached := l.wake(c)
+
+	if !l.m.h.HasBrowser(l.room) {
+		l.hold(c, offer, reached)
+		return
+	}
+	l.ring(c, session, stream, choice)
+}
+
+// choose reads the caller's session description and settles on a codec,
+// refusing the call itself when there is nothing in it that can be carried.
+func (l *line) choose(c *sip.Call, offer []byte) (session *sdp.Session, stream sdp.Media, choice codecChoice, ok bool) {
+	var err error
+	if session, err = sdp.Parse(offer); err != nil {
 		l.log.Info("sip: could not read the caller's session description", "err", err)
 		c.Reject(488, "")
 		return
 	}
-	stream, ok := session.Audio()
-	if !ok {
+	if stream, ok = session.Audio(); !ok {
 		c.Reject(488, "")
 		return
 	}
-	choice, ok := chooseCodec(stream)
-	if !ok {
+	if choice, ok = chooseCodec(stream); !ok {
 		l.log.Info("sip: no codec in common with the caller",
 			"offered", offeredNames(stream))
 		c.Reject(488, "")
 		return
 	}
+	return session, stream, choice, true
+}
 
+// wake pushes the caller id at every browser subscribed to this room and
+// reports how many it went to.
+func (l *line) wake(c *sip.Call) int {
+	p := l.m.cfg.Pusher
+	if p == nil {
+		return 0
+	}
+	return p.Ring(l.room, c.Remote.Display, c.Remote.URI.User)
+}
+
+// hold keeps a call ringing while the handset that was pushed comes back to
+// take it. Nothing is answered and no audio port is opened: this is the caller
+// hearing ringback while a telephone in somebody's pocket lights up.
+func (l *line) hold(c *sip.Call, offer []byte, reached int) {
+	if reached == 0 {
+		// The page is gone and there is no way to reach it, which from the
+		// caller's side is the same as being out.
+		c.Reject(480, "")
+		return
+	}
+	l.mu.Lock()
+	if l.call != nil || l.pending != nil {
+		l.mu.Unlock()
+		c.Reject(486, "")
+		return
+	}
+	wait := l.m.cfg.RingWait
+	l.pending = &pending{
+		call:  c,
+		offer: offer,
+		timer: time.AfterFunc(wait, func() { l.giveUp(c) }),
+	}
+	l.mu.Unlock()
+
+	l.log.Info("sip: nobody is here, waking the handset",
+		"from", c.Remote.URI.User, "pushed", reached, "wait", wait)
+	c.Ring()
+
+	// A page may have opened between the check above and the note being left
+	// here, in which case there is nobody coming to read it. Both ends of that
+	// race take the call out from under the lock, so only one of them gets it.
+	if l.m.h.HasBrowser(l.room) {
+		l.resume()
+	}
+}
+
+// giveUp is the held call running out of time. A caller listening to ringback
+// that nobody is going to answer should be told so, rather than left there.
+func (l *line) giveUp(c *sip.Call) {
+	l.mu.Lock()
+	p := l.pending
+	if p == nil || p.call != c {
+		l.mu.Unlock()
+		return
+	}
+	l.pending = nil
+	l.mu.Unlock()
+	l.log.Info("sip: nobody came to the telephone")
+	c.Reject(480, "")
+}
+
+// resume picks up a held call, now that there is a browser in the room to
+// answer it. It is called when a handset takes its parked line back.
+func (l *line) resume() {
+	l.mu.Lock()
+	p := l.pending
+	l.pending = nil
+	l.mu.Unlock()
+	if p == nil {
+		return
+	}
+	p.timer.Stop()
+	l.log.Info("sip: the handset came back to a call that was still ringing")
+	session, stream, choice, ok := l.choose(p.call, p.offer)
+	if !ok {
+		return
+	}
+	l.ring(p.call, session, stream, choice)
+}
+
+// ring puts an incoming call in the room, which is what makes the page ring.
+func (l *line) ring(c *sip.Call, session *sdp.Session, stream sdp.Media, choice codecChoice) {
 	md, err := l.openMedia(c, choice)
 	if err != nil {
 		l.log.Info("sip: could not open a media port", "err", err)
@@ -440,6 +657,11 @@ func (l *line) Ended(c *sip.Call, reason string) {
 	l.mu.Lock()
 	md := l.call
 	attached := md != nil && md.call == c
+	if p := l.pending; p != nil && p.call == c {
+		// The caller gave up while the handset was still being woken.
+		p.timer.Stop()
+		l.pending = nil
+	}
 	if !attached {
 		l.endedEarly = c.ID
 	}

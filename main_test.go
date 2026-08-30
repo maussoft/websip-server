@@ -14,12 +14,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/mevdschee/websocket-audio-server/internal/hub"
+	"github.com/mevdschee/websocket-audio-server/internal/push"
 	"github.com/mevdschee/websocket-audio-server/internal/ws"
 )
 
@@ -183,6 +185,25 @@ func (c *client) expectBinary() []byte {
 }
 
 func newTestServer(t *testing.T) string {
+	base, _ := newServer(t, nil)
+	return base
+}
+
+// newPushServer is the same server with notifications switched on, and hands
+// back the ringer so a test can see what the routes did to it.
+func newPushServer(t *testing.T) (string, *push.Ringer) {
+	t.Helper()
+	key, _, err := push.LoadKey(filepath.Join(t.TempDir(), "vapid.key"))
+	if err != nil {
+		t.Fatalf("push key: %v", err)
+	}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ringer := push.NewRinger(push.NewSender(key, "", &http.Client{}),
+		push.NewStore(8, 4), 30*time.Second, quiet)
+	return newServer(t, ringer)
+}
+
+func newServer(t *testing.T, ringer *push.Ringer) (string, *push.Ringer) {
 	t.Helper()
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if testing.Verbose() {
@@ -198,11 +219,12 @@ func newTestServer(t *testing.T) string {
 		upgrader: &ws.Upgrader{MaxMessageSize: 8 << 10, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second},
 		webFS:    fstest.MapFS{"call.html": {Data: []byte("<!doctype html>")}},
 		callPage: []byte("<!doctype html>"),
+		ringer:   ringer,
 		log:      quiet,
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return srv.URL
+	return srv.URL, ringer
 }
 
 // audioFrame builds a relayable message: the five byte header plus a valid
@@ -507,5 +529,228 @@ func TestCallURLsAreMintedAndServed(t *testing.T) {
 		if !strings.HasSuffix(to, "?sip=abc123&keep=1") {
 			t.Errorf("%s dropped the query, redirected to %q", from, to)
 		}
+	}
+}
+
+// ------------------------------------------------------------------ push ----
+
+// subscriptionJSON is what PushManager.subscribe() hands a page. The keys are
+// the receiver's from the example in RFC 8291, which is a real P-256 point and
+// a real sixteen byte secret rather than something that only looks like one.
+const subscriptionJSON = `{
+  "endpoint": "https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV",
+  "keys": {
+    "p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+    "auth": "BTBZMqHH6r4Tts7J_aSIgg"
+  }
+}`
+
+func postJSON(t *testing.T, url, origin, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post %s: %v", url, err)
+	}
+	t.Cleanup(func() { res.Body.Close() })
+	return res
+}
+
+func TestPushKeyIsOffered(t *testing.T) {
+	base, ringer := newPushServer(t)
+
+	res, err := http.Get(base + "/api/push/key")
+	if err != nil {
+		t.Fatalf("get key: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("the key endpoint returned %d", res.StatusCode)
+	}
+	var got struct {
+		Key string `json:"key"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Key != ringer.PublicKey() {
+		t.Errorf("the key offered is %q, want %q", got.Key, ringer.PublicKey())
+	}
+}
+
+func TestPushSubscribeAndUnsubscribe(t *testing.T) {
+	base, ringer := newPushServer(t)
+	room := newRoomID()
+	origin := base
+
+	body := `{"room":"` + room + `","subscription":` + subscriptionJSON + `}`
+	if res := postJSON(t, base+"/api/push/subscribe", origin, body); res.StatusCode != http.StatusNoContent {
+		t.Fatalf("subscribing returned %d, want 204", res.StatusCode)
+	}
+	if !ringer.Subscribed(room) {
+		t.Fatal("the subscription was accepted but not kept")
+	}
+
+	// Twice is what a browser does, once per visit, and it must not pile up.
+	postJSON(t, base+"/api/push/subscribe", origin, body)
+	if got := len(ringer.Store().List(room)); got != 1 {
+		t.Errorf("subscribing twice left %d subscriptions", got)
+	}
+
+	// The site the browser was on becomes the contact address in the token,
+	// so it has to survive being stored.
+	if got := ringer.Store().List(room)[0].Origin; got != origin {
+		t.Errorf("the origin was recorded as %q, want %q", got, origin)
+	}
+
+	drop := `{"room":"` + room + `","endpoint":"https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV"}`
+	if res := postJSON(t, base+"/api/push/unsubscribe", origin, drop); res.StatusCode != http.StatusNoContent {
+		t.Fatalf("unsubscribing returned %d, want 204", res.StatusCode)
+	}
+	if ringer.Subscribed(room) {
+		t.Error("the subscription outlived the browser asking to be forgotten")
+	}
+}
+
+func TestPushSubscribeRefusesTheRest(t *testing.T) {
+	base, ringer := newPushServer(t)
+	room := newRoomID()
+
+	cases := []struct {
+		name   string
+		origin string
+		body   string
+		want   int
+	}{
+		{"another site", "https://evil.example", `{"room":"` + room + `","subscription":` + subscriptionJSON + `}`, http.StatusForbidden},
+		{"not a room", base, `{"room":"nonsense","subscription":` + subscriptionJSON + `}`, http.StatusNotFound},
+		{"not json", base, `{`, http.StatusBadRequest},
+		{"http endpoint", base, `{"room":"` + room + `","subscription":{"endpoint":"http://push.example.net/x","keys":{"p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}}}`, http.StatusBadRequest},
+		{"keys that are not keys", base, `{"room":"` + room + `","subscription":{"endpoint":"https://push.example.net/x","keys":{"p256dh":"AAAA","auth":"AAAA"}}}`, http.StatusBadRequest},
+	}
+	for _, c := range cases {
+		res := postJSON(t, base+"/api/push/subscribe", c.origin, c.body)
+		if res.StatusCode != c.want {
+			t.Errorf("%s returned %d, want %d", c.name, res.StatusCode, c.want)
+		}
+	}
+	if rooms, subs := ringer.Store().Count(); rooms != 0 || subs != 0 {
+		t.Errorf("the store took something anyway: %d rooms, %d subscriptions", rooms, subs)
+	}
+
+	// A body big enough to be an attack rather than a subscription.
+	huge := `{"room":"` + room + `","subscription":"` + strings.Repeat("x", 8<<10) + `"}`
+	if res := postJSON(t, base+"/api/push/subscribe", base, huge); res.StatusCode != http.StatusBadRequest {
+		t.Errorf("an oversized body returned %d, want 400", res.StatusCode)
+	}
+}
+
+// With notifications switched off the routes are not there at all, rather than
+// there and answering unhelpfully.
+func TestPushRoutesAreAbsentWhenItIsOff(t *testing.T) {
+	base := newTestServer(t)
+	for _, path := range []string{"/api/push/key", "/api/push/subscribe"} {
+		res, err := http.Get(base + path)
+		if err != nil {
+			t.Fatalf("get %s: %v", path, err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusNotFound {
+			t.Errorf("%s returned %d with push off, want 404", path, res.StatusCode)
+		}
+	}
+}
+
+func TestStatsCountsSubscriptions(t *testing.T) {
+	base, _ := newPushServer(t)
+	room := newRoomID()
+	postJSON(t, base+"/api/push/subscribe", base,
+		`{"room":"`+room+`","subscription":`+subscriptionJSON+`}`)
+
+	res, err := http.Get(base + "/api/stats")
+	if err != nil {
+		t.Fatalf("get stats: %v", err)
+	}
+	defer res.Body.Close()
+	var stats struct {
+		Push struct {
+			Rooms         int `json:"rooms"`
+			Subscriptions int `json:"subscriptions"`
+		} `json:"push"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&stats); err != nil {
+		t.Fatal(err)
+	}
+	if stats.Push.Rooms != 1 || stats.Push.Subscriptions != 1 {
+		t.Errorf("stats report %+v", stats.Push)
+	}
+}
+
+func TestSameOrigin(t *testing.T) {
+	cases := []struct {
+		origin, host string
+		want         bool
+	}{
+		{"", "ws.example.com", true}, // not a browser
+		{"https://ws.example.com", "ws.example.com", true},
+		{"https://WS.example.com", "ws.example.com", true},
+		{"https://ws.example.com:8443", "ws.example.com:8443", true},
+		{"https://ws.example.com", "ws.example.com:8443", false},
+		{"https://evil.example", "ws.example.com", false},
+		{"null", "ws.example.com", false},
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest(http.MethodPost, "/api/push/subscribe", nil)
+		r.Host = c.host
+		if c.origin != "" {
+			r.Header.Set("Origin", c.origin)
+		}
+		if got := sameOrigin(r); got != c.want {
+			t.Errorf("origin %q against host %q gave %v", c.origin, c.host, got)
+		}
+	}
+}
+
+func TestSiteOrigin(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/api/push/subscribe", nil)
+	r.Host = "ws.example.com"
+	r.Header.Set("Origin", "https://ws.example.com")
+	if got := siteOrigin(r); got != "https://ws.example.com" {
+		t.Errorf("siteOrigin gave %q", got)
+	}
+
+	// Apache terminates the TLS, so the request that arrives is plain http and
+	// only the forwarded header says otherwise.
+	r = httptest.NewRequest(http.MethodPost, "/api/push/subscribe", nil)
+	r.Host = "ws.example.com"
+	r.Header.Set("X-Forwarded-Proto", "https")
+	if got := siteOrigin(r); got != "https://ws.example.com" {
+		t.Errorf("behind a proxy siteOrigin gave %q", got)
+	}
+
+	// An origin from somewhere else is not this site's address.
+	r = httptest.NewRequest(http.MethodPost, "/api/push/subscribe", nil)
+	r.Host = "ws.example.com"
+	r.Header.Set("Origin", "https://evil.example")
+	if got := siteOrigin(r); got != "http://ws.example.com" {
+		t.Errorf("siteOrigin trusted a foreign origin: %q", got)
+	}
+}
+
+func TestDefaultKeyPath(t *testing.T) {
+	t.Setenv("STATE_DIRECTORY", "")
+	if got := defaultKeyPath(); got != "vapid.key" {
+		t.Errorf("without systemd the key path is %q", got)
+	}
+	t.Setenv("STATE_DIRECTORY", "/var/lib/private/wsas:/var/lib/private/other")
+	if got := defaultKeyPath(); got != "/var/lib/private/wsas/vapid.key" {
+		t.Errorf("under systemd the key path is %q", got)
 	}
 }

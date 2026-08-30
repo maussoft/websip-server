@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/mevdschee/websocket-audio-server/internal/hub"
 	"github.com/mevdschee/websocket-audio-server/internal/phone"
+	"github.com/mevdschee/websocket-audio-server/internal/push"
 	"github.com/mevdschee/websocket-audio-server/internal/ws"
 )
 
@@ -122,6 +124,12 @@ func main() {
 	sipEnabled := flag.Bool("sip", true, "let a browser register this server as a SIP phone")
 	sipPorts := flag.String("sip-rtp", "40000-40200", "UDP port range for call audio")
 	sipHost := flag.String("sip-host", "", "public address to advertise to the SIP server, when it cannot be worked out")
+	sipPark := flag.Duration("sip-park", 24*time.Hour, "how long to keep a telephone line registered after its page closes, so a call can still wake it")
+	sipRing := flag.Duration("sip-ring", 30*time.Second, "how long to hold an incoming call ringing while a notified phone wakes up")
+	pushEnabled := flag.Bool("push", true, "let a browser subscribe to be notified when its telephone rings")
+	pushKey := flag.String("push-key", defaultKeyPath(), "file holding the VAPID keypair, generated on first use")
+	pushSubject := flag.String("push-subject", "", "contact address for the VAPID token, a mailto: or https: url; empty uses the site the browser subscribed on")
+	pushLocal := flag.Bool("push-local", false, "allow push endpoints on private addresses, for a push service on a test bench")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -151,6 +159,24 @@ func main() {
 		Logger:       log,
 	})
 
+	// Notifications. The keypair is this server's own identity to the push
+	// services; every subscription a browser has made is bound to it, so it
+	// is generated once and then kept.
+	var ringer *push.Ringer
+	if *pushEnabled {
+		key, created, err := push.LoadKey(*pushKey)
+		if err != nil {
+			log.Error("could not read the push key", "path", *pushKey, "err", err)
+			os.Exit(1)
+		}
+		if created {
+			log.Info("generated a push keypair", "path", *pushKey)
+		}
+		sender := push.NewSender(key, *pushSubject, push.Client(*pushLocal))
+		ringer = push.NewRinger(sender, push.NewStore(*maxRooms, 8), *sipRing, log)
+		log.Info("push enabled", "key", key.Public())
+	}
+
 	// The telephone line. Nothing registers anywhere until a browser hands
 	// over an account, so this only builds the machinery that would.
 	var lines *phone.Manager
@@ -160,16 +186,25 @@ func main() {
 			log.Error("bad -sip-rtp range", "err", err)
 			os.Exit(1)
 		}
+		// A typed nil in an interface is not nil, and a line that thinks it
+		// has somewhere to push would ring nobody, forever.
+		var pusher phone.Pusher
+		if ringer != nil {
+			pusher = ringer
+		}
 		lines = phone.New(h, phone.Config{
 			RTPLow:     low,
 			RTPHigh:    high,
 			PublicHost: *sipHost,
 			FrameMs:    *frameMs,
 			Bitrate:    *bitrate,
+			Park:       *sipPark,
+			RingWait:   *sipRing,
+			Pusher:     pusher,
 			Logger:     log,
 		})
 		h.SetLines(lines)
-		log.Info("sip enabled", "rtp_ports", *sipPorts)
+		log.Info("sip enabled", "rtp_ports", *sipPorts, "park", *sipPark)
 	}
 
 	upgrader := &ws.Upgrader{
@@ -192,6 +227,7 @@ func main() {
 		webFS:    webFS,
 		dev:      *dev,
 		callPage: callPage,
+		ringer:   ringer,
 		log:      log,
 	})
 
@@ -321,7 +357,54 @@ type serverDeps struct {
 	webFS    fs.FS
 	dev      bool
 	callPage []byte
+	ringer   *push.Ringer
 	log      *slog.Logger
+}
+
+// defaultKeyPath is where the push keypair lives when nobody says otherwise.
+// systemd hands a service a directory of its own to keep state in, so a unit
+// only has to name it with StateDirectory= and this finds it; anywhere else
+// the key lands in the working directory.
+func defaultKeyPath() string {
+	dir := os.Getenv("STATE_DIRECTORY")
+	if dir == "" {
+		return "vapid.key"
+	}
+	// systemd allows a list of them, and the first is the one that is ours.
+	if i := strings.IndexByte(dir, ':'); i >= 0 {
+		dir = dir[:i]
+	}
+	return filepath.Join(dir, "vapid.key")
+}
+
+// sameOrigin keeps another site from arranging notifications through this one.
+// A browser sends Origin on every POST, so a missing one is not a browser.
+func sameOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	host := origin
+	if i := strings.Index(host, "://"); i >= 0 {
+		host = host[i+3:]
+	}
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	return strings.EqualFold(host, r.Host)
+}
+
+// siteOrigin is the address this page is served on, which stands in for the
+// contact address VAPID asks a sender to publish about itself.
+func siteOrigin(r *http.Request) string {
+	if o := r.Header.Get("Origin"); o != "" && sameOrigin(r) {
+		return o
+	}
+	scheme := "https"
+	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") == "" {
+		scheme = "http"
+	}
+	return scheme + "://" + r.Host
 }
 
 // withQuery carries the query string across a redirect. A telephone line can
@@ -396,10 +479,83 @@ func routes(d serverDeps) *http.ServeMux {
 	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+		out := map[string]any{"rooms": d.hub.Snapshot()}
+		if d.ringer != nil {
+			rooms, subs := d.ringer.Store().Count()
+			out["push"] = map[string]int{"rooms": rooms, "subscriptions": subs}
+		}
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
-		enc.Encode(map[string]any{"rooms": d.hub.Snapshot()})
+		enc.Encode(out)
 	})
 
+	// Notifications, so a telephone can ring a page that is asleep or shut.
+	// The room id is the credential here as it is everywhere else in this
+	// program: knowing the call URL is what entitles you to be told about it.
+	if d.ringer != nil {
+		// The application server key. A browser has to hand this to
+		// PushManager.subscribe, and so does the service worker when the
+		// browser rotates a subscription behind its back.
+		mux.HandleFunc("GET /api/push/key", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			json.NewEncoder(w).Encode(map[string]string{"key": d.ringer.PublicKey()})
+		})
+
+		mux.HandleFunc("POST /api/push/subscribe", func(w http.ResponseWriter, r *http.Request) {
+			if !sameOrigin(r) {
+				http.Error(w, "wrong origin", http.StatusForbidden)
+				return
+			}
+			var body struct {
+				Room string            `json:"room"`
+				Sub  push.Subscription `json:"subscription"`
+			}
+			if err := readJSON(w, r, &body); err != nil {
+				http.Error(w, "that is not a subscription", http.StatusBadRequest)
+				return
+			}
+			if !validRoomID(body.Room) {
+				http.NotFound(w, r)
+				return
+			}
+			if err := body.Sub.Valid(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			body.Sub.Origin = siteOrigin(r)
+			d.ringer.Store().Add(body.Room, body.Sub)
+			d.log.Info("push: a browser subscribed", "room", body.Room)
+			w.WriteHeader(http.StatusNoContent)
+		})
+
+		mux.HandleFunc("POST /api/push/unsubscribe", func(w http.ResponseWriter, r *http.Request) {
+			if !sameOrigin(r) {
+				http.Error(w, "wrong origin", http.StatusForbidden)
+				return
+			}
+			var body struct {
+				Room     string `json:"room"`
+				Endpoint string `json:"endpoint"`
+			}
+			if err := readJSON(w, r, &body); err != nil {
+				http.Error(w, "that is not an endpoint", http.StatusBadRequest)
+				return
+			}
+			if !validRoomID(body.Room) {
+				http.NotFound(w, r)
+				return
+			}
+			d.ringer.Store().Remove(body.Room, body.Endpoint)
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+
 	return mux
+}
+
+// readJSON decodes a small request body and nothing larger. A subscription is
+// about half a kilobyte; anything past four is not one.
+func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	return json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(v)
 }

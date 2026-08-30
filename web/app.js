@@ -100,6 +100,7 @@ let rtt = null;      // round trip through the server, null until measured
 let micTs = 0;
 
 let reconnectDelay = 1000;
+let reconnectTimer = null;
 let stopped = false;  // the server turned us away, or we hung up
 let lineBusy = false; // the room looked full, which may only be temporary
 
@@ -368,6 +369,264 @@ function sendDesktopRing() {
   }
 }
 
+// ---------------------------------------------------------- notifications --
+
+// Being told about a call this page was not open for.
+//
+// This is Web Push, which every current browser speaks. The browser subscribes
+// with its own vendor's push service and hands the result here; the server
+// encrypts each message to keys only this browser holds and signs it with a
+// keypair it generated for itself. Google, Apple and Mozilla carry the
+// envelope for their own browsers and cannot open it, and there is no account
+// with any of them to sign up for: that keypair is the whole arrangement.
+//
+// It is what turns a page into a telephone. The server keeps the line
+// registered after the page has closed, so a call still arrives; this is how
+// somebody gets told that one has.
+
+const PUSH_KEY = 'websocket-audio-server.push';
+
+let swReg = null;
+let pushSub = null;    // the browser's subscription, which every room shares
+let pushWanted = loadPushWanted();
+let pushDetail = '';
+
+function pushSupported() {
+  return window.isSecureContext && 'serviceWorker' in navigator &&
+    'PushManager' in window && 'Notification' in window;
+}
+
+function loadPushWanted() {
+  try {
+    return localStorage.getItem(PUSH_KEY) === 'on';
+  } catch (e) {
+    return false;
+  }
+}
+
+function savePushWanted(on) {
+  pushWanted = on;
+  try {
+    localStorage.setItem(PUSH_KEY, on ? 'on' : 'off');
+  } catch (e) {
+    // A phone that forgets this between visits is still a phone.
+  }
+}
+
+// initPush registers the worker and, when this browser has asked to be told
+// before, quietly arranges it again. The subscription goes up on every visit,
+// which is what heals a server that has been restarted since the last one.
+async function initPush() {
+  if (!pushSupported()) {
+    probe('push notifications', false);
+    if (!window.isSecureContext) {
+      log('push: notifications need https, like the microphone does');
+    } else if (!isStandalone && isHandheld()) {
+      log('push: on iOS this needs the page added to the home screen first');
+    }
+    renderPush();
+    return;
+  }
+  probe('push notifications', true);
+
+  try {
+    swReg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    await navigator.serviceWorker.ready;
+  } catch (e) {
+    swReg = null;
+    err('push: the service worker would not register: ' + e.message);
+    renderPush();
+    return;
+  }
+  navigator.serviceWorker.addEventListener('message', onWorkerMessage);
+
+  if (!pushWanted) {
+    renderPush();
+    return;
+  }
+  if (Notification.permission !== 'granted') {
+    // The permission was taken away between visits, so the setting is stale.
+    pushDetail = 'the browser is no longer allowing notifications';
+    savePushWanted(false);
+    renderPush();
+    return;
+  }
+  try {
+    await arrangePush();
+    ok('push: this phone will ring when the page is closed');
+  } catch (e) {
+    pushDetail = e.message;
+    err('push: could not arrange notifications: ' + e.message);
+  }
+  renderPush();
+}
+
+// arrangePush subscribes, if this browser has not already, and tells the
+// server which room the subscription is for.
+//
+// The server's key is checked against the one an existing subscription was
+// made with. A server that generated a new keypair cannot send to a
+// subscription bound to the old one, and the symptom of not noticing is a
+// telephone that silently never rings again.
+async function arrangePush() {
+  const res = await fetch('/api/push/key');
+  if (!res.ok) throw new Error('this server is not offering notifications');
+  const { key } = await res.json();
+  const appKey = keyBytes(key);
+
+  let sub = await swReg.pushManager.getSubscription();
+  if (sub && !sameKey(sub.options && sub.options.applicationServerKey, appKey)) {
+    log('push: the server has a new key, subscribing again');
+    await sub.unsubscribe();
+    sub = null;
+  }
+  if (!sub) {
+    sub = await swReg.pushManager.subscribe({
+      // Not optional: a browser only carries a push that something is going
+      // to show, which for a ringing telephone is what we wanted anyway.
+      userVisibleOnly: true,
+      applicationServerKey: appKey,
+    });
+  }
+  pushSub = sub;
+
+  const sent = await fetch('/api/push/subscribe', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ room: ROOM, subscription: sub.toJSON() }),
+  });
+  if (!sent.ok) throw new Error('the server refused the subscription');
+
+  // The worker is told the room as well, because it is the one still around
+  // when the browser decides to replace the subscription with nothing open.
+  if (swReg.active) swReg.active.postMessage({ type: 'push-room', room: ROOM });
+  pushDetail = '';
+}
+
+// dropPush tells the server to stop, for this room only. The subscription
+// itself stays: it belongs to this browser rather than to this call, and
+// another room may still be relying on it.
+async function dropPush() {
+  const sub = pushSub || (swReg && await swReg.pushManager.getSubscription());
+  if (sub) {
+    await fetch('/api/push/unsubscribe', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ room: ROOM, endpoint: sub.endpoint }),
+    });
+  }
+  if (swReg && swReg.active) swReg.active.postMessage({ type: 'push-forget', room: ROOM });
+  pushDetail = '';
+}
+
+// togglePush is the checkbox in the settings. Asking for the permission has to
+// happen on a click: every browser requires the gesture, and Safari will not
+// so much as show the prompt without one.
+async function togglePush(on) {
+  if (!pushSupported()) {
+    renderPush();
+    return;
+  }
+  if (!on) {
+    savePushWanted(false);
+    try {
+      await dropPush();
+    } catch (e) {
+      // The server drops it on its own soon enough.
+    }
+    log('push: this phone will only ring while the page is open');
+    renderPush();
+    return;
+  }
+  if (!swReg) {
+    pushDetail = 'the service worker did not register';
+    renderPush();
+    return;
+  }
+
+  const answer = Notification.permission === 'granted'
+    ? 'granted'
+    : await Notification.requestPermission();
+  if (answer !== 'granted') {
+    pushDetail = answer === 'denied'
+      ? 'this site is blocked from showing notifications, which the browser\'s ' +
+        'settings for the site is the only place to undo'
+      : 'the prompt was dismissed without an answer';
+    savePushWanted(false);
+    log('push: ' + pushDetail);
+    renderPush();
+    return;
+  }
+
+  try {
+    await arrangePush();
+    savePushWanted(true);
+    ok('push: this phone will ring when the page is closed');
+  } catch (e) {
+    savePushWanted(false);
+    pushDetail = e.message;
+    err('push: ' + e.message);
+  }
+  renderPush();
+}
+
+function renderPush() {
+  const box = $('push-enabled');
+  if (!box) return;
+  box.checked = pushWanted;
+  box.disabled = !pushSupported();
+
+  const note = $('push-state');
+  if (!note) return;
+  if (!pushSupported()) {
+    note.textContent = window.isSecureContext
+      ? 'This browser will not carry notifications. On an iPhone, add this page to ' +
+        'the home screen and open it from there.'
+      : 'Notifications need https, the same as the microphone does.';
+    return;
+  }
+  if (pushDetail) {
+    note.textContent = pushDetail;
+    return;
+  }
+  note.textContent = pushWanted
+    ? 'The server holds the telephone line open after you close this page, and ' +
+      'notifies this device when a call comes in.'
+    : 'Without this, the telephone only rings while this page is open.';
+}
+
+// onWorkerMessage is a push the worker did not turn into a notification,
+// because this page was in front of somebody at the time. It is also the news
+// that a call is waiting, which a page whose socket died while it was in the
+// background would otherwise be the last to hear.
+function onWorkerMessage(e) {
+  const msg = e.data || {};
+  if (msg.type !== 'push-ring') return;
+  log('push: the server says the telephone is ringing');
+  wakeSocket();
+}
+
+// keyBytes turns the server's base64url key into the raw point subscribe()
+// wants. It will not take the string.
+function keyBytes(text) {
+  const padded = text.replace(/-/g, '+').replace(/_/g, '/') +
+    '='.repeat((4 - (text.length % 4)) % 4);
+  const raw = atob(padded);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+function sameKey(stored, wanted) {
+  if (!stored) return false;
+  const a = new Uint8Array(stored);
+  if (a.length !== wanted.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== wanted[i]) return false;
+  }
+  return true;
+}
+
 // armRinger tries, at load, to win the right to make a sound, so a call that
 // arrives later can ring on its own.
 //
@@ -405,6 +664,12 @@ async function armRinger() {
 }
 
 // ------------------------------------------------------------ the handheld --
+
+// isStandalone reports whether this is the installed app rather than a tab in
+// a browser. iOS only carries a push to a page that was added to the home
+// screen, and the two spellings are Safari's own and everybody else's.
+const isStandalone = window.matchMedia('(display-mode: standalone)').matches ||
+  navigator.standalone === true;
 
 function isHandheld() {
   return window.matchMedia('(pointer: coarse)').matches;
@@ -1279,9 +1544,13 @@ async function dial() {
 }
 
 function scheduleReconnect() {
-  if (stopped) return;
+  // One loop at a time. Anything that can ask for a reconnect can ask while
+  // one is already pending, and two of these running together double on every
+  // failure until there is nothing else the page is doing.
+  if (stopped || reconnectTimer) return;
   log('net: reconnecting in ' + (reconnectDelay / 1000).toFixed(1) + 's');
-  setTimeout(async () => {
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
     try {
       if (!await dial()) {
         stateError = 'the call is full';
@@ -1301,6 +1570,20 @@ function scheduleReconnect() {
       scheduleReconnect();
     }
   }, reconnectDelay);
+}
+
+// wakeSocket brings the connection back now rather than at the end of whatever
+// backoff it happened to be in the middle of. A notification arriving is news
+// that the socket missed, and the reason it missed it is usually that a
+// handheld put the page to sleep and closed it underneath.
+function wakeSocket() {
+  if (stopped || (sock && sock.readyState === WebSocket.OPEN)) return;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnectDelay = 1000;
+  scheduleReconnect();
 }
 
 // -------------------------------------------------------------- the dialer --
@@ -1744,6 +2027,7 @@ function readSettings() {
 
 function openSettings() {
   fillSettings();
+  renderPush();
   $('settings').hidden = false;
 }
 
@@ -1903,6 +2187,7 @@ function wireControls() {
     onCallKey();
   };
   $('settings-x').onclick = () => { $('settings').hidden = true; };
+  $('push-enabled').onchange = (e) => togglePush(e.target.checked);
   $('sip-save').onclick = applySettings;
   $('sip-forget').onclick = forgetSettings;
 
@@ -2007,6 +2292,10 @@ async function boot() {
     setState('error');
     return;
   }
+
+  // Notifications settle themselves alongside everything else: nothing about
+  // making a call waits on them, and a browser that has none still works.
+  initPush().catch((e) => err('push: ' + e.message));
 
   showRingGate();
   await armRinger();

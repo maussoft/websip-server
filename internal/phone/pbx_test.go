@@ -41,6 +41,7 @@ type testPBX struct {
 	invited    chan map[string]string // headers of an INVITE the phone sent us
 	answered   chan string            // the SDP the phone answered with
 	byes       chan struct{}
+	statuses   chan int // every response the phone sent to one of our INVITEs
 	rtpFrom    chan int // payload sizes as they arrive
 	regOnce    sync.Once
 }
@@ -62,6 +63,7 @@ func newTestPBX(t *testing.T, user, pass string) *testPBX {
 		invited:    make(chan map[string]string, 4),
 		answered:   make(chan string, 4),
 		byes:       make(chan struct{}, 4),
+		statuses:   make(chan int, 16),
 		rtpFrom:    make(chan int, 4096),
 	}
 	go p.serve()
@@ -204,6 +206,14 @@ func (p *testPBX) onRequest(m sipMsg, from *net.UDPAddr) {
 
 func (p *testPBX) onResponse(m sipMsg) {
 	status := strings.Fields(m.start)[1]
+	if strings.Contains(strings.ToUpper(m.header["cseq"]), "INVITE") {
+		if code, err := strconv.Atoi(status); err == nil {
+			select {
+			case p.statuses <- code:
+			default:
+			}
+		}
+	}
 	if status == "200" && strings.Contains(strings.ToUpper(m.header["cseq"]), "INVITE") {
 		select {
 		case p.answered <- m.body:

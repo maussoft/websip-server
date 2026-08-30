@@ -580,6 +580,19 @@
   }
   .check input { width: 16px; height: 16px; accent-color: var(--green); }
   .note { margin: 2px 0 10px; font-size: 11px; line-height: 1.45; color: var(--dim); }
+  /* A second subject inside the sheet, which needs a line between it and the
+     account above rather than a heading that competes with the sheet's own. */
+  .sub {
+    margin: 16px 0 6px;
+    padding-top: 14px;
+    border-top: 1px solid var(--edge);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: .16em;
+    text-transform: uppercase;
+    color: var(--dim);
+  }
+  .check input:disabled { opacity: .4; }
 
   .btn {
     flex: 1;
@@ -792,7 +805,16 @@
       </label>
 
       <p class="note">These stay in this browser. They are sent to the server so that it can
-         log in on your behalf, and it keeps them only while this page is open.</p>
+         log in on your behalf, and it holds them in memory only, never on disk.</p>
+
+      <h4 class="sub">notifications</h4>
+
+      <label class="check">
+        <input type="checkbox" id="push-enabled"> Ring this device when the page is closed
+      </label>
+
+      <p class="note" id="push-state">Without this, the telephone only rings while this page
+         is open.</p>
     </div>
     <div class="sheet-foot">
       <button class="btn warn" id="sip-forget">forget</button>
