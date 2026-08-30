@@ -159,22 +159,15 @@ func main() {
 		Logger:       log,
 	})
 
-	// Notifications. The keypair is this server's own identity to the push
-	// services; every subscription a browser has made is bound to it, so it
-	// is generated once and then kept.
 	var ringer *push.Ringer
 	if *pushEnabled {
-		key, created, err := push.LoadKey(*pushKey)
-		if err != nil {
-			log.Error("could not read the push key", "path", *pushKey, "err", err)
-			os.Exit(1)
-		}
-		if created {
-			log.Info("generated a push keypair", "path", *pushKey)
-		}
-		sender := push.NewSender(key, *pushSubject, push.Client(*pushLocal))
-		ringer = push.NewRinger(sender, push.NewStore(*maxRooms, 8), *sipRing, log)
-		log.Info("push enabled", "key", key.Public())
+		ringer = newRinger(pushConfig{
+			path:       *pushKey,
+			subject:    *pushSubject,
+			allowLocal: *pushLocal,
+			maxRooms:   *maxRooms,
+			ttl:        *sipRing,
+		}, log)
 	}
 
 	// The telephone line. Nothing registers anywhere until a browser hands
@@ -359,6 +352,39 @@ type serverDeps struct {
 	callPage []byte
 	ringer   *push.Ringer
 	log      *slog.Logger
+}
+
+// pushConfig is what the notifications need to get going.
+type pushConfig struct {
+	path       string
+	subject    string
+	allowLocal bool
+	maxRooms   int
+	ttl        time.Duration
+}
+
+// newRinger builds the notification sender, or says why there will not be one.
+//
+// The keypair is this server's own identity to the push services, and every
+// subscription a browser has made is bound to it, so it is generated once and
+// then kept. Not being able to keep it is not a reason to refuse to run: the
+// telephone is the service and this is an extra on top of it, so a key that
+// cannot be written costs the extra and says so loudly, rather than taking
+// every call on the machine down with it.
+func newRinger(cfg pushConfig, log *slog.Logger) *push.Ringer {
+	key, created, err := push.LoadKey(cfg.path)
+	if err != nil {
+		log.Error("notifications are off: no usable push key", "path", cfg.path, "err", err)
+		log.Error("give the service somewhere to write it, with StateDirectory= in the " +
+			"systemd unit, or point -push-key at a writable file, or pass -push=false")
+		return nil
+	}
+	if created {
+		log.Info("generated a push keypair", "path", cfg.path)
+	}
+	sender := push.NewSender(key, cfg.subject, push.Client(cfg.allowLocal))
+	log.Info("push enabled", "key", key.Public())
+	return push.NewRinger(sender, push.NewStore(cfg.maxRooms, 8), cfg.ttl, log)
 }
 
 // defaultKeyPath is where the push keypair lives when nobody says otherwise.

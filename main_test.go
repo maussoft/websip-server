@@ -754,3 +754,55 @@ func TestDefaultKeyPath(t *testing.T) {
 		t.Errorf("under systemd the key path is %q", got)
 	}
 }
+
+// A key that cannot be written is not a reason to refuse to run. Notifications
+// are an extra on top of the telephone, and a machine that will not boot
+// because it could not create one is worse than one that rings less.
+func TestAnUnusableKeyDoesNotStopTheServer(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write into a directory with no write bit")
+	}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// A directory with nothing writable under it: what a unit with
+	// ProtectSystem=strict and no StateDirectory= is looking at.
+	locked := filepath.Join(t.TempDir(), "locked")
+	if err := os.Mkdir(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+
+	if ringer := newRinger(pushConfig{path: filepath.Join(locked, "vapid.key")}, quiet); ringer != nil {
+		t.Error("a key that could not be written produced a ringer anyway")
+	}
+
+	// And the server still serves, with the push routes simply not there.
+	base := newTestServer(t)
+	res, err := http.Get(base + "/new")
+	if err != nil {
+		t.Fatalf("get /new: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusSeeOther {
+		t.Errorf("/new returned %d with no notifications", res.StatusCode)
+	}
+}
+
+func TestNewRingerKeepsItsKey(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	path := filepath.Join(t.TempDir(), "vapid.key")
+
+	first := newRinger(pushConfig{path: path, maxRooms: 8, ttl: 30 * time.Second}, quiet)
+	if first == nil {
+		t.Fatal("no ringer from a writable path")
+	}
+	second := newRinger(pushConfig{path: path, maxRooms: 8, ttl: 30 * time.Second}, quiet)
+	if second == nil {
+		t.Fatal("no ringer on the second run")
+	}
+	// The same key across a restart is the whole reason it is a file. A new
+	// one would silently stop every browser that had already subscribed.
+	if first.PublicKey() != second.PublicKey() {
+		t.Errorf("restarting changed the key: %s then %s", first.PublicKey(), second.PublicKey())
+	}
+}

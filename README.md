@@ -88,6 +88,17 @@ URL. The one thing that must survive is the signing key in the unit's
 `StateDirectory`: replace it and every browser that had subscribed goes quiet
 until it visits again.
 
+Coming from a build without notifications, the unit has to go over as well,
+once, because it is the `StateDirectory=` line in it that gives the service
+somewhere to keep that key:
+
+    scp deploy/websocket-audio-server.service root@ws.belfabriek.app:/etc/systemd/system/
+    systemctl daemon-reload && systemctl restart websocket-audio-server
+
+Without it the log says `notifications are off: no usable push key` and the
+telephone runs on without them, which is the point: an extra that cannot be set
+up does not take the calls down with it.
+
 ### The one setting that will catch you
 
 `ProxyPreserveHost On`. The server refuses a websocket handshake whose `Origin`
@@ -103,6 +114,11 @@ and it is a line in the vhost.
     curl -sI https://ws.belfabriek.app/new | head -1        # expect 303
     curl -s https://ws.belfabriek.app/api/stats             # expect {"rooms":[]}
     curl -s https://ws.belfabriek.app/api/push/key          # expect a base64url key
+
+There is nothing to register anywhere for that key. It is generated on the
+machine, it never leaves it, and the push services learn the public half from
+the signature on each message. The only thing it needs is somewhere to be
+written.
     journalctl -u websocket-audio-server -f              # joins, leaves, packet counts
 
 ## How it fits together
