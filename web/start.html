@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a0c0f">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="belfabriek">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
+<title>websocket-audio-server</title>
+<style>html, body { height: 100%; margin: 0; background: #0a0c0f; }</style>
+<noscript><meta http-equiv="refresh" content="0;url=/new"></noscript>
+<script>
+// The app opens here, and goes straight on to this browser's own call.
+//
+// Which call that is lives in this browser's storage, next to the telephone
+// account, because it is the same kind of thing: something about this browser
+// rather than about this call. A server cannot read that, which is why the
+// root is a page at all rather than a redirect. It is the whole of the page,
+// with nothing to fetch, so the call is one navigation away.
+//
+// The key and the shape of an id are spelled out again here rather than shared
+// with app.js. A page whose only job is to run before anything else cannot
+// wait for a script to be fetched first.
+(function () {
+  var ROOM_KEY = 'websocket-audio-server.room';
+  var ID = /^[a-hjkmnp-tv-z2-9]{4}-[a-hjkmnp-tv-z2-9]{4}-[a-hjkmnp-tv-z2-9]{4}$/;
+
+  var room = '';
+  try {
+    room = localStorage.getItem(ROOM_KEY) || '';
+  } catch (e) {
+    // Private mode, or storage switched off. Then every visit is a first one.
+  }
+  // replace rather than assign, so the back button leaves the app instead of
+  // landing on this page and bouncing forward again.
+  location.replace((ID.test(room) ? '/c/' + room : '/new') + location.search);
+})();
+</script>
