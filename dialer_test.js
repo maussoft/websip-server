@@ -88,7 +88,10 @@ function makeEnv(href, opts) {
   global.sessionStorage = { getItem: k => ss[k] ?? null, setItem: (k, v) => ss[k] = String(v), removeItem: k => delete ss[k] };
   global.localStorage = { getItem: k => ls[k] ?? null, setItem: (k, v) => ls[k] = String(v), removeItem: k => delete ls[k] };
   const u = new URL(href || 'https://x.test/c/abcd-efgh-jkmn');
-  global.location = { pathname: u.pathname, protocol: u.protocol, host: u.host, href: u.href };
+  global.location = {
+    pathname: u.pathname, protocol: u.protocol, host: u.host,
+    search: u.search, href: u.href,
+  };
   const hist = { last: null, replaceState: (state, title, url) => { hist.last = url; } };
   global.history = hist;
   const track = { label: 'stub mic', enabled: true, getSettings: () => ({ sampleRate: 48000, channelCount: 1 }), stop() {} };
@@ -583,6 +586,29 @@ async function dial(digits) {
   check('answering a ringing phone asks for nothing',
         !lastSentOf(answering.sent, 'ring'),
         JSON.stringify(answering.sent.map((m) => m && m.type)));
+
+  // ---- whose call this is -------------------------------------------------
+  // A call the server just handed out is this browser's own, and it is kept
+  // where the telephone account is kept, so the page at "/" can read it and go
+  // straight there.
+  const own = load('https://x.test/c/abcd-efgh-jkmn?new=1');
+  await sleep(120);
+  check('a freshly minted call is remembered as this browser\'s own',
+        localStorage.getItem('websocket-audio-server.room') === 'abcd-efgh-jkmn',
+        String(localStorage.getItem('websocket-audio-server.room')));
+  check('and the mark comes straight back out of the address bar',
+        history.last === '/c/abcd-efgh-jkmn', String(history.last));
+  check('the page itself is none the wiser about the mark',
+        own.els['log'].children.length > 0, 'booted');
+
+  // One somebody else sent over is not written down at all, so whatever was
+  // already there stays: you are a guest on their call, and your own number
+  // is still yours the next time you open the app.
+  load('https://x.test/c/zzzz-yyyy-xxxx');
+  await sleep(120);
+  check('a call somebody else sent is not written down as your own',
+        localStorage.getItem('websocket-audio-server.room') === null,
+        String(localStorage.getItem('websocket-audio-server.room')));
 
   // ---- a server that lost its key -----------------------------------------
   const rekeyed = load();

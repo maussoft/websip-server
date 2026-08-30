@@ -499,9 +499,19 @@ func TestCallURLsAreMintedAndServed(t *testing.T) {
 		t.Fatalf("/new returned %d, want 303", resp.StatusCode)
 	}
 	loc := resp.Header.Get("Location")
-	id := strings.TrimPrefix(loc, "/c/")
+	target, err := url.Parse(loc)
+	if err != nil {
+		t.Fatalf("/new redirected to %q: %v", loc, err)
+	}
+	id := strings.TrimPrefix(target.Path, "/c/")
 	if !validRoomID(id) {
 		t.Fatalf("/new redirected to %q, which is not a call URL", loc)
+	}
+	// The mark is what tells the page this call is its own rather than one it
+	// was sent, which is the difference between a telephone with a number and
+	// a telephone borrowing somebody else's.
+	if target.Query().Get(mintedParam) != "1" {
+		t.Errorf("/new redirected to %q without marking it as freshly minted", loc)
 	}
 
 	page, err := http.Get(base + loc)
@@ -523,17 +533,18 @@ func TestCallURLsAreMintedAndServed(t *testing.T) {
 	}
 
 	// A QR code carrying a telephone line should also mint the room it is used
-	// in, so the query has to survive both hops to the call page.
-	for _, from := range []string{"/", "/new"} {
-		hop, err := c.Get(base + from + "?sip=abc123&keep=1")
-		if err != nil {
-			t.Fatalf("get %s with a query: %v", from, err)
-		}
-		hop.Body.Close()
-		to := hop.Header.Get("Location")
-		if !strings.HasSuffix(to, "?sip=abc123&keep=1") {
-			t.Errorf("%s dropped the query, redirected to %q", from, to)
-		}
+	// in, so the query has to survive the hop to the call page.
+	hop, err := c.Get(base + "/new?sip=abc123&keep=1")
+	if err != nil {
+		t.Fatalf("get /new with a query: %v", err)
+	}
+	hop.Body.Close()
+	to, err := url.Parse(hop.Header.Get("Location"))
+	if err != nil {
+		t.Fatalf("/new redirected to something unparseable: %v", err)
+	}
+	if q := to.Query(); q.Get("sip") != "abc123" || q.Get("keep") != "1" {
+		t.Errorf("/new dropped the query, redirected to %q", to)
 	}
 }
 
@@ -1100,4 +1111,95 @@ func TestRingingIsRateLimited(t *testing.T) {
 	if got := catcher.rang(t, 500*time.Millisecond); got != "" {
 		t.Errorf("asking again rang %q as well", got)
 	}
+}
+
+// ----------------------------------------------- whose call is whose --------
+
+// The app opens at the root, and the number it lands on has to be the same one
+// every time or it is not a telephone. Which call that is lives in the browser
+// beside the telephone account, so the root is a page that reads it rather
+// than a redirect the server could not work out.
+func TestTheRootIsTheLauncher(t *testing.T) {
+	base := newLauncherServer(t)
+
+	res, err := http.Get(base + "/")
+	if err != nil {
+		t.Fatalf("get /: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("/ returned %d, want the launcher", res.StatusCode)
+	}
+	if got := res.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("the launcher is cached: %q", got)
+	}
+	body, _ := io.ReadAll(res.Body)
+	page := string(body)
+	// It has to carry the same key the page writes, or the app opens on a
+	// call nobody put there.
+	if !strings.Contains(page, "websocket-audio-server.room") {
+		t.Error("the launcher does not read where the call is kept")
+	}
+	if !strings.Contains(page, "/new") {
+		t.Error("the launcher has no way to mint a first call")
+	}
+	// Nothing to fetch: it runs before anything else or it is pointless.
+	if strings.Contains(page, "<script src") || strings.Contains(page, "stylesheet") {
+		t.Error("the launcher waits for something to be fetched")
+	}
+}
+
+// newLauncherServer is the test server with the real launcher page in its
+// assets, since that is the thing under test.
+func newLauncherServer(t *testing.T) string {
+	t.Helper()
+	page, err := os.ReadFile("web/start.html")
+	if err != nil {
+		t.Fatalf("read the launcher: %v", err)
+	}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := hub.New(hub.Config{
+		Audio:        hub.AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000},
+		PingInterval: time.Hour,
+		Logger:       quiet,
+	})
+	assets := fstest.MapFS{
+		"call.html":  {Data: []byte("<!doctype html>")},
+		"start.html": {Data: page},
+	}
+	srv := httptest.NewServer(routes(serverDeps{
+		hub:      h,
+		upgrader: &ws.Upgrader{MaxMessageSize: 8 << 10, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second},
+		webFS:    assets,
+		callPage: []byte("<!doctype html>"),
+		build:    buildStamp(assets),
+		log:      quiet,
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// Without the launcher there is still a server: an asset that went missing
+// should not leave the front door answering with nothing at all.
+func TestTheRootFallsBackToMintingOne(t *testing.T) {
+	base := newTestServer(t)
+	res, err := noRedirect().Get(base + "/")
+	if err != nil {
+		t.Fatalf("get /: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusSeeOther {
+		t.Fatalf("/ returned %d with no launcher, want 303", res.StatusCode)
+	}
+	if got := res.Header.Get("Location"); got != "/new" {
+		t.Errorf("/ fell back to %q", got)
+	}
+}
+
+// noRedirect is a client that reports a redirect rather than following it, so
+// a test can look at the hop itself.
+func noRedirect() *http.Client {
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
 }

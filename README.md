@@ -75,7 +75,7 @@ Then, on the machine:
     systemctl daemon-reload
     systemctl enable --now websocket-audio-server
 
-    a2enmod proxy proxy_http proxy_wstunnel rewrite ssl
+    a2enmod headers proxy proxy_http proxy_wstunnel rewrite ssl
     a2ensite ws.belfabriek.app
     apache2ctl configtest && systemctl reload apache2
 
@@ -153,6 +153,7 @@ checked is how a server ends up forwarding whatever anyone sends.
     internal/phone       the glue: a telephone call as a party in a room
     internal/push        Web Push, so a call can ring a page nobody has open
     web/                 the page, which is only a boot log
+    web/start.html       the front door: which call is this browser's own
     web/sw.js            the service worker, which is the ring with no page
     web/telephony.js     G.711 and the resampling either side of it
     web/worklets/        capture framing and the jitter buffer
@@ -470,11 +471,33 @@ the cache; an app resumed from the switcher rather than opened may never
 navigate at all. Without both of those a handset can run a worker from a deploy
 ago indefinitely, ringing for nobody, with nothing on screen to say so.
 
-One thing to know: the installed app starts at `/`, which mints a fresh call
-URL, so launching it from the home screen is not the way back to the room the
-notifications were arranged for. The notification is: it carries the call URL
-and opens it. Keep the URL you subscribed on, the way you would keep a
-telephone number.
+### Which call is yours
+
+The app starts at `/`. For a page, sending that to a freshly minted call URL is
+the right default; for an installed telephone it is the wrong one, because the
+number would change every time it was picked up and the notifications arranged
+on the last one would be for a room nobody is in.
+
+Which call is this browser's own is kept where the telephone account is kept,
+in local storage, because it is the same kind of thing: something about this
+browser rather than about this call. A server cannot read that, which is why
+the root is a page rather than a redirect. It is a page with nothing to fetch
+and nothing in it but the line that reads the key and goes, so the call is one
+navigation away.
+
+The one thing the browser cannot work out for itself is which calls are its
+own, because a URL it was just given and a URL somebody sent look exactly
+alike. So `/new` marks what it hands out, the page reads the mark before
+anything can rewrite the address bar, writes the call down, and takes the mark
+back out. A `/c/...` URL arriving without one is somebody else's: opening it
+borrows their call for as long as the page is open and leaves your number where
+it was. Being lent a telephone for an afternoon does not change your own.
+
+Because of all that there is a `new` button beside the badges in the header. An
+installed app has no address bar to type `/new` into, and a telephone that can
+only ever be one number is not much better than one that is a different number
+every time. It is disabled during a call, since walking out of one should take
+more than a single tap.
 
 The endpoint a browser hands over is a URL this server will afterwards fetch,
 which is worth being careful with. The subscribe route takes only https, only

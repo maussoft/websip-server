@@ -9,6 +9,39 @@ const logEl = $('log');
 const sinkEl = $('sink');
 const ROOM = location.pathname.replace(/^\/c\//, '');
 
+// Which call is this browser's own, kept beside the telephone account because
+// it is the same kind of thing: something about this browser rather than about
+// this call. The app opens at "/", which is a page that reads this and goes
+// straight there.
+//
+// Only a call the server has just minted is written here, and the mark saying
+// so is read before anything can rewrite the address bar. A URL somebody else
+// sent arrives without one, so opening it borrows their call for as long as
+// the page is open and leaves your own number where it was.
+const ROOM_KEY = 'websocket-audio-server.room';
+const MINTED_PARAM = 'new';
+const MINTED = new URLSearchParams(location.search).has(MINTED_PARAM);
+
+function claimRoom() {
+  if (!MINTED) return;
+  try {
+    localStorage.setItem(ROOM_KEY, ROOM);
+  } catch (e) {
+    // Private mode, or storage switched off. The app mints another one next
+    // time, which is a worse telephone but still a telephone.
+  }
+  // And the mark comes out of the address bar, so what gets shared or
+  // bookmarked from here is the call and nothing else.
+  try {
+    const url = new URL(location.href);
+    url.searchParams.delete(MINTED_PARAM);
+    history.replaceState(null, '', url.pathname + url.search + url.hash);
+  } catch (e) {
+    // An address bar that will not be rewritten is not worth a failed boot.
+  }
+}
+
+
 function randomHex(chars) {
   const bytes = new Uint8Array(chars / 2);
   crypto.getRandomValues(bytes);
@@ -980,6 +1013,9 @@ function render() {
 
   renderLine();
   renderPushWarning();
+  // Walking out of a call by mistake is not a thing a telephone should let you
+  // do with one tap.
+  $('new-room').disabled = live;
   $('speaker').disabled = !live || !outputApi;
   if (!live) $('devices').hidden = true;
 
@@ -2304,6 +2340,14 @@ function wireControls() {
   };
   $('settings-x').onclick = () => { $('settings').hidden = true; };
   $('push-test').onclick = testPush;
+
+  // A new call, which the app has no other way to reach: it opens on the last
+  // one and an installed app has no address bar to type /new into.
+  $('new-room').onclick = () => {
+    if (state === 'live') return;
+    log('call: leaving this one for a new call url');
+    location.href = '/new';
+  };
   $('push-warn').onclick = openSettings;
   $('sip-save').onclick = applySettings;
   $('sip-forget').onclick = forgetSettings;
@@ -2376,6 +2420,7 @@ async function boot() {
   $('dial-input').placeholder = ROOM;
 
   wireControls();
+  claimRoom();
   applyUrlConfig();
   buildPad();
   renderLine();

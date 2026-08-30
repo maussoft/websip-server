@@ -489,11 +489,35 @@ func siteOrigin(r *http.Request) string {
 	if o := r.Header.Get("Origin"); o != "" && sameOrigin(r) {
 		return o
 	}
-	scheme := "https"
-	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") == "" {
-		scheme = "http"
+	scheme := "http"
+	if overTLS(r) {
+		scheme = "https"
 	}
 	return scheme + "://" + r.Host
+}
+
+// mintedParam marks a call URL this server has just handed out, as against one
+// somebody was given by the person they are calling.
+//
+// Which call belongs to this browser is kept in the browser, beside the
+// telephone account, so the server cannot look it up and does not try. What it
+// can say is which calls it has just minted, and that is the one thing the
+// page cannot work out for itself: a fresh call URL and one somebody sent over
+// look exactly alike.
+const mintedParam = "new"
+
+// minted is where /new sends a browser: a fresh call, carrying whatever the
+// request arrived with, and the mark that says the id is this browser's own.
+func minted(id string, r *http.Request) string {
+	q := r.URL.Query()
+	q.Set(mintedParam, "1")
+	return "/c/" + id + "?" + q.Encode()
+}
+
+// overTLS reports whether the browser is talking https, which behind a proxy
+// only the forwarded header can say.
+func overTLS(r *http.Request) bool {
+	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 }
 
 // withQuery carries the query string across a redirect. A telephone line can
@@ -530,15 +554,26 @@ func routes(d serverDeps) *http.ServeMux {
 		w.Write(b)
 	})
 
-	// The bare root has nothing to show: go straight to a fresh call.
+	// The bare root is the app being opened. Which call is this browser's own
+	// is kept in the browser, so this is a page that reads it and goes there
+	// rather than a redirect: the server has nothing to redirect to. It is the
+	// whole of that page, so the call is one navigation away.
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, withQuery("/new", r), http.StatusSeeOther)
+		page, err := fs.ReadFile(d.webFS, "start.html")
+		if err != nil {
+			http.Redirect(w, r, withQuery("/new", r), http.StatusSeeOther)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write(page)
 	})
 
-	// Minting a call URL is the entry point: land on a fresh random room.
+	// Asking for a new call, which becomes this browser's own in place of
+	// whichever one was.
 	mux.HandleFunc("GET /new", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		http.Redirect(w, r, withQuery("/c/"+newRoomID(), r), http.StatusSeeOther)
+		http.Redirect(w, r, minted(newRoomID(), r), http.StatusSeeOther)
 	})
 
 	// The call page itself. Both parties open the same URL.
