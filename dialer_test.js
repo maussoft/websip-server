@@ -193,15 +193,14 @@ function configure() {
   els['sip-save'].onclick();
 }
 
-// dial types a number on the keypad and presses call.
+// dial taps a number out on the keypad and presses the green key.
 async function dial(digits) {
-  els['keypad-key'].onclick();
   for (const d of digits) {
     const key = els['pad'].children.find((b) => b.children[0].textContent === d);
     key.onpointerdown();
     if (key.onpointerup) key.onpointerup();
   }
-  await els['dial-go'].onclick();
+  await els['call'].onclick();
   await sleep(60);
 }
 
@@ -210,6 +209,10 @@ async function dial(digits) {
   deliver(HELLO);
   await sleep(60);
   check('the page starts on the line, waiting', status().includes('idle'), status());
+  check('the room is the number field\'s placeholder',
+        els['dial-input'].placeholder === 'abcd-efgh-jkmn', els['dial-input'].placeholder);
+  check('and there is a way into the settings before the line exists',
+        els['role'].hidden === false && !!els['role'].onclick, els['role'].textContent);
 
   configure();
   await sleep(20);
@@ -217,8 +220,11 @@ async function dial(digits) {
         !!localStorage.getItem('websocket-audio-server.sip'), 'stored');
   check('the line badge appears', els['line-chip'].hidden === false, 'shown');
   check('the account goes to the server', !!lastSent('sip-configure'), 'sent');
-  check('the pad stays dead until the line is up', els['keypad-key'].disabled === true,
-        els['keypad-key'].title);
+  check('the pad stays dead until the line is up',
+        els['dial-input'].disabled === true && els['dial-back'].disabled === true &&
+        els['pad'].children.every((b) => b.disabled), 'all disabled');
+  check('the line badge is the way to the account now',
+        els['line-chip'].onclick === els['role'].onclick && !!els['line-chip'].onclick, 'wired');
 
   deliver({ type: 'sip-status', state: 'failed', detail: '403 Forbidden',
             account: '1001@pbx.test' });
@@ -227,15 +233,16 @@ async function dial(digits) {
         els['line-error'].hidden === false &&
         els['line-error-text'].textContent.includes('403 Forbidden'),
         els['line-error-text'].textContent);
-  check('and leaves the pad dead', els['keypad-key'].disabled === true,
-        els['keypad-key'].title);
+  check('and leaves the pad dead', els['pad'].children.every((b) => b.disabled),
+        'all disabled');
 
   deliver({ type: 'sip-status', state: 'registered', account: '1001@pbx.test' });
   await sleep(20);
   check('the refusal clears when the line comes up', els['line-error'].hidden === true,
         els['line-error-text'].textContent);
-  check('and comes alive once the line registers', els['keypad-key'].disabled === false,
-        els['keypad-key'].title);
+  check('and comes alive once the line registers',
+        els['dial-input'].disabled === false && els['dial-back'].disabled === false &&
+        els['pad'].children.every((b) => !b.disabled), 'all enabled');
 
   // ---- a call that connects, and is ended from here --------------------
   await dial('123');
@@ -307,25 +314,29 @@ async function dial(digits) {
   // ---- the keypad sends tones once a call is up -------------------------
   await els['call'].onclick();
   await sleep(60);
-  els['keypad-key'].onclick();
   const five = els['pad'].children.find((b) => b.children[0].textContent === '5');
   five.onpointerdown();
   if (five.onpointerup) five.onpointerup();
   await sleep(20);
   check('the keypad sends tones during a call',
         (lastSent('sip-digits') || {}).digits === '5', JSON.stringify(lastSent('sip-digits')));
+  check('and the number field is frozen while it does',
+        els['dial-input'].disabled === true && els['dial-back'].disabled === true, 'frozen');
+  press('Enter');
+  await sleep(40);
+  check('enter does not place a second call during one',
+        (lastSent('sip-dial') || {}).target === '9',
+        JSON.stringify(lastSent('sip-dial')));
 
   // ---- the keyboard ----------------------------------------------------
   await els['call'].onclick(); // back on hook
   deliver({ type: 'peer-leave', peer: 'line4' });
   await sleep(60);
-  els['keypad'].hidden = true;
 
   press('7');
   await sleep(20);
-  check('a digit opens the keypad and starts a number',
-        els['keypad'].hidden === false && els['dial-number'].textContent === '7',
-        JSON.stringify(els['dial-number'].textContent));
+  check('a digit off the keyboard starts a number', els['dial-input'].value === '7',
+        JSON.stringify(els['dial-input'].value));
 
   // A button keeps focus after it has been clicked, which used to stop the
   // keyboard working for the rest of the session.
@@ -333,25 +344,49 @@ async function dial(digits) {
   press('*', 'BUTTON');
   await sleep(20);
   check('the keyboard still works with a button focused',
-        els['dial-number'].textContent === '70*', els['dial-number'].textContent);
+        els['dial-input'].value === '70*', els['dial-input'].value);
 
   press('Backspace');
   await sleep(20);
-  check('backspace deletes a digit', els['dial-number'].textContent === '70',
-        els['dial-number'].textContent);
+  check('backspace deletes a digit', els['dial-input'].value === '70',
+        els['dial-input'].value);
 
   // Typing in the settings form is typing, not dialling.
   press('5', 'INPUT');
   await sleep(20);
-  check('typing in a form field does not dial', els['dial-number'].textContent === '70',
-        els['dial-number'].textContent);
+  check('typing in a form field does not dial', els['dial-input'].value === '70',
+        els['dial-input'].value);
 
   press('Enter');
   await sleep(80);
   check('enter places the call', (lastSent('sip-dial') || {}).target === '70',
         JSON.stringify(lastSent('sip-dial')));
-  check('and the pad is clear for the next number', els['dial-number'].textContent === '',
-        JSON.stringify(els['dial-number'].textContent));
+  check('and the field is clear for the next number', els['dial-input'].value === '',
+        JSON.stringify(els['dial-input'].value));
+
+  // ---- the field on the phone dials on its own --------------------------
+  await els['call'].onclick(); // back on hook
+  await sleep(40);
+  els['dial-input'].value = '0800  1 2 3 abc';
+  els['dial-input'].oninput();
+  check('the field keeps only what a telephone can dial',
+        els['dial-input'].value === '0800123', els['dial-input'].value);
+  await els['call'].onclick();
+  await sleep(80);
+  check('the green key rings what the field says',
+        (lastSent('sip-dial') || {}).target === '0800123',
+        JSON.stringify(lastSent('sip-dial')));
+
+  // ---- and losing the line puts the room back in it ---------------------
+  await els['call'].onclick(); // back on hook
+  await sleep(40);
+  els['dial-input'].value = '999';
+  els['dial-input'].oninput();
+  deliver({ type: 'sip-status', state: 'failed', detail: '401 Unauthorized' });
+  await sleep(20);
+  check('a lost line clears the number and leaves the room showing',
+        els['dial-input'].value === '' && els['dial-input'].disabled === true,
+        JSON.stringify(els['dial-input'].value));
 
   console.log(failures ? '\n' + failures + ' failure(s)' : '\nall checks passed');
   process.exit(failures ? 1 : 0);

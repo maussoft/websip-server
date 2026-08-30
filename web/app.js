@@ -499,6 +499,9 @@ function render() {
       break;
     case 'idle':
       if (peerActive) { cls = 'ringing'; msg = 'incoming call from: ' + peerLabel(); }
+      // A number in the field is what the green key rings, so say that
+      // rather than talking about the room it is standing in front of.
+      else if (dialNumber.trim()) msg = 'press the green key to call: ' + dialNumber.trim();
       else if (!peerId) msg = 'press the green key to start the call';
       else msg = 'press the green key to call: ' + peerLabel();
       break;
@@ -533,22 +536,28 @@ function render() {
   // Who holds the line, which is a fact about the room rather than a
   // permission: either party may press the green key. The telephone line
   // chip stands in the same corner and means something else by "line", so
-  // the badge steps aside whenever that chip is up.
-  role.hidden = state === 'boot' || state === 'error' || sipSettings.enabled;
-  role.textContent = isFirst ? 'your line' : 'their line';
-  role.classList.toggle('owns', isFirst);
+  // the badge steps aside whenever that chip is up. Until the room has said
+  // who arrived first the badge is only the way into the settings, and there
+  // has to be one of those on the page at all times, so it says so instead.
+  const seated = state !== 'boot' && state !== 'error';
+  role.hidden = sipSettings.enabled;
+  role.textContent = seated ? (isFirst ? 'your line' : 'their line') : 'settings';
+  role.classList.toggle('owns', seated && isFirst);
 
   $('mute').disabled = !live;
   $('mute').classList.toggle('on', muted);
-  $('keypad-title').textContent = live ? 'keypad' : 'dial';
 
   // The pad dials numbers and sends tones, and both of those need a
-  // telephone line. Without one there is nowhere for a digit to go, so the
-  // key is dead and an open pad closes itself.
+  // telephone line. Without one there is nowhere for a digit to go, so every
+  // key that puts one there goes dead, an open pad closes itself, and the
+  // field goes back to being the room's name.
+  // While a call is up the pad sends tones down it rather than composing a
+  // number, so the field and its rubber have nothing left to do.
   const dialable = lineActive();
-  $('keypad-key').disabled = !dialable;
-  $('keypad-key').title = dialable ? 'keypad' : 'no telephone line';
-  if (!dialable) $('keypad').hidden = true;
+  $('dial-input').disabled = !dialable || live;
+  $('dial-back').disabled = !dialable || live;
+  for (const b of $('pad').children) b.disabled = !dialable;
+  if (!dialable && dialNumber) { dialNumber = ''; paintDial(); }
 
   renderLine();
   $('speaker').disabled = !live || !outputApi;
@@ -1380,6 +1389,9 @@ async function onCallKey() {
     }
     setState('idle');
   }
+  // A number in the field is a number to ring. An empty field is the room,
+  // which is what the placeholder has been saying all along.
+  if (dialNumber.trim() && lineActive()) return dialOut();
   await pickUp();
 }
 
@@ -1594,7 +1606,6 @@ function readSettings() {
 
 function openSettings() {
   fillSettings();
-  $('keypad').hidden = true;
   $('settings').hidden = false;
 }
 
@@ -1666,6 +1677,7 @@ function buildPad() {
       }
     };
     b.onpointercancel = () => { clearTimeout(held); held = null; };
+    b.disabled = !lineActive();
     pad.append(b);
   }
 }
@@ -1679,19 +1691,22 @@ function pressKey(digit) {
     return;
   }
   if (dialNumber.length >= 32) return;
-  dialNumber += digit;
+  setDial(dialNumber + digit);
+}
+
+// setDial is the one way the number changes. The field, the pad and the status
+// line all have to agree about what the green key is going to ring.
+function setDial(next) {
+  dialNumber = next.slice(0, 32);
   paintDial();
+  render();
 }
 
 function paintDial() {
-  $('dial-number').textContent = dialNumber;
-}
-
-function openKeypad() {
-  if (!lineActive()) return;
-  $('settings').hidden = true;
-  $('keypad').hidden = false;
-  paintDial();
+  // Writing the same string back would move the caret out from under the
+  // person typing, so only write when it has actually changed.
+  const box = $('dial-input');
+  if (box.value !== dialNumber) box.value = dialNumber;
 }
 
 // dialOut places a call over the telephone line. The microphone has to be
@@ -1702,10 +1717,9 @@ async function dialOut() {
   const target = dialNumber.trim();
   if (!target) return;
   if (!sipSettings.enabled) {
-    err('line: there is no telephone line configured, open the cog first');
+    err('line: there is no telephone line configured, tap the badge first');
     return;
   }
-  $('keypad').hidden = true;
   if (state !== 'live') {
     await pickUp();
     if (state !== 'live') return; // the microphone was refused
@@ -1715,10 +1729,8 @@ async function dialOut() {
   send({ type: 'sip-dial', target });
   // The number has gone to the call, so the pad is clear for the next one
   // rather than quietly prefixing it with this one.
-  dialNumber = '';
-  paintDial();
+  setDial('');
   log('line: dialling ' + target);
-  render();
 }
 
 // -------------------------------------------------------------------- boot --
@@ -1733,25 +1745,34 @@ function wireControls() {
     panel.hidden = !panel.hidden;
   };
 
-  $('cog').onclick = openSettings;
+  // Whichever badge the header is showing is the way to the account behind
+  // it, which is the only place either of them comes from.
+  $('line-chip').onclick = openSettings;
+  $('role').onclick = openSettings;
   $('line-error').onclick = openSettings;
+
+  const box = $('dial-input');
+  box.oninput = () => {
+    // Only what a telephone can dial gets in, however it was pasted.
+    setDial(box.value.replace(/[^0-9*#+]/g, ''));
+  };
+  box.onkeydown = (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    onCallKey();
+  };
   $('settings-x').onclick = () => { $('settings').hidden = true; };
   $('sip-save').onclick = applySettings;
   $('sip-forget').onclick = forgetSettings;
 
-  $('keypad-key').onclick = openKeypad;
-  $('keypad-x').onclick = () => { $('keypad').hidden = true; };
-  $('dial-go').onclick = dialOut;
-  $('dial-back').onclick = () => {
-    dialNumber = dialNumber.slice(0, -1);
-    paintDial();
-  };
+  $('dial-back').onclick = () => setDial(dialNumber.slice(0, -1));
 
   $('copy').onclick = async () => {
     try {
       await navigator.clipboard.writeText(location.href);
-      $('copy').textContent = 'copied';
-      setTimeout(() => ($('copy').textContent = 'copy'), 1200);
+      // The key is an icon now, so the tick is what says it worked.
+      $('copy').classList.add('done');
+      setTimeout(() => $('copy').classList.remove('done'), 1200);
     } catch (e) {
       err('could not copy the url: ' + e.message);
     }
@@ -1774,28 +1795,25 @@ function wireControls() {
 
     if (e.key === 'Escape') {
       $('settings').hidden = true;
-      $('keypad').hidden = true;
       return;
     }
     if (e.key === 'm' || e.key === 'M') { toggleMute(); return; }
 
     // The number keys dial. A telephone with a keyboard in front of it should
-    // let you use the keyboard, so the keypad opens on the first digit and
-    // fills in as you type. Note that a button keeps focus after it is
-    // clicked: refusing keys while one has it would mean the keyboard stopped
-    // working the moment you touched the keypad button with the mouse.
+    // let you use the keyboard, and the pad it is typing into is on the page
+    // whether or not anything has focus. Note that a button keeps focus after
+    // it is clicked: refusing keys while one has it would mean the keyboard
+    // stopped working the moment you touched a key with the mouse.
     if (/^[0-9*#+]$/.test(e.key)) {
       if (!$('settings').hidden) return;
       if (!lineActive()) return;
-      if (state !== 'live') openKeypad();
       pressKey(e.key);
       e.preventDefault();
       return;
     }
-    if ($('keypad').hidden) return;
+    if (!lineActive() || state === 'live') return;
     if (e.key === 'Backspace') {
-      dialNumber = dialNumber.slice(0, -1);
-      paintDial();
+      setDial(dialNumber.slice(0, -1));
       e.preventDefault();
       return;
     }
@@ -1810,10 +1828,7 @@ function wireControls() {
 }
 
 async function boot() {
-  $('line-id').textContent = ROOM;
-  const link = $('share-link');
-  link.href = location.href;
-  link.textContent = location.href;
+  $('dial-input').placeholder = ROOM;
 
   wireControls();
   buildPad();

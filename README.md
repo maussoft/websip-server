@@ -5,9 +5,10 @@ URL; you share that URL with the one other party, they open it in a browser,
 and the two of you are the call. The browsers encode Opus with WebCodecs and
 the Go server relays the packets between them.
 
-It is also a telephone. Behind the cog is a SIP account; give it one and the
-server registers with your provider and the calls that arrive ring the page,
-the way a desk phone does. The keypad dials out over the same line.
+It is also a telephone. Behind the badge in the header is a SIP account; give
+it one and the server registers with your provider and the calls that arrive
+ring the page, the way a desk phone does. The keypad dials out over the same
+line.
 
 The server is pure Go: standard library only, no dependencies, no cgo. It never
 decodes audio, not even for a telephone call. It checks that each packet is
@@ -152,16 +153,27 @@ slot held by a connection that is already gone frees itself.
 
 ## The page
 
-A dialer. The call URL is the line; opening it puts you on that line without
-transmitting anything. The green key picks up, which is when the microphone and
-the audio graph are built, and it turns into a red key that hangs up. Beside it
-are mute and an output picker. Level meters show both directions and a timer
-runs while the call is up.
+A dialer, and all of it is on the page at once: the figures, the level meters
+for both directions, the number, the keypad, the log, and the keys. The call
+URL is the line; opening it puts you on that line without transmitting
+anything. The green key picks up, which is when the microphone and the audio
+graph are built, and it turns into a red key that hangs up. Beside it are mute
+and an output picker. A timer runs while the call is up, and the status line
+along the foot says where the call stands.
 
-The console pane inside the dialer keeps the boot log: feature probes, the
-codec configuration, the audio graph, every peer event, and a traffic line
-every five seconds. It scrolls, and it stops following the tail once you scroll
-back, so you can read what happened while the call continues.
+The row in the middle is the room's name and the number to ring at once, with
+the button that copies the URL of this phone on one side of it and a rubber on
+the other. Left empty the field shows the room, which is who the green key
+calls; type a number into it, or tap one out on the keypad below, and that is
+what the green key rings instead. The badge in the header says who holds the
+line, or where the telephone line stands once there is one, and either badge is
+the way into the account behind it.
+
+The console pane under the keypad keeps the boot log: feature probes, the codec
+configuration, the audio graph, every peer event, and a traffic line every five
+seconds. It scrolls, and it stops following the tail once you scroll back, so
+you can read what happened while the call continues. It takes whatever room the
+rest of the dialer leaves over, down to nothing on a screen that has none.
 
 Building the audio graph inside the click that picks up is also what keeps the
 autoplay policy out of the way. A page that already holds a microphone stream
@@ -169,10 +181,17 @@ may start audio without asking for a further gesture.
 
 ### The keypad
 
-The keypad dials out over the telephone line, and once a call is up the same
-keys send the tones an IVR asks for. On a desktop the number keys work
-straight from the keyboard: the first digit opens the keypad, backspace
-deletes, and enter dials.
+The keypad stands on the phone, under the number it is typing into, rather
+than opening on top of anything. It dials out over the telephone line, and once
+a call is up the same keys send the tones an IVR asks for. The green key is
+what places the call, so the pad has no call button of its own. On a desktop
+the number keys work straight from the keyboard, backspace deletes, and enter
+dials.
+
+Both of those need a line, so without one every key that puts a digit anywhere
+is dead and the field at the top is only the room's name. A registration the
+provider refuses says so on the page, in the words the registrar used, rather
+than in a tooltip: a wrong password is the commonest thing to get wrong here.
 
 ### Who calls whom
 
@@ -235,8 +254,8 @@ nothing more, and on mobile that list is usually empty.
 
 ## The telephone line
 
-Behind the cog is a SIP account: the server, the credentials, and whether to
-register. They are kept in this browser's local storage and sent to the server
+Behind the badge in the header is a SIP account: the server, the credentials,
+and whether to register. They are kept in this browser's local storage and sent to the server
 over the same socket the call runs on, because the server is the thing that has
 to log in. It holds them in memory, never writes them anywhere and never logs
 them, and gives the account up as soon as the page closes. A line nobody is

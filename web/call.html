@@ -42,6 +42,15 @@
   .phone {
     width: 100%;
     max-width: 390px;
+    display: flex;
+    flex-direction: column;
+    /* A definite height, which is what the log shares out: a flex child can
+       only take room the container actually has. On a window too short even
+       for the keys the card keeps its full size and the page scrolls, rather
+       than the foot of the phone hanging out of the bottom of it. */
+    height: min(760px, calc(100vh - 32px));
+    height: min(760px, calc(100dvh - 32px));
+    min-height: fit-content;
     background: linear-gradient(180deg, var(--card-2), var(--card));
     border: 1px solid var(--edge);
     border-radius: 22px;
@@ -50,7 +59,7 @@
     position: relative;
   }
 
-  .head { display: flex; align-items: center; gap: 8px; }
+  .head { display: flex; align-items: center; gap: 8px; flex: none; }
   .brand {
     flex: 1;
     font-size: 10px;
@@ -69,13 +78,62 @@
     white-space: nowrap;
   }
   .role.owns { color: var(--green); border-color: #26603f; }
+  /* The room's name and the number to ring are one field. Empty, it shows
+     the room, which is where the green key goes; type a number and that is
+     what gets rung instead. */
+  /* Stretch, not centre: the two keys take their height from the field they
+     stand either side of, which is what keeps all three the same size. */
+  .dialer {
+    margin-top: 14px;
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+  }
   .line-id {
-    margin-top: 6px;
-    font: 20px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    flex: 1;
+    min-width: 0;
+    background: #0b0e12;
+    border: 1px solid var(--edge);
+    border-radius: 10px;
+    padding: 7px 11px;
+    color: var(--text);
+    font: 20px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     letter-spacing: .06em;
   }
+  /* The placeholder here is the room's own name, so it is worth reading. */
+  .line-id::placeholder { color: var(--text); opacity: 1; }
+  .line-id:focus { outline: none; border-color: #3a5a7d; background: #0d1319; }
+  /* Without a telephone line the field cannot be typed in, but it is still
+     the room's name, so it keeps its colour rather than greying out. */
+  .line-id:disabled {
+    color: var(--text);
+    -webkit-text-fill-color: var(--text);
+    opacity: 1;
+    cursor: default;
+  }
+  .dial-key {
+    flex: none;
+    width: 42px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 1px solid var(--edge);
+    border-radius: 10px;
+    background: #212932;
+    color: var(--dim);
+    cursor: pointer;
+  }
+  .dial-key:hover:not(:disabled) { background: #2a333e; color: var(--text); }
+  .dial-key:active:not(:disabled) { transform: scale(.96); }
+  .dial-key:disabled { opacity: .35; cursor: not-allowed; }
+  .dial-key svg { width: 18px; height: 18px; fill: currentColor; }
+  #copy .icon-done { display: none; }
+  #copy.done { color: var(--green); }
+  #copy.done .icon-copy { display: none; }
+  #copy.done .icon-done { display: block; }
 
   .status {
+    flex: none;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -126,7 +184,7 @@
   .notice b { display: block; color: var(--red); font-weight: 600; }
   .notice span { color: var(--dim); }
 
-  .meters { margin-top: 12px; display: grid; gap: 6px; }
+  .meters { margin-top: 12px; display: grid; gap: 6px; flex: none; }
   .meter { display: flex; align-items: center; gap: 8px; }
   .meter span {
     width: 34px;
@@ -152,6 +210,7 @@
   }
 
   .figures {
+    flex: none;
     margin-top: 12px;
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -184,6 +243,12 @@
 
   .console {
     margin-top: 12px;
+    /* Whatever the rest of the dialer leaves over, down to nothing at all on
+       a screen with nothing to spare. A flex child will not shrink below its
+       own content until min-height says it may, which is what lets this
+       scroll rather than grow. */
+    flex: 1 1 0;
+    min-height: 0;
     height: 132px;
     overflow-y: auto;
     overflow-x: hidden;
@@ -200,12 +265,20 @@
   }
   .console::-webkit-scrollbar { width: 8px; }
   .console::-webkit-scrollbar-thumb { background: #2c353f; border-radius: 4px; }
+  /* A laptop screen has less to give than a phone does, and what it cannot
+     give comes out of the spacing rather than out of the keys. */
+  @media (max-height: 700px) {
+    .meters, .figures, .dialpad { margin-top: 8px; }
+    .keys, .status { margin-top: 10px; }
+    .pad button { padding: 8px 0; }
+  }
   .t { color: #5d6773; }
   .err { color: #ff6b6b; }
   .ok { color: #6fd08c; }
   .console a { color: var(--blue); }
 
   .keys {
+    flex: none;
     margin-top: 16px;
     display: flex;
     align-items: center;
@@ -243,38 +316,6 @@
     0%,100% { box-shadow: 0 0 0 0 rgba(53,208,127,.55); }
     50%     { box-shadow: 0 0 0 12px rgba(53,208,127,0); }
   }
-
-  .share {
-    margin-top: 14px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 10px;
-    background: #0e1217;
-    border: 1px solid var(--edge);
-    border-radius: 10px;
-  }
-  .share a {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--blue);
-    font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    text-decoration: none;
-  }
-  .share a:hover { text-decoration: underline; }
-  .share button {
-    border: 1px solid var(--edge);
-    background: #212932;
-    color: var(--text);
-    border-radius: 7px;
-    padding: 5px 10px;
-    font-size: 11px;
-    cursor: pointer;
-  }
-  .share button:hover { background: #2a333e; }
 
   .devices {
     position: absolute;
@@ -398,22 +439,18 @@
          to fit the log instead of the log scrolling inside the card. */
       height: 100vh;  /* for browsers without dynamic viewport units */
       height: 100dvh;
+      min-height: 0;
+      max-height: none;  /* the screen is the card, whatever its size */
       overflow: hidden;
       border: 0;
       border-radius: 0;
       box-shadow: none;
-      display: flex;
-      flex-direction: column;
       padding: calc(14px + env(safe-area-inset-top))
                calc(16px + env(safe-area-inset-right))
                calc(16px + env(safe-area-inset-bottom))
                calc(16px + env(safe-area-inset-left));
     }
     .line-id { font-size: 24px; }
-    /* The console takes whatever room is left over, and no more. A flex child
-       refuses to shrink below its own content until min-height says it may,
-       which is what lets it scroll rather than grow. */
-    .console { flex: 1 1 0; height: auto; min-height: 0; }
     .keys { gap: 30px; margin-top: 20px; }
     .key { width: 60px; height: 60px; }
     .key svg { width: 25px; height: 25px; }
@@ -428,26 +465,19 @@
                calc(16px + env(safe-area-inset-bottom))
                calc(16px + env(safe-area-inset-left));
     }
-    /* Four keys rather than three, on a screen that did not get any wider. */
-    .keys { gap: 16px; }
   }
 
 
-  /* The cog, and the badge that reports where the telephone line stands. */
-  .cog {
+  /* The badges that report where the telephone line stands. Whichever one is
+     showing is also the way into the settings: a cog of its own would be a
+     third thing in a header that already says all of this. */
+  .chip, .role {
     flex: none;
-    width: 26px; height: 26px;
-    display: grid;
-    place-items: center;
-    border: 1px solid var(--edge);
-    border-radius: 8px;
-    background: #1b212a;
-    color: var(--dim);
+    font-family: inherit;
+    background: none;
     cursor: pointer;
-    padding: 0;
   }
-  .cog:hover { background: #262f3a; color: var(--text); }
-  .cog svg { width: 15px; height: 15px; fill: currentColor; }
+  .chip:hover, .role:hover { background: #1b212a; }
 
   .chip {
     display: flex;
@@ -561,28 +591,15 @@
     font-size: 13px;
     cursor: pointer;
   }
-  .btn:hover { background: #2a333e; }
+  .btn:disabled { opacity: .35; cursor: not-allowed; }
+  .btn:hover:not(:disabled) { background: #2a333e; }
   .btn.go { background: var(--green); border-color: #2bb56d; color: #06210f; font-weight: 600; }
-  .btn.go:hover { background: #46e08f; }
+  .btn.go:hover:not(:disabled) { background: #46e08f; }
   .btn.warn { color: #e8908f; }
 
-  /* The keypad. */
-  .dial-display {
-    flex: none;
-    background: #0b0e12;
-    border: 1px solid var(--edge);
-    border-radius: 10px;
-    padding: 10px 12px;
-    margin-bottom: 10px;
-    font: 20px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    letter-spacing: .05em;
-    min-height: 44px;
-    display: flex;
-    align-items: center;
-    overflow: hidden;
-  }
-  .dial-display span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .dial-display span:empty::before { content: "enter a number"; color: #4b545f; font-size: 13px; }
+  /* The keypad, which is part of the phone rather than something that opens
+     on top of it. */
+  .dialpad { flex: none; margin-top: 12px; }
   .pad {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -598,8 +615,9 @@
     cursor: pointer;
     line-height: 1.1;
   }
-  .pad button:hover { background: #262f3a; }
-  .pad button:active { transform: scale(.95); }
+  .pad button:disabled { opacity: .35; cursor: not-allowed; }
+  .pad button:hover:not(:disabled) { background: #262f3a; }
+  .pad button:active:not(:disabled) { transform: scale(.95); }
   .pad button i {
     display: block;
     font-style: normal;
@@ -612,44 +630,54 @@
   [hidden] { display: none !important; }
 </style>
 
-<main class="phone">
+<main class="phone" id="phone">
   <div class="head">
     <div class="brand">websocket-audio-server</div>
-    <div class="chip" id="line-chip" hidden>
+    <button class="chip" id="line-chip" hidden
+            title="telephone line settings" aria-label="telephone line settings">
       <span class="chip-dot"></span><b id="line-chip-text">sip</b>
-    </div>
-    <div class="role" id="role" hidden></div>
-    <button class="cog" id="cog" title="telephone line" aria-label="telephone line settings">
-      <svg viewBox="0 0 24 24">
-        <path d="M19.4 13a7.8 7.8 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.6 7.6 0 0 0-1.7-1L14.9 3h-3.8l-.4 2.6c-.6.2-1.2.6-1.7 1l-2.4-1-2 3.4L6.6 11a7.8 7.8 0 0 0 0 2l-2 1.6 2 3.4 2.4-1c.5.4 1.1.8 1.7 1l.4 2.6h3.8l.4-2.6c.6-.2 1.2-.6 1.7-1l2.4 1 2-3.4-2-1.6zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/>
-      </svg>
     </button>
-  </div>
-  <div class="line-id" id="line-id">&nbsp;</div>
-
-  <div class="status idle" id="status">
-    <span class="dot"></span>
-    <span id="status-text">starting</span>
-    <span id="timer"></span>
+    <button class="role" id="role" hidden
+            title="telephone line settings" aria-label="telephone line settings"></button>
   </div>
 
   <button class="notice" id="line-error" hidden>
     <b id="line-error-text"></b>
-    <span>check the account behind the cog</span>
+    <span>tap here to check the account</span>
   </button>
+
+  <div class="console" id="log"></div>
 
   <div class="meters">
     <div class="meter"><span>you</span><div class="bar"><i id="tx-level"></i></div></div>
     <div class="meter"><span>them</span><div class="bar"><i id="rx-level"></i></div></div>
   </div>
 
-  <div class="figures">
-    <div class="fig"><span>mouth to ear</span><b id="fig-latency">&mdash;</b></div>
-    <div class="fig"><span>buffer</span><b id="fig-buffer">&mdash;</b></div>
-    <div class="fig"><span>round trip</span><b id="fig-rtt">&mdash;</b></div>
+  <div class="dialer">
+    <button class="dial-key" id="copy"
+            title="copy the link to this phone" aria-label="copy the link to this phone">
+      <svg class="icon-copy" viewBox="0 0 24 24">
+        <path d="M15 2H5a2 2 0 0 0-2 2v12h2V4h10V2z"/>
+        <path d="M19 6H9a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2zm0 14H9V8h10v12z"/>
+      </svg>
+      <svg class="icon-done" viewBox="0 0 24 24">
+        <path d="m9.6 16.2-3.8-3.8-1.4 1.4 5.2 5.2 11-11-1.4-1.4z"/>
+      </svg>
+    </button>
+    <input class="line-id" id="dial-input" inputmode="tel" maxlength="32"
+           autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+           aria-label="number to call, empty for this room">
+    <button class="dial-key" id="dial-back"
+            title="delete a digit" aria-label="delete a digit">
+      <svg viewBox="0 0 24 24" fill-rule="evenodd">
+        <path d="M8.7 4 2 12l6.7 8H20a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2H8.7zm7.6 4.3 1.4 1.4L15.4 12l2.3 2.3-1.4 1.4L14 13.4l-2.3 2.3-1.4-1.4L12.6 12l-2.3-2.3 1.4-1.4L14 10.6l2.3-2.3z"/>
+      </svg>
+    </button>
   </div>
 
-  <div class="console" id="log"></div>
+  <div class="dialpad">
+    <div class="pad" id="pad"></div>
+  </div>
 
   <div class="devices" id="devices" hidden>
     <h4>audio output</h4>
@@ -671,14 +699,6 @@
       </svg>
     </button>
 
-    <button class="key" id="keypad-key" title="keypad" aria-label="keypad">
-      <svg viewBox="0 0 24 24">
-        <circle cx="6" cy="5" r="1.7"/><circle cx="12" cy="5" r="1.7"/><circle cx="18" cy="5" r="1.7"/>
-        <circle cx="6" cy="11" r="1.7"/><circle cx="12" cy="11" r="1.7"/><circle cx="18" cy="11" r="1.7"/>
-        <circle cx="6" cy="17" r="1.7"/><circle cx="12" cy="17" r="1.7"/><circle cx="18" cy="17" r="1.7"/>
-      </svg>
-    </button>
-
     <button class="key" id="speaker" disabled title="audio output" aria-label="audio output">
       <svg viewBox="0 0 24 24">
         <path d="M3 9v6h4l5 5V4L7 9H3z"/>
@@ -688,9 +708,17 @@
     </button>
   </div>
 
-  <div class="share">
-    <a id="share-link" href="#">&nbsp;</a>
-    <button id="copy">copy</button>
+  <div class="figures">
+    <div class="fig"><span>mouth to ear</span><b id="fig-latency">&mdash;</b></div>
+    <div class="fig"><span>buffer</span><b id="fig-buffer">&mdash;</b></div>
+    <div class="fig"><span>round trip</span><b id="fig-rtt">&mdash;</b></div>
+  </div>
+
+
+  <div class="status idle" id="status">
+    <span class="dot"></span>
+    <span id="status-text">starting</span>
+    <span id="timer"></span>
   </div>
 
   <div class="sheet" id="settings" hidden>
@@ -770,21 +798,6 @@
     <div class="sheet-foot">
       <button class="btn warn" id="sip-forget">forget</button>
       <button class="btn go" id="sip-save">save</button>
-    </div>
-  </div>
-
-  <div class="sheet" id="keypad" hidden>
-    <div class="sheet-head">
-      <h3 id="keypad-title">dial</h3>
-      <button class="sheet-x" id="keypad-x" aria-label="close">&times;</button>
-    </div>
-    <div class="dial-display"><span id="dial-number"></span></div>
-    <div class="sheet-body">
-      <div class="pad" id="pad"></div>
-    </div>
-    <div class="sheet-foot">
-      <button class="btn" id="dial-back">&#9003;</button>
-      <button class="btn go" id="dial-go">call</button>
     </div>
   </div>
 </main>
