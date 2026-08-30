@@ -1484,6 +1484,83 @@ function saveSip() {
   }
 }
 
+// An account can also arrive in the URL, which is what lets a QR code stand in
+// for typing eleven fields into a telephone by hand. It is one parameter
+// holding the whole JSON config, base64url encoded: a QR code grows with every
+// character, and a dozen separate query parameters is a wall of squares that
+// no camera reads on the first try.
+const SIP_PARAM = 'sip';
+
+// sanitizeSip keeps whatever the URL carried to the shape the rest of the
+// phone expects. The server is handed this straight afterwards, so a field of
+// the wrong type has to be turned into the right one here rather than found
+// out over there.
+function sanitizeSip(raw) {
+  const text = (v) => (v == null ? '' : String(v).trim());
+  const whole = (v, fallback, min) => {
+    const n = parseInt(v, 10);
+    return Number.isFinite(n) && n >= min ? n : fallback;
+  };
+  const transport = text(raw.transport).toLowerCase();
+  return {
+    // A config that carries a server means to be used, so the line comes up
+    // unless the config says otherwise in as many words.
+    enabled: raw.enabled === undefined ? !!text(raw.server) : !!raw.enabled,
+    server: text(raw.server),
+    port: whole(raw.port, 5060, 1),
+    transport: transport === 'tcp' ? 'tcp' : 'udp',
+    domain: text(raw.domain),
+    user: text(raw.user),
+    authUser: text(raw.authUser),
+    password: raw.password == null ? '' : String(raw.password),
+    displayName: text(raw.displayName),
+    register: raw.register !== false,
+    expires: whole(raw.expires, 300, 30),
+  };
+}
+
+// decodeSipParam reads the JSON back out of the parameter. base64url is base64
+// with two of its characters swapped for ones a URL leaves alone and the
+// padding dropped, so both go back before the browser will look at it.
+function decodeSipParam(param) {
+  const b64 = param.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64 + '='.repeat((4 - b64.length % 4) % 4));
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+// applyUrlConfig takes the account out of the URL and puts it where a typed
+// one would have gone. It runs before the socket is open, so the server hears
+// about it on the hello like any other account.
+function applyUrlConfig() {
+  const url = new URL(location.href);
+  const param = url.searchParams.get(SIP_PARAM);
+  if (param === null) return;
+
+  // The password has been read, so it leaves the address bar before anything
+  // can copy it, share it, or leave it standing in the history.
+  url.searchParams.delete(SIP_PARAM);
+  history.replaceState(null, '', url.pathname + url.search + url.hash);
+
+  let raw;
+  try {
+    raw = decodeSipParam(param);
+  } catch (e) {
+    err('line: the account in the url is not base64url encoded json');
+    return;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    err('line: the account in the url is not a json object');
+    return;
+  }
+
+  sipSettings = sanitizeSip(raw);
+  saveSip();
+  log('line: taken from the url: ' + (sipSettings.enabled
+    ? sipSettings.user + '@' + (sipSettings.domain || sipSettings.server)
+    : 'switched off'));
+}
+
 // sendSipConfig hands the account to the server, which is the only way it can
 // log in for us. It goes over the same socket the call does.
 function sendSipConfig() {
@@ -1834,6 +1911,7 @@ async function boot() {
   $('dial-input').placeholder = ROOM;
 
   wireControls();
+  applyUrlConfig();
   buildPad();
   renderLine();
   startTimer();

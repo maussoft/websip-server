@@ -324,6 +324,17 @@ type serverDeps struct {
 	log      *slog.Logger
 }
 
+// withQuery carries the query string across a redirect. A telephone line can
+// be handed to the page in one, and the code that carries it should be able to
+// mint a room as well, rather than naming one that everybody who scans it then
+// shares.
+func withQuery(path string, r *http.Request) string {
+	if r.URL.RawQuery == "" {
+		return path
+	}
+	return path + "?" + r.URL.RawQuery
+}
+
 // routes wires the four things this server does: mint a call URL, serve the
 // call page, carry the audio, and report what it is carrying.
 func routes(d serverDeps) *http.ServeMux {
@@ -334,13 +345,13 @@ func routes(d serverDeps) *http.ServeMux {
 
 	// The bare root has nothing to show: go straight to a fresh call.
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/new", http.StatusSeeOther)
+		http.Redirect(w, r, withQuery("/new", r), http.StatusSeeOther)
 	})
 
 	// Minting a call URL is the entry point: land on a fresh random room.
 	mux.HandleFunc("GET /new", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		http.Redirect(w, r, "/c/"+newRoomID(), http.StatusSeeOther)
+		http.Redirect(w, r, withQuery("/c/"+newRoomID(), r), http.StatusSeeOther)
 	})
 
 	// The call page itself. Both parties open the same URL.

@@ -494,4 +494,18 @@ func TestCallURLsAreMintedAndServed(t *testing.T) {
 	if bad.StatusCode != http.StatusNotFound {
 		t.Fatalf("bogus call URL returned %d, want 404", bad.StatusCode)
 	}
+
+	// A QR code carrying a telephone line should also mint the room it is used
+	// in, so the query has to survive both hops to the call page.
+	for _, from := range []string{"/", "/new"} {
+		hop, err := c.Get(base + from + "?sip=abc123&keep=1")
+		if err != nil {
+			t.Fatalf("get %s with a query: %v", from, err)
+		}
+		hop.Body.Close()
+		to := hop.Header.Get("Location")
+		if !strings.HasSuffix(to, "?sip=abc123&keep=1") {
+			t.Errorf("%s dropped the query, redirected to %q", from, to)
+		}
+	}
 }

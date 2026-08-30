@@ -269,6 +269,62 @@ and once a call is up it sends the tones an IVR asks for.
 The line belongs to the browser that set it up. The other party in a room is a
 guest on the call and cannot reconfigure the account or dial with it.
 
+### Handing out a line in a QR code
+
+Typing eleven fields into a phone held at arm's length is nobody's idea of a
+setup, so an account can arrive in the URL instead. The whole config goes in one
+query parameter, `sip`, as base64url encoded JSON:
+
+    https://ws.belfabriek.app/c/abcd-efgh-jkmn?sip=eyJzZXJ2ZXIiOiJwYnguZXhhbXBsZS5jb20i...
+
+One parameter rather than eleven because a QR code grows with every character it
+carries, and base64url rather than hex or plain JSON because base64url needs no
+escaping in a URL and is a third shorter than hex. The JSON is the same object
+the page keeps in local storage:
+
+    {
+      "server": "pbx.example.com",
+      "port": 5060,
+      "transport": "udp",
+      "domain": "example.com",
+      "user": "1001",
+      "authUser": "",
+      "password": "secret",
+      "displayName": "Front desk",
+      "register": true,
+      "expires": 300
+    }
+
+Only `server`, `user` and `password` are usually needed. `port` defaults to
+5060, `transport` to `udp` (the only other value is `tcp`), `domain` to the
+server, `authUser` to the user, `register` to true and `expires` to 300
+seconds. There is an `enabled` field too, but leaving it out is the normal
+thing: a config that names a server means to be used, so the line comes up
+unless `"enabled": false` says otherwise. Anything else in the object is
+ignored, and a field of the wrong type is coerced or replaced by its default,
+because the server is handed this straight afterwards.
+
+The page reads the parameter before it opens its socket, stores the account the
+way a typed one is stored, and takes the parameter back out of the address bar
+with `history.replaceState` so the password is not left standing in the URL,
+the history, or whatever the copy button copies next. Any other query parameter
+is left alone. A config that is not readable says so in the log and leaves the
+phone as it was.
+
+Building one, with `jq` and `qrencode`:
+
+    sip=$(jq -jcn '{server:"pbx.example.com",user:"1001",password:"secret"}' \
+        | basenc --base64url -w0 | tr -d '=')
+    qrencode -o line.png "https://ws.belfabriek.app/new?sip=$sip"
+
+`/new` and `/` mint a fresh room and carry the query along to it, so one code
+hands out a line and a room to use it in rather than a room everybody who scans
+it then shares. Naming a room with `/c/abcd-efgh-jkmn?sip=...` works too, for a
+code that is meant to be one particular phone.
+
+It is a working account with its password in it, so the code is worth the same
+care as the password: anyone who photographs it has the line.
+
 ### The codec, and why the server still has none
 
 Two browsers speak Opus and the server passes the packets along without looking
@@ -336,8 +392,9 @@ That is not a hypothetical; it is what caught the phone matching the ACK to a
 `node telephony_test.js` checks the browser's G.711 and the filters around it,
 which is the only real signal processing anywhere in this program.
 `node dialer_test.js` runs the page itself against a stub browser, driving it
-through a call placed, a call received, a call refused and the keyboard. Both
-need only node, no framework and no browser.
+through a call placed, a call received, a call refused, the keyboard, and a
+line that arrives in the URL. Both need only node, no framework and no
+browser.
 
 That last one earns its keep. The failure that prompted it was a call arriving
 after an outgoing one and finding a phone that would not ring, and underneath

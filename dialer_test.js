@@ -71,7 +71,7 @@ function makeAudio() {
   global.EncodedAudioChunk = class { constructor(o) { Object.assign(this, o); } };
 }
 
-function makeEnv() {
+function makeEnv(href) {
   // In a browser window is the global object, which is what makes a script
   // that assigns to window visible to the next script as a bare name.
   global.window = global;
@@ -87,7 +87,10 @@ function makeEnv() {
   const ss = {}, ls = {};
   global.sessionStorage = { getItem: k => ss[k] ?? null, setItem: (k, v) => ss[k] = String(v), removeItem: k => delete ss[k] };
   global.localStorage = { getItem: k => ls[k] ?? null, setItem: (k, v) => ls[k] = String(v), removeItem: k => delete ls[k] };
-  global.location = { pathname: '/c/abcd-efgh-jkmn', protocol: 'https:', host: 'x.test', href: 'https://x.test/c/abcd-efgh-jkmn' };
+  const u = new URL(href || 'https://x.test/c/abcd-efgh-jkmn');
+  global.location = { pathname: u.pathname, protocol: u.protocol, host: u.host, href: u.href };
+  const hist = { last: null, replaceState: (state, title, url) => { hist.last = url; } };
+  global.history = hist;
   const track = { label: 'stub mic', enabled: true, getSettings: () => ({ sampleRate: 48000, channelCount: 1 }), stop() {} };
   // Node has its own read-only navigator, so plain assignment is ignored.
   const nav = {
@@ -144,13 +147,16 @@ function deliver(msg) {
   global.WebSocket.last.onmessage({ data: JSON.stringify(msg) });
 }
 
-function load() {
+// load boots a copy of the page. href is what the address bar says when it
+// starts, which is the only way to watch what the page makes of it.
+function load(href) {
   const els = makeDom();
   makeAudio();
-  const sent = makeEnv();
+  const sent = makeEnv(href);
+  for (const f of ['/telephony.js', '/app.js']) delete require.cache[require.resolve(WEB + f)];
   require(WEB + '/telephony.js');
   require(WEB + '/app.js');
-  return { els, sent, deliver };
+  return { els, sent };
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -158,14 +164,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 // ---------------------------------------------------------------- the run --
 
-const { els, sent } = (() => {
-  const els = makeDom();
-  makeAudio();
-  const sent = makeEnv();
-  require(WEB + '/telephony.js');
-  require(WEB + '/app.js');
-  return { els, sent };
-})();
+const { els, sent } = load();
 
 let failures = 0;
 function check(name, ok, detail) {
@@ -395,6 +394,51 @@ async function dial(digits) {
   check('a lost line clears the number and leaves the room showing',
         els['dial-input'].value === '' && els['dial-input'].disabled === true,
         JSON.stringify(els['dial-input'].value));
+
+  // ---- an account that arrives in the url, which is what a qr code is ----
+  const CONFIG = {
+    server: 'pbx.example.com', port: 5061, transport: 'tcp',
+    domain: 'example.com', user: '2002', password: 'hunter2',
+    displayName: 'Front desk', register: false, expires: 600,
+  };
+  const param = Buffer.from(JSON.stringify(CONFIG)).toString('base64url');
+  const two = load('https://x.test/c/abcd-efgh-jkmn?sip=' + param + '&keep=1');
+  await sleep(120);
+  check('an account in the url is kept in this browser like a typed one',
+        !!localStorage.getItem('websocket-audio-server.sip'), 'stored');
+  const stored = JSON.parse(localStorage.getItem('websocket-audio-server.sip'));
+  check('every field survives the trip',
+        stored.server === 'pbx.example.com' && stored.port === 5061 &&
+        stored.transport === 'tcp' && stored.domain === 'example.com' &&
+        stored.user === '2002' && stored.password === 'hunter2' &&
+        stored.displayName === 'Front desk' && stored.register === false &&
+        stored.expires === 600,
+        JSON.stringify(stored));
+  check('and a config with a server in it switches the line on',
+        stored.enabled === true, JSON.stringify(stored.enabled));
+  check('the password comes straight back out of the address bar',
+        history.last === '/c/abcd-efgh-jkmn?keep=1', String(history.last));
+  check('the line badge is up before the socket even opens',
+        two.els['line-chip'].hidden === false, 'shown');
+
+  deliver(HELLO);
+  await sleep(60);
+  const config = [...two.sent].reverse().find((m) => m && m.type === 'sip-configure');
+  check('and the account goes to the server on the hello',
+        config && config.sip.user === '2002' && config.sip.password === 'hunter2',
+        JSON.stringify(config && config.sip.user));
+  check('the settings form is filled in from the url too',
+        (two.els['role'].onclick(), two.els['sip-server'].value === 'pbx.example.com' &&
+         two.els['sip-transport'].value === 'tcp' && two.els['sip-enabled'].checked === true),
+        two.els['sip-server'].value);
+
+  // ---- a url that carries nonsense ---------------------------------------
+  const three = load('https://x.test/c/abcd-efgh-jkmn?sip=not-base64url-json');
+  await sleep(120);
+  const complained = [...three.els['log'].children].some((line) =>
+    line.children.map((c) => c.textContent).join('').includes('not base64url encoded json'));
+  check('a broken config says so and leaves the phone standing',
+        complained && three.els['role'].hidden === false, 'complained');
 
   console.log(failures ? '\n' + failures + ' failure(s)' : '\nall checks passed');
   process.exit(failures ? 1 : 0);
