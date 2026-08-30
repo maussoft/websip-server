@@ -128,9 +128,10 @@ type Config struct {
 // participants and a handful of events per second, so there is nothing to gain
 // from finer locking.
 type Hub struct {
-	cfg   Config
-	log   *slog.Logger
-	lines atomic.Pointer[Lines]
+	cfg    Config
+	log    *slog.Logger
+	lines  atomic.Pointer[Lines]
+	ringer atomic.Pointer[Ringer]
 
 	mu    sync.Mutex
 	rooms map[string]*room
@@ -162,6 +163,28 @@ func New(cfg Config) *Hub {
 // It is set once at startup and may be left unset, which turns the feature off
 // without any other part of the server knowing about it.
 func (h *Hub) SetLines(l Lines) { h.lines.Store(&l) }
+
+// Ringer notifies the browsers that have asked to be told about a room.
+//
+// It is what lets a call placed from one browser reach the other party when
+// their page is not open, which a relay between two live sockets cannot do on
+// its own: with nobody connected there is no second seat in the room and
+// nothing at all to ring.
+type Ringer interface {
+	// RingExcept notifies everybody subscribed to a room apart from one
+	// endpoint, which is the caller's own, and reports how many it went to.
+	RingExcept(room, name, number, except string) int
+}
+
+// SetRinger gives the hub somewhere to reach a party that is not connected.
+func (h *Hub) SetRinger(r Ringer) { h.ringer.Store(&r) }
+
+func (h *Hub) ringerOrNil() Ringer {
+	if r := h.ringer.Load(); r != nil {
+		return *r
+	}
+	return nil
+}
 
 func (h *Hub) linesOrNil() Lines {
 	if p := h.lines.Load(); p != nil {
@@ -207,10 +230,14 @@ type Peer struct {
 	rxBytes   atomic.Uint64
 	invalid   atomic.Uint64 // packets rejected by the framing check
 	dropped   atomic.Uint64 // packets discarded because the peer was too slow
+	lastRing  atomic.Int64  // when this party last set the room's phones off
 
 	mu    sync.Mutex
 	last  opus.Packet // most recent well formed Opus packet, for reporting
 	codec string      // what this party is sending, once it has said
+	// pushEndpoint is where this browser is notified, which the hub wants for
+	// one reason: to leave the caller out when it rings their own room.
+	pushEndpoint string
 }
 
 // ID returns the peer's short identifier.
@@ -502,6 +529,9 @@ func (h *Hub) handleControl(p *Peer, data []byte) {
 		Target string          `json:"target"`
 		Digits string          `json:"digits"`
 		SIP    json.RawMessage `json:"sip"`
+		// Endpoint is this browser's push subscription, so that ringing the
+		// room does not ring the party doing the ringing.
+		Endpoint string `json:"endpoint"`
 	}
 	if err := json.Unmarshal(data, &msg); err != nil {
 		return
@@ -513,6 +543,21 @@ func (h *Hub) handleControl(p *Peer, data []byte) {
 		if other := h.other(p); other != nil {
 			other.sendControl(peerState{"peer-state", msg.Muted, msg.Active})
 		}
+	case "ring":
+		// The browser is calling the other party in this room, and says so
+		// rather than leaving it to be worked out. Picking the handset up
+		// looks the same from here whether it is a call being placed, a call
+		// being answered, or a number being dialled down the telephone line,
+		// and only the page knows which of the three it is.
+		if p.kind == Browser {
+			h.ringRoom(p)
+		}
+	case "push":
+		// Where this browser is notified. The hub wants it for one reason: to
+		// leave the caller out when it rings their own room.
+		p.mu.Lock()
+		p.pushEndpoint = msg.Endpoint
+		p.mu.Unlock()
 	case "bye":
 		// Putting the handset down, which is not the same as leaving: the
 		// party is still on its line and can be rung again.
@@ -556,6 +601,48 @@ func (h *Hub) handleControl(p *Peer, data []byte) {
 		if l := h.linesOrNil(); l != nil && p.kind == Browser {
 			l.Digits(p.roomID(), p.owner(), msg.Digits)
 		}
+	}
+}
+
+// ringInterval is how often one party may set a room's phones off. Anybody
+// holding the call URL can ask, and a URL that can make somebody's handset
+// buzz on a loop is a nuisance rather than a telephone.
+const ringInterval = 15 * time.Second
+
+// ringRoom notifies the browsers subscribed to this room that somebody is
+// calling. It is the browser to browser counterpart of a telephone call
+// arriving on the line, and it reaches the same places.
+func (h *Hub) ringRoom(p *Peer) {
+	r := h.ringerOrNil()
+	if r == nil {
+		return
+	}
+	h.mu.Lock()
+	room, answering := "", false
+	if p.room != nil {
+		room = p.room.id
+		for _, q := range p.room.peers {
+			if q != p && q.active.Load() {
+				answering = true
+			}
+		}
+	}
+	h.mu.Unlock()
+	if room == "" || answering {
+		return
+	}
+	now := time.Now().UnixNano()
+	if last := p.lastRing.Load(); last != 0 && now-last < int64(ringInterval) {
+		return
+	}
+	p.lastRing.Store(now)
+
+	p.mu.Lock()
+	except := p.pushEndpoint
+	p.mu.Unlock()
+
+	if n := r.RingExcept(room, "", "", except); n > 0 {
+		h.log.Info("rang the room", "room", room, "peer", p.id, "browsers", n)
 	}
 }
 

@@ -112,8 +112,19 @@ and it is a line in the vhost.
 
     systemctl status websocket-audio-server
     curl -sI https://ws.belfabriek.app/new | head -1        # expect 303
+    curl -s https://ws.belfabriek.app/api/version           # which build is answering
     curl -s https://ws.belfabriek.app/api/stats             # expect {"rooms":[]}
     curl -s https://ws.belfabriek.app/api/push/key          # expect a base64url key
+
+`/api/version` is there because "the deploy did not take" is the first thing
+anybody says when a change does not show up, and until there is something to
+compare there is no telling a stale binary from a stale browser from a change
+that never worked. It fingerprints the web assets this binary is serving, so
+one curl says which build is answering, and the page prints the same line into
+its own log. An installed app never needs reinstalling to pick a change up: it
+is not a bundle, it fetches the page from the server every time it opens. Only
+the service worker is kept, and that is what `Cache-Control: no-cache` and the
+update on every visit are for.
 
 There is nothing to register anywhere for that key. It is generated on the
 machine, it never leaves it, and the push services learn the public half from
@@ -384,6 +395,19 @@ and every handset that had subscribed goes quiet. The page notices, at least:
 it compares the key it subscribed with against the one the server is offering
 and subscribes again when they differ, so a lost key costs a visit rather than
 being permanent.
+
+A call between two browsers is notified the same way. It needs it more, if
+anything: a telephone call at least arrives at a registration the server is
+holding, while a browser calling an empty room has nobody to relay to at all,
+because with the other page shut there is no second seat in the room and
+nothing whatever to ring. The page says when it is placing a call rather than
+leaving the server to work it out, because picking a handset up looks identical
+from the server whether it is a call being placed, a call being answered, or a
+number being dialled down the telephone line, and only one of those three is
+worth waking anybody for. The caller's own subscription is left out of the
+ring, since a phone that buzzes about the call you are making is worse than one
+that says nothing, and a party may only set a room off once every fifteen
+seconds, because anybody holding the call URL can ask.
 
 Behind that sits the other half of it, which is that the line now outlives the
 page. When the last browser leaves a room the registration is kept standing for

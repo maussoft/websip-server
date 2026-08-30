@@ -551,6 +551,9 @@ async function arrangePush() {
   // when the browser decides to replace the subscription with nothing open.
   if (swReg.active) swReg.active.postMessage({ type: 'push-room', room: ROOM });
   pushReady = true;
+  // And the server is told which subscription is this browser's own, so that
+  // ringing the room does not ring the handset placing the call.
+  sendPushEndpoint();
   pushDetail = '';
   log('push: subscribed through ' + serviceOf(sub.endpoint));
 }
@@ -1462,8 +1465,11 @@ function onControl(msg) {
       log('net: negotiated opus ' + audio.sampleRate + 'Hz ' + audio.channels + 'ch ' +
           audio.frameMs + 'ms ' + audio.bitrate + 'bps');
       // The server needs the account before it can register, and it holds it
-      // only in memory, so it is handed over again on every reconnect.
+      // only in memory, so it is handed over again on every reconnect. The
+      // same goes for the subscription: the server keeps it against this
+      // connection, and a reconnect is a new one.
       sendSipConfig();
+      sendPushEndpoint();
       break;
     case 'role':
       isFirst = !!msg.first;
@@ -1829,7 +1835,15 @@ async function onCallKey() {
   // A number in the field is a number to ring. An empty field is the room,
   // which is what the placeholder has been saying all along.
   if (dialNumber.trim() && lineActive()) return dialOut();
+
+  // Picking the handset up with nobody on the line is placing a call, and the
+  // other party may not have the page open to hear it. Answering one is not,
+  // and neither is dialling a number down the telephone line, which is why
+  // the page says which of the three this is rather than leaving the server
+  // to tell them apart from a state message they all send.
+  const calling = !peerActive;
   await pickUp();
+  if (calling && state === 'live') send({ type: 'ring' });
 }
 
 function toggleMute() {
@@ -1996,6 +2010,15 @@ function applyUrlConfig() {
   log('line: taken from the url: ' + (sipSettings.enabled
     ? sipSettings.user + '@' + (sipSettings.domain || sipSettings.server)
     : 'switched off'));
+}
+
+// sendPushEndpoint names this browser's subscription to the server. It goes
+// over the call's own socket rather than with the subscription, because it is
+// about this connection rather than about the room: the server needs to know
+// which of a room's subscriptions belongs to the party it is talking to.
+function sendPushEndpoint() {
+  if (!pushSub) return;
+  send({ type: 'push', endpoint: pushSub.endpoint });
 }
 
 // sendSipConfig hands the account to the server, which is the only way it can
@@ -2360,6 +2383,16 @@ async function boot() {
   startStats();
   startEchoProbe();
   requestAnimationFrame(paintMeters);
+
+  // Which build answered. It is the first thing to look at when a change does
+  // not seem to have arrived, and it distinguishes a stale server from a stale
+  // browser without anybody having to guess which.
+  fetch('/api/version')
+    .then((r) => r.json())
+    .then((v) => log('build: assets ' + v.build +
+      (v.revision ? ' from ' + v.revision : '') +
+      (v.push ? '' : ', notifications off')))
+    .catch(() => log('build: this server does not say which one it is'));
 
   log('websocket-audio-server: two party opus over a websocket');
   log('room: ' + ROOM + '  session: ' + SESSION);

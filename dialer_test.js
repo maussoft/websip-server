@@ -224,6 +224,7 @@ function check(name, ok, detail) {
 }
 const status = () => els['status'].className + ' | ' + els['status-text'].textContent;
 const lastSent = (type) => [...sent].reverse().find((m) => m && m.type === type);
+const lastSentOf = (box, type) => [...box].reverse().find((m) => m && m.type === type);
 
 // hello is what the server says once the socket is up.
 const HELLO = {
@@ -557,6 +558,31 @@ async function dial(digits) {
         blocked.els['push-warn'].hidden === false &&
         /blocked/.test(blocked.els['push-warn-text'].textContent),
         blocked.els['push-warn-text'].textContent.slice(0, 40));
+
+  // ---- calling somebody who does not have the page open -------------------
+  // The page says it is placing a call, because from the server every way of
+  // picking a handset up looks the same and only one of them is a call.
+  const placing = load();
+  await sleep(120);
+  deliver(HELLO);
+  await sleep(60);
+  placing.els['call'].onclick();
+  await sleep(120);
+  check('picking up with nobody there asks the server to ring the room',
+        !!lastSentOf(placing.sent, 'ring'), JSON.stringify(lastSentOf(placing.sent, 'ring')));
+
+  // Answering is not calling, and neither is dialling a number down the line.
+  const answering = load();
+  await sleep(120);
+  deliver(HELLO);
+  deliver({ type: 'peer-join', peer: 'bbb' });
+  deliver({ type: 'peer-state', active: true, muted: false });
+  await sleep(60);
+  answering.els['call'].onclick();
+  await sleep(120);
+  check('answering a ringing phone asks for nothing',
+        !lastSentOf(answering.sent, 'ring'),
+        JSON.stringify(answering.sent.map((m) => m && m.type)));
 
   // ---- a server that lost its key -----------------------------------------
   const rekeyed = load();

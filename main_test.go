@@ -214,12 +214,17 @@ func newServer(t *testing.T, ringer *push.Ringer) (string, *push.Ringer) {
 		PingInterval: time.Hour,
 		Logger:       quiet,
 	})
+	if ringer != nil {
+		h.SetRinger(ringer)
+	}
+	assets := fstest.MapFS{"call.html": {Data: []byte("<!doctype html>")}}
 	mux := routes(serverDeps{
 		hub:      h,
 		upgrader: &ws.Upgrader{MaxMessageSize: 8 << 10, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second},
-		webFS:    fstest.MapFS{"call.html": {Data: []byte("<!doctype html>")}},
+		webFS:    assets,
 		callPage: []byte("<!doctype html>"),
 		ringer:   ringer,
+		build:    buildStamp(assets),
 		log:      quiet,
 	})
 	srv := httptest.NewServer(mux)
@@ -868,5 +873,231 @@ func TestPushTest(t *testing.T) {
 	if res := postJSON(t, base+"/api/push/test", base,
 		`{"room":"nonsense"}`); res.StatusCode != http.StatusNotFound {
 		t.Errorf("a test for a bogus room returned %d", res.StatusCode)
+	}
+}
+
+// The build stamp exists so that "the deploy did not take" stops being a
+// guess, so it has to change when the assets do and stay put when they do not.
+func TestBuildStamp(t *testing.T) {
+	one := fstest.MapFS{
+		"call.html": {Data: []byte("<!doctype html>")},
+		"app.js":    {Data: []byte("// one")},
+	}
+	same := fstest.MapFS{
+		"app.js":    {Data: []byte("// one")},
+		"call.html": {Data: []byte("<!doctype html>")},
+	}
+	other := fstest.MapFS{
+		"call.html": {Data: []byte("<!doctype html>")},
+		"app.js":    {Data: []byte("// two")},
+	}
+	if buildStamp(one) != buildStamp(same) {
+		t.Error("the same assets hashed differently")
+	}
+	if buildStamp(one) == buildStamp(other) {
+		t.Error("a changed asset did not change the build")
+	}
+	// A file added where there was none is a different build as well.
+	added := fstest.MapFS{
+		"call.html": {Data: []byte("<!doctype html>")},
+		"app.js":    {Data: []byte("// one")},
+		"sw.js":     {Data: []byte("// worker")},
+	}
+	if buildStamp(one) == buildStamp(added) {
+		t.Error("an added asset did not change the build")
+	}
+	if got := len(buildStamp(one)); got != 12 {
+		t.Errorf("the build stamp is %d characters, which is not a thing to read out", got)
+	}
+}
+
+func TestVersionEndpoint(t *testing.T) {
+	base, _ := newPushServer(t)
+	res, err := http.Get(base + "/api/version")
+	if err != nil {
+		t.Fatalf("get version: %v", err)
+	}
+	defer res.Body.Close()
+	var got struct {
+		Build string `json:"build"`
+		Push  bool   `json:"push"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Build == "" {
+		t.Error("the server does not say which build it is")
+	}
+	if !got.Push {
+		t.Error("notifications are on but the version says otherwise")
+	}
+
+	// And it says so when they are off, which is the other thing worth asking.
+	off := newTestServer(t)
+	res, err = http.Get(off + "/api/version")
+	if err != nil {
+		t.Fatalf("get version: %v", err)
+	}
+	defer res.Body.Close()
+	got.Push = true
+	if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Push {
+		t.Error("a server with no notifications says it has them")
+	}
+}
+
+// ------------------------------------- a call between two browsers ----------
+
+// pushCatcher is a push service that records what it was sent.
+type pushCatcher struct {
+	url  string
+	hits chan string
+}
+
+func newPushCatcher(t *testing.T) *pushCatcher {
+	t.Helper()
+	c := &pushCatcher{hits: make(chan string, 8)}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		select {
+		case c.hits <- r.URL.Path:
+		default:
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c.url = srv.URL
+	return c
+}
+
+// subscribe registers one device against a room, and hands back the endpoint
+// so a test can say which browser it belongs to.
+func (c *pushCatcher) subscribe(t *testing.T, ringer *push.Ringer, room, name string) string {
+	t.Helper()
+	var sub push.Subscription
+	sub.Endpoint = c.url + "/" + name
+	sub.Keys.P256dh = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
+	sub.Keys.Auth = "BTBZMqHH6r4Tts7J_aSIgg"
+	ringer.Store().Add(room, sub)
+	return sub.Endpoint
+}
+
+func (c *pushCatcher) rang(t *testing.T, d time.Duration) string {
+	t.Helper()
+	select {
+	case path := <-c.hits:
+		return path
+	case <-time.After(d):
+		return ""
+	}
+}
+
+// A call between two browsers has to reach a party whose page is shut, the
+// same as a telephone call does. Nobody is in the room to relay to, so the
+// notification is the only thing that can carry it.
+func TestCallingAnEmptyRoomRingsTheOtherParty(t *testing.T) {
+	base, ringer := newPushServer(t)
+	room := newRoomID()
+	catcher := newPushCatcher(t)
+	catcher.subscribe(t, ringer, room, "away")
+
+	caller := dial(t, base, "/ws/"+room)
+	caller.expect("hello")
+	caller.write(ws.OpText, []byte(`{"type":"state","active":true,"muted":false}`))
+	caller.write(ws.OpText, []byte(`{"type":"ring"}`))
+
+	if got := catcher.rang(t, 5*time.Second); got != "/away" {
+		t.Fatalf("the party who is not here was rung at %q, want /away", got)
+	}
+}
+
+// Going active is not the same as calling. Answering a ringing phone looks
+// identical from here, and so does picking the handset up to dial a number
+// down the telephone line, which must not set anybody's handset off.
+func TestGoingActiveAloneDoesNotRingAnybody(t *testing.T) {
+	base, ringer := newPushServer(t)
+	room := newRoomID()
+	catcher := newPushCatcher(t)
+	catcher.subscribe(t, ringer, room, "away")
+
+	caller := dial(t, base, "/ws/"+room)
+	caller.expect("hello")
+	caller.write(ws.OpText, []byte(`{"type":"state","active":true,"muted":false}`))
+
+	if got := catcher.rang(t, 500*time.Millisecond); got != "" {
+		t.Errorf("picking the handset up rang %q on its own", got)
+	}
+}
+
+// The caller is subscribed to their own room like everybody else, and a
+// telephone that notifies you about the call you are placing is worse than one
+// that says nothing.
+func TestTheCallerIsNotRungByTheirOwnCall(t *testing.T) {
+	base, ringer := newPushServer(t)
+	room := newRoomID()
+	catcher := newPushCatcher(t)
+	mine := catcher.subscribe(t, ringer, room, "mine")
+	catcher.subscribe(t, ringer, room, "theirs")
+
+	caller := dial(t, base, "/ws/"+room)
+	caller.expect("hello")
+	caller.write(ws.OpText, []byte(`{"type":"push","endpoint":"`+mine+`"}`))
+	caller.write(ws.OpText, []byte(`{"type":"ring"}`))
+
+	if got := catcher.rang(t, 5*time.Second); got != "/theirs" {
+		t.Fatalf("rang %q, want only the other party at /theirs", got)
+	}
+	if got := catcher.rang(t, 500*time.Millisecond); got != "" {
+		t.Errorf("the caller's own handset was rung at %q", got)
+	}
+}
+
+// Answering is not calling. The party who picks up a ringing phone must not
+// send a notification of their own back down the line.
+func TestAnsweringDoesNotRingAnybody(t *testing.T) {
+	base, ringer := newPushServer(t)
+	room := newRoomID()
+	catcher := newPushCatcher(t)
+	catcher.subscribe(t, ringer, room, "somebody")
+
+	caller := dial(t, base, "/ws/"+room)
+	caller.expect("hello")
+	caller.write(ws.OpText, []byte(`{"type":"state","active":true,"muted":false}`))
+	caller.write(ws.OpText, []byte(`{"type":"ring"}`))
+	if got := catcher.rang(t, 5*time.Second); got != "/somebody" {
+		t.Fatalf("the call was not announced: %q", got)
+	}
+
+	// The other party arrives and picks up. Its page knows it is answering and
+	// says nothing, and the server would refuse anyway with somebody already
+	// on the line.
+	answerer := dial(t, base, "/ws/"+room)
+	answerer.expect("hello")
+	answerer.write(ws.OpText, []byte(`{"type":"state","active":true,"muted":false}`))
+	answerer.write(ws.OpText, []byte(`{"type":"ring"}`))
+	if got := catcher.rang(t, 500*time.Millisecond); got != "" {
+		t.Errorf("answering rang %q", got)
+	}
+}
+
+// Anybody holding the call URL can ask for a room to be rung, so asking on a
+// loop must not turn somebody's handset into a doorbell.
+func TestRingingIsRateLimited(t *testing.T) {
+	base, ringer := newPushServer(t)
+	room := newRoomID()
+	catcher := newPushCatcher(t)
+	catcher.subscribe(t, ringer, room, "somebody")
+
+	caller := dial(t, base, "/ws/"+room)
+	caller.expect("hello")
+	for i := 0; i < 5; i++ {
+		caller.write(ws.OpText, []byte(`{"type":"ring"}`))
+	}
+	if got := catcher.rang(t, 5*time.Second); got != "/somebody" {
+		t.Fatalf("the call was not announced: %q", got)
+	}
+	if got := catcher.rang(t, 500*time.Millisecond); got != "" {
+		t.Errorf("asking again rang %q as well", got)
 	}
 }

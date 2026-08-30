@@ -202,7 +202,26 @@ func (r *Ringer) Subscribed(room string) bool { return r.store.Has(room) }
 // The sends run in the background: a push service is somebody else's server on
 // the far side of the internet, and a telephone call cannot wait on it.
 func (r *Ringer) Ring(room, name, number string) int {
+	return r.RingExcept(room, name, number, "")
+}
+
+// RingExcept is Ring with one subscription left out: the one belonging to
+// whoever is placing the call. A browser calling the other party in its own
+// room is subscribed to that room like everybody else, and a telephone that
+// notifies you about the call you are making is worse than one that says
+// nothing at all.
+func (r *Ringer) RingExcept(room, name, number, except string) int {
 	subs := r.store.List(room)
+	if except != "" {
+		// List already handed back a copy, so this filters in place.
+		kept := subs[:0]
+		for _, sub := range subs {
+			if sub.Endpoint != except {
+				kept = append(kept, sub)
+			}
+		}
+		subs = kept
+	}
 	if len(subs) == 0 {
 		return 0
 	}

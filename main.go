@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -169,6 +170,11 @@ func main() {
 			ttl:        *sipRing,
 		}, log)
 	}
+	// A call between two browsers has to reach a party whose page is shut just
+	// as a telephone call does, and the hub is where that call is placed.
+	if ringer != nil {
+		h.SetRinger(ringer)
+	}
 
 	// The telephone line. Nothing registers anywhere until a browser hands
 	// over an account, so this only builds the machinery that would.
@@ -214,6 +220,9 @@ func main() {
 		os.Exit(1)
 	}
 
+	build := buildStamp(webFS)
+	log.Info("serving web assets", "build", build, "revision", revision())
+
 	mux := routes(serverDeps{
 		hub:      h,
 		upgrader: upgrader,
@@ -221,6 +230,7 @@ func main() {
 		dev:      *dev,
 		callPage: callPage,
 		ringer:   ringer,
+		build:    build,
 		log:      log,
 	})
 
@@ -342,6 +352,58 @@ func selfSignedCert(hosts []string) (tls.Certificate, string, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, hex.EncodeToString(sum[:]), nil
 }
 
+// buildStamp fingerprints the web assets this binary is actually serving.
+//
+// "The deploy did not seem to take" is the first thing anybody says when a
+// change does not show up, and until there is something to compare there is no
+// way to tell a stale binary from a stale browser from a change that never
+// worked. This is that something: it is printed at startup and served at
+// /api/version, so one curl says which build is answering.
+func buildStamp(webFS fs.FS) string {
+	sum := sha256.New()
+	// WalkDir visits in lexical order, so the same assets always hash the same.
+	fs.WalkDir(webFS, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		b, err := fs.ReadFile(webFS, path)
+		if err != nil {
+			return nil
+		}
+		fmt.Fprintf(sum, "%s:%x\n", path, sha256.Sum256(b))
+		return nil
+	})
+	return hex.EncodeToString(sum.Sum(nil))[:12]
+}
+
+// revision is what the toolchain recorded about the checkout this was built
+// from. It is empty for a build made outside a repository.
+func revision() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	var rev, modified string
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			modified = s.Value
+		}
+	}
+	if rev == "" {
+		return ""
+	}
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	if modified == "true" {
+		rev += "-dirty"
+	}
+	return rev
+}
+
 // serverDeps is everything the HTTP routes need, gathered so tests can build
 // the same handler main does.
 type serverDeps struct {
@@ -351,6 +413,7 @@ type serverDeps struct {
 	dev      bool
 	callPage []byte
 	ringer   *push.Ringer
+	build    string
 	log      *slog.Logger
 }
 
@@ -515,6 +578,18 @@ func routes(d serverDeps) *http.ServeMux {
 			return
 		}
 		d.hub.Serve(id, token, conn)
+	})
+
+	// What is actually running here. One curl, and no more guessing at whether
+	// a deploy took.
+	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(w).Encode(map[string]any{
+			"build":    d.build,
+			"revision": revision(),
+			"push":     d.ringer != nil,
+		})
 	})
 
 	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
