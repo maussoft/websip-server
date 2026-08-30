@@ -384,38 +384,35 @@ function sendDesktopRing() {
 // registered after the page has closed, so a call still arrives; this is how
 // somebody gets told that one has.
 
-const PUSH_KEY = 'websocket-audio-server.push';
+// None of it is a setting. A telephone that rings is what this is for, so the
+// page arranges notifications on every visit and says so on the page itself
+// when it cannot. The one part that is not ours to decide is the browser's
+// permission, which only a person can give and only in answer to a touch, so
+// that is asked once at the first touch and the answer reported rather than
+// remembered.
 
 let swReg = null;
 let pushSub = null;    // the browser's subscription, which every room shares
-let pushWanted = loadPushWanted();
+let pushReady = false; // the server is holding one for this call
 let pushDetail = '';
+let pushAsked = false;
 
 function pushSupported() {
   return window.isSecureContext && 'serviceWorker' in navigator &&
     'PushManager' in window && 'Notification' in window;
 }
 
-function loadPushWanted() {
+function pushPermission() {
   try {
-    return localStorage.getItem(PUSH_KEY) === 'on';
+    return Notification.permission;
   } catch (e) {
-    return false;
+    return 'unsupported';
   }
 }
 
-function savePushWanted(on) {
-  pushWanted = on;
-  try {
-    localStorage.setItem(PUSH_KEY, on ? 'on' : 'off');
-  } catch (e) {
-    // A phone that forgets this between visits is still a phone.
-  }
-}
-
-// initPush registers the worker and, when this browser has asked to be told
-// before, quietly arranges it again. The subscription goes up on every visit,
-// which is what heals a server that has been restarted since the last one.
+// initPush registers the worker and arranges what it can without asking
+// anybody anything. The subscription goes up on every visit, which is what
+// heals a server that has been restarted since the last one.
 async function initPush() {
   if (!pushSupported()) {
     probe('push notifications', false);
@@ -431,6 +428,15 @@ async function initPush() {
 
   try {
     swReg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    // Ask outright whether there is a newer one. A browser checks on its own
+    // schedule, and an app resumed from the switcher rather than opened may
+    // never navigate at all, so a handset can run a worker from a deploy ago
+    // indefinitely with nothing on screen to say so.
+    try {
+      await swReg.update();
+    } catch (e) {
+      // Offline, or the browser would rather not. It still has the one it has.
+    }
     await navigator.serviceWorker.ready;
   } catch (e) {
     swReg = null;
@@ -438,22 +444,66 @@ async function initPush() {
     renderPush();
     return;
   }
+  const worker = swReg.installing || swReg.waiting || swReg.active;
+  log('push: service worker ' + (worker ? worker.state : 'missing') +
+      (swReg.waiting ? ', with a newer one waiting' : ''));
   navigator.serviceWorker.addEventListener('message', onWorkerMessage);
 
-  if (!pushWanted) {
-    renderPush();
-    return;
+  switch (pushPermission()) {
+    case 'granted':
+      try {
+        await arrangePush();
+        ok('push: this phone will ring with the page closed');
+      } catch (e) {
+        pushDetail = e.message;
+        err('push: could not arrange notifications: ' + e.message);
+      }
+      break;
+    case 'denied':
+      pushDetail = 'this site is blocked from showing notifications, which only ' +
+        'the browser\'s settings for the site can undo';
+      err('push: ' + pushDetail);
+      // It can never show anything again, so the server should stop holding a
+      // subscription for it and stop keeping a line open on its behalf.
+      try {
+        await dropPush();
+      } catch (e) {
+        // The server lets it go on its own soon enough.
+      }
+      break;
+    default:
+      log('push: waiting for a touch, which is the only thing allowed to ask ' +
+          'for the permission');
   }
-  if (Notification.permission !== 'granted') {
-    // The permission was taken away between visits, so the setting is stale.
-    pushDetail = 'the browser is no longer allowing notifications';
-    savePushWanted(false);
+  renderPush();
+}
+
+// askPush is the permission, asked at the first touch of the page. Every
+// browser requires the gesture and none of them will show the prompt without
+// one, so this rides on the same first touch that arms the ringer.
+async function askPush() {
+  if (pushAsked || !swReg || !pushSupported()) return;
+  if (pushPermission() !== 'default') return;
+  pushAsked = true;
+
+  let answer = 'default';
+  try {
+    answer = await Notification.requestPermission();
+  } catch (e) {
+    answer = 'default';
+  }
+  if (answer !== 'granted') {
+    pushDetail = answer === 'denied'
+      ? 'this site is blocked from showing notifications, which only the ' +
+        'browser\'s settings for the site can undo'
+      : 'the prompt was dismissed, so this phone will only ring while the page is open';
+    log('push: ' + pushDetail);
     renderPush();
     return;
   }
   try {
     await arrangePush();
-    ok('push: this phone will ring when the page is closed');
+    ok('push: this phone will ring with the page closed');
   } catch (e) {
     pushDetail = e.message;
     err('push: could not arrange notifications: ' + e.message);
@@ -500,74 +550,34 @@ async function arrangePush() {
   // The worker is told the room as well, because it is the one still around
   // when the browser decides to replace the subscription with nothing open.
   if (swReg.active) swReg.active.postMessage({ type: 'push-room', room: ROOM });
+  pushReady = true;
   pushDetail = '';
+  log('push: subscribed through ' + serviceOf(sub.endpoint));
 }
 
-// dropPush tells the server to stop, for this room only. The subscription
-// itself stays: it belongs to this browser rather than to this call, and
-// another room may still be relying on it.
+// dropPush tells the server to stop, for this room. It is what a browser that
+// has had its permission taken away owes the server, which would otherwise
+// hold a telephone line open to notify something that can never be notified.
 async function dropPush() {
   const sub = pushSub || (swReg && await swReg.pushManager.getSubscription());
-  if (sub) {
-    await fetch('/api/push/unsubscribe', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ room: ROOM, endpoint: sub.endpoint }),
-    });
-  }
+  pushReady = false;
+  if (!sub) return;
+  await fetch('/api/push/unsubscribe', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ room: ROOM, endpoint: sub.endpoint }),
+  });
   if (swReg && swReg.active) swReg.active.postMessage({ type: 'push-forget', room: ROOM });
-  pushDetail = '';
 }
 
-// togglePush is the checkbox in the settings. Asking for the permission has to
-// happen on a click: every browser requires the gesture, and Safari will not
-// so much as show the prompt without one.
-async function togglePush(on) {
-  if (!pushSupported()) {
-    renderPush();
-    return;
-  }
-  if (!on) {
-    savePushWanted(false);
-    try {
-      await dropPush();
-    } catch (e) {
-      // The server drops it on its own soon enough.
-    }
-    log('push: this phone will only ring while the page is open');
-    renderPush();
-    return;
-  }
-  if (!swReg) {
-    pushDetail = 'the service worker did not register';
-    renderPush();
-    return;
-  }
-
-  const answer = Notification.permission === 'granted'
-    ? 'granted'
-    : await Notification.requestPermission();
-  if (answer !== 'granted') {
-    pushDetail = answer === 'denied'
-      ? 'this site is blocked from showing notifications, which the browser\'s ' +
-        'settings for the site is the only place to undo'
-      : 'the prompt was dismissed without an answer';
-    savePushWanted(false);
-    log('push: ' + pushDetail);
-    renderPush();
-    return;
-  }
-
+// serviceOf is the host of a push endpoint. The rest of it is the capability
+// to send this browser a notification and does not belong in a log.
+function serviceOf(endpoint) {
   try {
-    await arrangePush();
-    savePushWanted(true);
-    ok('push: this phone will ring when the page is closed');
+    return new URL(endpoint).host;
   } catch (e) {
-    savePushWanted(false);
-    pushDetail = e.message;
-    err('push: ' + e.message);
+    return 'the push service';
   }
-  renderPush();
 }
 
 // testPush is the one tap that answers "why is my telephone silent". The
@@ -595,8 +605,8 @@ async function testPush() {
       if (!failed.length) {
         pushDetail = 'sent to ' + tried.length +
           (tried.length === 1 ? ' device. ' : ' devices. ') +
-          'If nothing appeared, the notification was blocked by the system rather ' +
-          'than by this page.';
+          'If nothing appeared, it was stopped below the browser: look at this ' +
+          'app\'s notification settings on the device.';
         ok('push: the test went to ' + tried.map((t) => t.service).join(', '));
       } else {
         pushDetail = failed.map((t) => t.service + ': ' + t.error).join('; ');
@@ -613,32 +623,30 @@ async function testPush() {
 
 // renderPushWarning is the line on the page itself, for the case that has no
 // symptom until it is too late: a telephone line that works while you are
-// looking at it and goes silent the moment the page is closed. It says so
-// while the phone is in your hand rather than after the call was missed.
+// looking at it and goes quiet the moment the page is closed. It says so while
+// the phone is still in your hand rather than after the call was missed.
 function renderPushWarning() {
   const warn = $('push-warn');
   if (!warn) return;
   const expectingCalls = sipSettings.enabled && sipSettings.register !== false;
-  if (!expectingCalls || pushWanted) {
+  if (!expectingCalls || pushReady) {
     warn.hidden = true;
     return;
   }
   warn.hidden = false;
-  $('push-warn-text').textContent = pushSupported()
-    ? 'Calls only arrive while this page is open. Turn on notifications to be ' +
-      'told about the ones that come in after you close it.'
-    : 'This browser will not carry notifications, so calls only arrive while ' +
-      'this page is open.';
+  $('push-warn-text').textContent = !pushSupported()
+    ? 'This browser will not carry notifications, so calls only arrive while ' +
+      'this page is open.'
+    : pushPermission() === 'denied'
+      ? 'Notifications are blocked for this site. Allow them in the browser\'s ' +
+        'settings for it, or calls will only arrive while this page is open.'
+      : 'Calls will only arrive while this page is open, until notifications ' +
+        'are arranged.';
 }
 
 function renderPush() {
-  const box = $('push-enabled');
-  if (!box) return;
-  box.checked = pushWanted;
-  box.disabled = !pushSupported();
-
   const test = $('push-test');
-  if (test) test.hidden = !pushWanted;
+  if (test) test.hidden = !pushReady;
 
   renderPushWarning();
 
@@ -655,10 +663,10 @@ function renderPush() {
     note.textContent = pushDetail;
     return;
   }
-  note.textContent = pushWanted
-    ? 'The server holds the telephone line open after you close this page, and ' +
-      'notifies this device when a call comes in.'
-    : 'Without this, the telephone only rings while this page is open.';
+  note.textContent = pushReady
+    ? 'This device is notified when a call comes in, and the server holds the ' +
+      'telephone line open after you close the page.'
+    : 'Arranging notifications, so calls arrive with this page closed.';
 }
 
 // onWorkerMessage is a push the worker did not turn into a notification,
@@ -2258,7 +2266,6 @@ function wireControls() {
     onCallKey();
   };
   $('settings-x').onclick = () => { $('settings').hidden = true; };
-  $('push-enabled').onchange = (e) => togglePush(e.target.checked);
   $('push-test').onclick = testPush;
   $('push-warn').onclick = openSettings;
   $('sip-save').onclick = applySettings;
@@ -2284,6 +2291,8 @@ function wireControls() {
 
   window.addEventListener('pointerdown', primeRinger);
   window.addEventListener('keydown', primeRinger);
+  window.addEventListener('pointerdown', askPush);
+  window.addEventListener('keydown', askPush);
 
   window.addEventListener('keydown', (e) => {
     const tag = e.target.tagName;

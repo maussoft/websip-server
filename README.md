@@ -361,9 +361,9 @@ care as the password: anyone who photographs it has the line.
 
 ### Being rung with the page closed
 
-A telephone that only rings while its page is open is not much of a telephone.
-The notifications box in the settings is what fixes that, and it needs no
-account anywhere. The browser subscribes with its own vendor's push service and
+A telephone that only rings while its page is open is not much of a telephone,
+so notifications are not a setting: the page arranges them on every visit and
+there is nothing to find and nothing to tick. They need no account anywhere. The browser subscribes with its own vendor's push service and
 hands back an endpoint and two keys; the server posts to that endpoint a
 message encrypted to those keys and signed with a keypair it generated for
 itself. Chrome's endpoint is at Google, Firefox's at Mozilla and Safari's at
@@ -407,7 +407,16 @@ while it sits behind whatever the phone is showing, and a worker that believes
 it shows nothing and the telephone never rings. The doubt goes the other way,
 so the worst case is a notification for a call that was already on screen.
 
-Next to the box is a test, and it is the first thing to reach for when a
+The one part that is not the page's to decide is the browser's permission,
+which only a person can give and only in answer to a touch. So it is asked for
+at the first touch of the page, on the same gesture that arms the ringer, and
+the answer is reported rather than remembered: a prompt that was dismissed is
+asked again next visit rather than quietly standing as a no. A permission that
+was taken away tells the server to stop holding a line on this browser's
+behalf, because a subscription that can never show anything is a telephone left
+off the hook.
+
+In the settings is a test, and it is the first thing to reach for when a
 telephone is silent. It goes all the way out to the push service, waits for the
 answer, and puts that answer on the screen: a refused signature, a subscription
 the browser has dropped, or nothing subscribed at all read very differently
@@ -419,9 +428,16 @@ the same thing, so `journalctl -u websocket-audio-server` says it too.
 Nothing here can stop a phone killing the app, and nothing needs to: that is
 what the push service is for, and the notification arrives whether the app is
 running, suspended or gone. What does need saying is the case where it will
-not, so a line that expects calls with notifications switched off puts a
+not, so a line that expects calls with no notifications behind it puts a
 warning on the page itself rather than letting the first missed call be the
 news.
+
+The worker is served with `Cache-Control: no-cache` and the page asks for an
+update on every visit. A browser goes on running the worker it already has
+until it fetches a different one, and it only looks when it is not told to use
+the cache; an app resumed from the switcher rather than opened may never
+navigate at all. Without both of those a handset can run a worker from a deploy
+ago indefinitely, ringing for nobody, with nothing on screen to say so.
 
 One thing to know: the installed app starts at `/`, which mints a fresh call
 URL, so launching it from the home screen is not the way back to the room the

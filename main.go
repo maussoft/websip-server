@@ -452,6 +452,21 @@ func routes(d serverDeps) *http.ServeMux {
 	// Everything not matched below is a static asset.
 	mux.Handle("GET /", http.FileServer(http.FS(d.webFS)))
 
+	// The service worker is the one asset that must never be served stale. A
+	// browser goes on running the copy it already has until it fetches a
+	// different one, and it only looks when it is not told to use the cache,
+	// so a handset can sit on a worker from a deploy ago and ring for nobody.
+	mux.HandleFunc("GET /sw.js", func(w http.ResponseWriter, r *http.Request) {
+		b, err := fs.ReadFile(d.webFS, "sw.js")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Write(b)
+	})
+
 	// The bare root has nothing to show: go straight to a fresh call.
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, withQuery("/new", r), http.StatusSeeOther)

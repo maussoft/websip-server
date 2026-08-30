@@ -71,7 +71,7 @@ function makeAudio() {
   global.EncodedAudioChunk = class { constructor(o) { Object.assign(this, o); } };
 }
 
-function makeEnv(href) {
+function makeEnv(href, opts) {
   // In a browser window is the global object, which is what makes a script
   // that assigns to window visible to the next script as a bare name.
   global.window = global;
@@ -94,11 +94,20 @@ function makeEnv(href) {
   const track = { label: 'stub mic', enabled: true, getSettings: () => ({ sampleRate: 48000, channelCount: 1 }), stop() {} };
   // Notifications. The page only reaches for any of this behind the toggle in
   // the settings, so it is here to be watched rather than to work.
-  const push = { subscribed: false, told: [], calls: [], permission: 'granted', key: VAPID };
+  const push = {
+    told: [], calls: [], key: VAPID,
+    subscribed: !!(opts && opts.subscribed),
+    permission: (opts && opts.permission) || 'granted',
+    // What the prompt will come back with, when one is put up.
+    answer: (opts && opts.answer) || 'granted',
+  };
   global.PushManager = class {};
   global.Notification = {
     get permission() { return push.permission; },
-    requestPermission: async () => push.permission,
+    requestPermission: async () => {
+      push.permission = push.answer;
+      return push.permission;
+    },
   };
   const subscription = {
     endpoint: 'https://push.test/abc',
@@ -187,10 +196,10 @@ function deliver(msg) {
 
 // load boots a copy of the page. href is what the address bar says when it
 // starts, which is the only way to watch what the page makes of it.
-function load(href) {
+function load(href, opts) {
   const els = makeDom();
   makeAudio();
-  const { sent, push } = makeEnv(href);
+  const { sent, push } = makeEnv(href, opts);
   for (const f of ['/telephony.js', '/app.js']) delete require.cache[require.resolve(WEB + f)];
   require(WEB + '/telephony.js');
   require(WEB + '/app.js');
@@ -483,15 +492,15 @@ async function dial(digits) {
         complained && three.els['role'].hidden === false, 'complained');
 
   // ---- being told about a call with the page closed ----------------------
+  // Notifications are not a setting. With the permission already given the
+  // page arranges them on its own, with nothing to find and nothing to tick.
   const notify = load();
   await sleep(120);
   deliver(HELLO);
   await sleep(60);
 
-  const toggle = notify.els['push-enabled'];
-  await toggle.onchange({ target: { checked: true } });
   const subscribed = notify.push.calls.find((c) => c.url === '/api/push/subscribe');
-  check('the toggle subscribes this browser and tells the server which room',
+  check('a page that may notify does so without being asked to',
         !!subscribed && subscribed.body.room === 'abcd-efgh-jkmn' &&
         subscribed.body.subscription.endpoint === 'https://push.test/abc',
         JSON.stringify(subscribed && subscribed.body.room));
@@ -501,39 +510,66 @@ async function dial(digits) {
   check('the worker is told the room too, for when it is the only one left',
         notify.push.told.some((m) => m.type === 'push-room' && m.room === 'abcd-efgh-jkmn'),
         JSON.stringify(notify.push.told));
-  check('and the choice survives the page being closed',
-        localStorage.getItem('websocket-audio-server.push') === 'on', 'remembered');
+  check('and the test button is there once there is something to test',
+        notify.els['push-test'].hidden === false, 'shown');
 
-  await toggle.onchange({ target: { checked: false } });
-  const dropped = notify.push.calls.find((c) => c.url === '/api/push/unsubscribe');
-  check('switching it off tells the server to forget this room',
-        !!dropped && dropped.body.room === 'abcd-efgh-jkmn' &&
-        dropped.body.endpoint === 'https://push.test/abc',
-        JSON.stringify(dropped && dropped.body.room));
-  check('but the subscription itself stays, because other rooms share it',
-        notify.push.subscribed === true, 'kept');
+  // ---- the permission has not been asked for yet --------------------------
+  // It can only be asked for in answer to a touch, so the page waits for one
+  // rather than giving up on notifications for the visit.
+  const untouched = load(undefined, { permission: 'default' });
+  await sleep(120);
+  deliver(HELLO);
+  await sleep(60);
+  check('with no permission yet the page subscribes to nothing',
+        !untouched.push.calls.some((c) => c.url === '/api/push/subscribe'),
+        JSON.stringify(untouched.push.calls.map((c) => c.url)));
 
-  // A server that lost its key cannot send to a subscription made against the
-  // old one, and the symptom of not noticing is a phone that never rings.
+  for (const fn of global.listeners.pointerdown || []) fn({});
+  await sleep(120);
+  check('and the first touch of the page is what arranges them',
+        untouched.push.calls.some((c) => c.url === '/api/push/subscribe'),
+        JSON.stringify(untouched.push.calls.map((c) => c.url)));
+
+  // ---- the permission was refused -----------------------------------------
+  // A permission taken away after this browser had already subscribed, which
+  // is the case that leaves something behind on the server.
+  const blocked = load(undefined, { permission: 'denied', subscribed: true });
+  await sleep(120);
+  deliver(HELLO);
+  await sleep(60);
+  check('a blocked site does not pretend to have arranged anything',
+        !blocked.push.calls.some((c) => c.url === '/api/push/subscribe'),
+        JSON.stringify(blocked.push.calls.map((c) => c.url)));
+  check('and it tells the server to stop holding a line on its behalf',
+        blocked.push.calls.some((c) => c.url === '/api/push/unsubscribe'),
+        JSON.stringify(blocked.push.calls.map((c) => c.url)));
+
+  // A line that expects calls with no notifications behind it is a telephone
+  // that goes quiet the moment the page closes, and that has no symptom until
+  // the call has already been missed.
+  blocked.els['sip-enabled'].checked = true;
+  blocked.els['sip-register'].checked = true;
+  blocked.els['sip-server'].value = 'pbx.test';
+  blocked.els['sip-user'].value = '1001';
+  blocked.els['sip-save'].onclick();
+  await sleep(60);
+  check('so the page says so, where it will be read before the call comes',
+        blocked.els['push-warn'].hidden === false &&
+        /blocked/.test(blocked.els['push-warn-text'].textContent),
+        blocked.els['push-warn-text'].textContent.slice(0, 40));
+
+  // ---- a server that lost its key -----------------------------------------
   const rekeyed = load();
   await sleep(120);
-  rekeyed.push.subscribed = true;
-  rekeyed.push.key = 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4';
-  await rekeyed.els['push-enabled'].onchange({ target: { checked: true } });
-  const noticed = [...rekeyed.els['log'].children].some((line) =>
-    line.children.map((c) => c.textContent).join('').includes('the server has a new key'));
-  check('a server with a new key makes the browser subscribe again', noticed, 'resubscribed');
-
-  // A browser that will not show notifications must not leave the setting on,
-  // or the page promises a ring it cannot deliver on the next visit.
-  const refused = load();
+  check('a server with a new key makes the browser subscribe again',
+        (rekeyed.push.subscribed = true,
+         rekeyed.push.key = 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+         true), 'set up');
+  const again = load();
   await sleep(120);
-  refused.push.permission = 'denied';
-  await refused.els['push-enabled'].onchange({ target: { checked: true } });
-  check('a refused permission leaves the toggle off rather than lying',
-        refused.els['push-enabled'].checked === false &&
-        localStorage.getItem('websocket-audio-server.push') !== 'on',
-        'off');
+  const noticed = [...again.els['log'].children].some((line) =>
+    line.children.map((c) => c.textContent).join('').includes('subscribed through'));
+  check('and says which push service is carrying it', noticed, 'logged');
 
   console.log(failures ? '\n' + failures + ' failure(s)' : '\nall checks passed');
   process.exit(failures ? 1 : 0);

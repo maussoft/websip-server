@@ -494,7 +494,14 @@ func (l *line) wake(c *sip.Call) int {
 	if p == nil {
 		return 0
 	}
-	return p.Ring(l.room, c.Remote.Display, c.Remote.URI.User)
+	reached := p.Ring(l.room, c.Remote.Display, c.Remote.URI.User)
+	if reached == 0 {
+		// Worth a line of its own. A telephone that is silent because nobody
+		// ever subscribed looks exactly like one that is silent because the
+		// push was refused, and only one of them is this server's doing.
+		l.log.Info("push: nobody is subscribed to this call, so nothing was sent")
+	}
+	return reached
 }
 
 // hold keeps a call ringing while the handset that was pushed comes back to

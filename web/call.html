@@ -823,12 +823,8 @@
 
       <h4 class="sub">notifications</h4>
 
-      <label class="check">
-        <input type="checkbox" id="push-enabled"> Ring this device when the page is closed
-      </label>
-
-      <p class="note" id="push-state">Without this, the telephone only rings while this page
-         is open.</p>
+      <p class="note" id="push-state">Arranging notifications, so calls arrive with this
+         page closed.</p>
 
       <button class="btn" id="push-test" hidden>send a test notification</button>
     </div>
@@ -844,8 +840,9 @@
     <div class="gate-tag">warning</div>
     <button class="gate-x" id="gate-x" aria-label="close">&times;</button>
     <h3>&#9742; Activate this phone</h3>
-    <p>It rings for incoming calls and uses your microphone.
-       A browser needs a click first.</p>
+    <p>It rings for incoming calls, uses your microphone, and asks to notify you
+       about the calls that arrive while it is closed. A browser needs a click
+       before any of that.</p>
     <button class="go" id="gate-ok">Activate</button>
   </div>
 </div>
