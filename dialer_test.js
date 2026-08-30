@@ -223,6 +223,14 @@ async function dial(digits) {
   check('the pad stays dead until the line is up',
         els['dial-input'].disabled === true && els['dial-back'].disabled === true &&
         els['pad'].children.every((b) => b.disabled), 'all disabled');
+  // A disabled button still reports a pointer going down on it, so pressing
+  // one has to leave the number and the status line exactly where they were.
+  const dead = els['pad'].children.find((b) => b.children[0].textContent === '#');
+  dead.onpointerdown();
+  if (dead.onpointerup) dead.onpointerup();
+  await sleep(20);
+  check('and a dead key does not reach the number or the status line',
+        els['dial-input'].value === '' && !status().includes('#'), status());
   check('the line badge is the way to the account now',
         els['line-chip'].onclick === els['role'].onclick && !!els['line-chip'].onclick, 'wired');
 

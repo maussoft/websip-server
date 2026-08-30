@@ -1685,6 +1685,9 @@ function buildPad() {
 // pressKey is a digit going somewhere: into the number being dialled, or down
 // the line as a tone if there is already a call to send it on.
 function pressKey(digit) {
+  // A disabled button still reports a pointer going down on it, so a dead pad
+  // has to say no here rather than leave it to the browser.
+  if (!lineActive()) return;
   if (state === 'live' && peerId) {
     send({ type: 'sip-digits', digits: digit });
     log('keypad: sent ' + digit);
