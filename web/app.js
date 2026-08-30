@@ -676,12 +676,25 @@ function renderPush() {
 function onWorkerMessage(e) {
   const msg = e.data || {};
   if (msg.type !== 'push-ring') return;
-  // Which of the two it was is worth writing down. A ring with no notice
-  // behind it looks the same from here as no notification at all, and this is
-  // the line that tells them apart afterwards.
-  log('push: the server says the telephone is ringing' +
-      (msg.shown ? ', and put a notification up' : ', and left it to this page'));
+  log('push: the server says the telephone is ringing');
   wakeSocket();
+}
+
+// hushNotification takes down the notification for a call that has stopped
+// ringing, whether it was answered here, answered somewhere else, or given up
+// on. The worker cannot work that out and should not try: this is the only
+// place that knows.
+let notified = false;
+
+function hushNotification() {
+  const ringing = state === 'idle' && peerActive;
+  if (ringing) {
+    notified = true;
+    return;
+  }
+  if (!notified) return;
+  notified = false;
+  if (swReg && swReg.active) swReg.active.postMessage({ type: 'push-answered' });
 }
 
 // keyBytes turns the server's base64url key into the raw point subscribe()
@@ -969,6 +982,7 @@ function render() {
 
   updateRinging();
   updateDesktopRing();
+  hushNotification();
 }
 
 function setState(s) {

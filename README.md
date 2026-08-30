@@ -398,14 +398,21 @@ A line nobody has subscribed to is given up the moment the room empties, as it
 always was. Holding a registration open in order to ring an empty room is worse
 than useless, because the caller waits on it.
 
-The push goes out even when the page is open. On a handset a page that is not
-the thing on screen is asleep within seconds, and a sleeping page cannot make a
-sound. The service worker keeps quiet only when a window on that same call is
-focused as well as visible, which is the test for somebody actually looking at
-it. Visible on its own is not: a backgrounded app goes on saying it is visible
-while it sits behind whatever the phone is showing, and a worker that believes
-it shows nothing and the telephone never rings. The doubt goes the other way,
-so the worst case is a notification for a call that was already on screen.
+The push goes out even when the page is open, and the worker always shows it.
+On a handset a page that is not the thing on screen is asleep within seconds
+and cannot make a sound, so the notification is the only thing that reaches
+anybody.
+
+There was a check that skipped it when a window looked like somebody was
+watching, on the grounds that such a page rings for itself. A service worker
+cannot tell. A backgrounded app on Android goes on reporting itself focused and
+visible from a snapshot taken while it still was, so the check fired on exactly
+the calls it existed to let through and the telephone stayed quiet in a pocket.
+Reading that state two different ways was wrong the same way both times, and
+the trade was never even to begin with: a notification for a call already on
+screen costs a glance, and the other way costs the call. So it always shows,
+and the page takes it down again the moment the call stops ringing, which the
+page knows for certain rather than having to infer.
 
 The one part that is not the page's to decide is the browser's permission,
 which only a person can give and only in answer to a touch. So it is asked for

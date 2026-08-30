@@ -47,27 +47,28 @@ async function ring(data) {
   }
   const here = open.filter((c) => sameCall(c.url, url));
 
-  // Only a window somebody is actually looking at rings for itself, with a
-  // sound and the caller on the screen, which beats a notification. Being
-  // focused is what says that, and it is the whole test: a page can be running
-  // and even report itself visible while it sits behind another app, where it
-  // is neither seen nor heard. Getting this wrong in that direction is a
-  // telephone that stays silent, so the doubt goes the other way.
-  const looking = here.some((c) => c.focused === true && c.visibilityState === 'visible');
-
-  // The page is told either way. It is how a page whose socket died while it
-  // was in the background hears that a call is waiting, and it puts the push
-  // in the boot log where it can be seen afterwards.
-  // The test from the settings screen is shown whatever is on screen. Somebody
-  // is standing there waiting to find out whether a notification appears, and
-  // deciding they can already see the page is the one answer that tells them
-  // nothing.
-  const test = call.test === true;
-
+  // The page is told, which is how one whose socket died while it was in the
+  // background hears that a call is waiting, and it puts the push in the boot
+  // log where it can be found afterwards.
   for (const client of here) {
-    client.postMessage({ type: 'push-ring', call, shown: test || !looking });
+    client.postMessage({ type: 'push-ring', call });
   }
-  if (looking && !test) return;
+
+  // And the notification always goes up.
+  //
+  // There was a check here that skipped it when a window looked like somebody
+  // was watching it, on the grounds that such a page rings for itself and two
+  // announcements of one call is one too many. A service worker cannot tell.
+  // A backgrounded app on Android goes on reporting itself focused and visible
+  // from a snapshot taken while it still was, so the check fired on exactly
+  // the calls it existed to let through and the telephone stayed quiet in a
+  // pocket. Both readings of that state were wrong the same way.
+  //
+  // The trade was never even. A notification for a call already on screen
+  // costs a glance; the other way costs the call. So it always shows, and the
+  // page takes it down the moment the call is answered or gone, which the page
+  // knows for certain rather than having to infer it out here.
+  const test = call.test === true;
 
   await self.registration.showNotification(
     test ? 'Notifications are working' : 'Incoming call', {
@@ -126,7 +127,21 @@ self.addEventListener('message', (event) => {
   const msg = event.data || {};
   if (msg.type === 'push-room') event.waitUntil(remember(msg.room));
   if (msg.type === 'push-forget') event.waitUntil(forget(msg.room));
+  // The call was answered, or it stopped ringing. Whether the notification is
+  // still worth having is the page's to say, because the page is the one that
+  // knows; out here it would only be guesswork again.
+  if (msg.type === 'push-answered') event.waitUntil(hush());
 });
+
+// hush takes down the notification for a call that is no longer ringing.
+async function hush() {
+  try {
+    const up = await self.registration.getNotifications({ tag: TAG });
+    for (const note of up) note.close();
+  } catch (e) {
+    // A browser that will not list them times them out on its own.
+  }
+}
 
 async function rooms() {
   try {

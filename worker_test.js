@@ -48,6 +48,9 @@ function boot() {
     },
     registration: {
       async showNotification(title, options) { w.shown.push({ title, ...options }); },
+      async getNotifications({ tag } = {}) {
+        return (w.notifications || []).filter((n) => !tag || n.tag === tag);
+      },
       pushManager: {
         async subscribe(options) {
           w.subscribed = options;
@@ -110,10 +113,11 @@ function check(name, ok, detail) {
   check('and tapping it will lead back to the call',
         w.shown[0] && w.shown[0].data.url === CALL, w.shown[0] && w.shown[0].data.url);
 
-  // ---- the page is open but nobody is looking at it -----------------------
-  // This is the one that matters on a handset: the app is in the background,
-  // still running, still able to report itself visible, and neither seen nor
-  // heard. It has to ring anyway.
+  // ---- the page is open ---------------------------------------------------
+  // Whatever the page looks like from out here, the notification goes up. Two
+  // readings of a client's focus and visibility have now both been wrong in
+  // the direction that loses the call, and a notice for a call already on
+  // screen costs a glance where the other way costs the call.
   w = boot();
   const backgrounded = windowClient(CALL, { focused: false, visibility: 'visible' });
   w.clients = [backgrounded];
@@ -122,34 +126,36 @@ function check(name, ok, detail) {
         w.shown.length === 1, String(w.shown.length));
   check('and it is told as well, so its own log knows what happened',
         backgrounded.messages.length === 1 &&
-        backgrounded.messages[0].type === 'push-ring' &&
-        backgrounded.messages[0].shown === true,
+        backgrounded.messages[0].type === 'push-ring',
         JSON.stringify(backgrounded.messages[0]));
 
-  w = boot();
-  const hidden = windowClient(CALL, { focused: true, visibility: 'hidden' });
-  w.clients = [hidden];
-  await fire(w, 'push', pushEvent(INCOMING));
-  check('a hidden page is notified too, whatever it thinks it has focus of',
-        w.shown.length === 1, String(w.shown.length));
-
-  // ---- somebody is looking straight at it ---------------------------------
   w = boot();
   const watching = windowClient(CALL, { focused: true, visibility: 'visible' });
   w.clients = [watching];
   await fire(w, 'push', pushEvent(INCOMING));
-  check('a page somebody is looking at rings for itself, with nothing on top',
-        w.shown.length === 0, String(w.shown.length));
-  check('and is told so it can pick the call up',
-        watching.messages.length === 1 && watching.messages[0].shown === false,
-        JSON.stringify(watching.messages[0]));
+  check('and so is a page that looks like somebody is watching it',
+        w.shown.length === 1, String(w.shown.length));
+  check('which is told too, so it can pick the call up',
+        watching.messages.length === 1, JSON.stringify(watching.messages[0]));
+
+  // ---- the page saying the call is over -----------------------------------
+  // Taking it down again is the page's to decide, because the page is the only
+  // one that knows whether the call is still ringing.
+  w = boot();
+  const hushed = [];
+  await fire(w, 'push', pushEvent(INCOMING));
+  w.notifications = w.shown.map((n) => ({ tag: n.tag, close() { hushed.push(n.tag); } }));
+  await fire(w, 'message', { data: { type: 'push-answered' } });
+  check('a call that stopped ringing takes its notification down with it',
+        hushed.length === 1 && hushed[0] === 'incoming-call', JSON.stringify(hushed));
 
   // ---- looking at a different call ----------------------------------------
   w = boot();
   w.clients = [windowClient(ORIGIN + '/c/zzzz-yyyy-xxxx', { focused: true, visibility: 'visible' })];
   await fire(w, 'push', pushEvent(INCOMING));
-  check('a page on another call is not this call ringing', w.shown.length === 1,
-        String(w.shown.length));
+  check('a page on another call is told nothing about this one',
+        w.shown.length === 1 && w.clients[0].messages.length === 0,
+        String(w.clients[0].messages.length));
 
   // ---- the same call, wearing a query string ------------------------------
   w = boot();
@@ -157,8 +163,7 @@ function check(name, ok, detail) {
   w.clients = [withQuery];
   await fire(w, 'push', pushEvent(INCOMING));
   check('what trails off the end of the url does not make it another call',
-        w.shown.length === 0 && withQuery.messages.length === 1,
-        String(w.shown.length));
+        withQuery.messages.length === 1, String(withQuery.messages.length));
 
   // ---- the browser refuses to say -----------------------------------------
   w = boot();
@@ -182,7 +187,7 @@ function check(name, ok, detail) {
   const settings = windowClient(CALL, { focused: true, visibility: 'visible' });
   w.clients = [settings];
   await fire(w, 'push', pushEvent({ room: ROOM, url: '/c/' + ROOM, test: true }));
-  check('the test notification shows even with the page in front of you',
+  check('the test notification shows with the settings screen in front of you',
         w.shown.length === 1, String(w.shown.length));
   check('and says what it is rather than announcing a call that is not coming',
         w.shown[0] && w.shown[0].title === 'Notifications are working',
