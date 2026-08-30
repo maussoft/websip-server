@@ -555,6 +555,31 @@ func routes(d serverDeps) *http.ServeMux {
 			w.WriteHeader(http.StatusNoContent)
 		})
 
+		// The one tap that says why a telephone is silent. It goes all the way
+		// out to the push service and waits for the answer, which is nearly
+		// always a sentence explaining itself, and hands that back rather than
+		// leaving somebody to wait for a real call to find out.
+		mux.HandleFunc("POST /api/push/test", func(w http.ResponseWriter, r *http.Request) {
+			if !sameOrigin(r) {
+				http.Error(w, "wrong origin", http.StatusForbidden)
+				return
+			}
+			var body struct {
+				Room string `json:"room"`
+			}
+			if err := readJSON(w, r, &body); err != nil || !validRoomID(body.Room) {
+				http.NotFound(w, r)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			defer cancel()
+			tried := d.ringer.Test(ctx, body.Room)
+			d.log.Info("push: a browser asked for a test", "room", body.Room, "sent", len(tried))
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			json.NewEncoder(w).Encode(map[string]any{"tried": tried})
+		})
+
 		mux.HandleFunc("POST /api/push/unsubscribe", func(w http.ResponseWriter, r *http.Request) {
 			if !sameOrigin(r) {
 				http.Error(w, "wrong origin", http.StatusForbidden)

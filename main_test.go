@@ -806,3 +806,67 @@ func TestNewRingerKeepsItsKey(t *testing.T) {
 		t.Errorf("restarting changed the key: %s then %s", first.PublicKey(), second.PublicKey())
 	}
 }
+
+// The test push is the one tap that says why a telephone is silent, so what it
+// hands back has to be what the push service actually said.
+func TestPushTest(t *testing.T) {
+	base, ringer := newPushServer(t)
+	room := newRoomID()
+
+	// Nothing subscribed: the honest answer is that there was nowhere to send.
+	res := postJSON(t, base+"/api/push/test", base, `{"room":"`+room+`"}`)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("the test returned %d", res.StatusCode)
+	}
+	var out struct {
+		Tried []push.Attempt `json:"tried"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Tried) != 0 {
+		t.Errorf("with nothing subscribed it tried %v", out.Tried)
+	}
+
+	// A push service that refuses says so, in its own words, all the way back
+	// to the settings screen.
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "the vapid key does not match this subscription", http.StatusForbidden)
+	}))
+	defer refusing.Close()
+
+	var sub push.Subscription
+	sub.Endpoint = refusing.URL + "/push/abc"
+	sub.Keys.P256dh = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
+	sub.Keys.Auth = "BTBZMqHH6r4Tts7J_aSIgg"
+	ringer.Store().Add(room, sub)
+
+	res = postJSON(t, base+"/api/push/test", base, `{"room":"`+room+`"}`)
+	out.Tried = nil
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Tried) != 1 {
+		t.Fatalf("tried %v", out.Tried)
+	}
+	if !strings.Contains(out.Tried[0].Error, "403") ||
+		!strings.Contains(out.Tried[0].Error, "vapid key does not match") {
+		t.Errorf("the refusal came back as %q, which does not say what happened",
+			out.Tried[0].Error)
+	}
+	// The endpoint is a capability to notify that browser, so only the service
+	// it lives on is named.
+	if strings.Contains(out.Tried[0].Service, "/push/abc") {
+		t.Errorf("the whole endpoint came back: %q", out.Tried[0].Service)
+	}
+
+	// And it is not a way for another site to make this one send anything.
+	if res := postJSON(t, base+"/api/push/test", "https://evil.example",
+		`{"room":"`+room+`"}`); res.StatusCode != http.StatusForbidden {
+		t.Errorf("a cross origin test returned %d", res.StatusCode)
+	}
+	if res := postJSON(t, base+"/api/push/test", base,
+		`{"room":"nonsense"}`); res.StatusCode != http.StatusNotFound {
+		t.Errorf("a test for a bogus room returned %d", res.StatusCode)
+	}
+}

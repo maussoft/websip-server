@@ -400,8 +400,28 @@ than useless, because the caller waits on it.
 
 The push goes out even when the page is open. On a handset a page that is not
 the thing on screen is asleep within seconds, and a sleeping page cannot make a
-sound. The service worker looks for a visible window on the same call before it
-shows anything, so nobody is told twice.
+sound. The service worker keeps quiet only when a window on that same call is
+focused as well as visible, which is the test for somebody actually looking at
+it. Visible on its own is not: a backgrounded app goes on saying it is visible
+while it sits behind whatever the phone is showing, and a worker that believes
+it shows nothing and the telephone never rings. The doubt goes the other way,
+so the worst case is a notification for a call that was already on screen.
+
+Next to the box is a test, and it is the first thing to reach for when a
+telephone is silent. It goes all the way out to the push service, waits for the
+answer, and puts that answer on the screen: a refused signature, a subscription
+the browser has dropped, or nothing subscribed at all read very differently
+from each other, and none of them can be told apart by waiting for somebody to
+call. It shows its notification even with the settings screen in front of you,
+because whether one appears at all is the question being asked. The server logs
+the same thing, so `journalctl -u websocket-audio-server` says it too.
+
+Nothing here can stop a phone killing the app, and nothing needs to: that is
+what the push service is for, and the notification arrives whether the app is
+running, suspended or gone. What does need saying is the case where it will
+not, so a line that expects calls with notifications switched off puts a
+warning on the page itself rather than letting the first missed call be the
+news.
 
 One thing to know: the installed app starts at `/`, which mints a fresh call
 URL, so launching it from the home screen is not the way back to the room the
@@ -482,6 +502,7 @@ when it finds itself in a browser that will not carry them.
     go test ./...
     node telephony_test.js
     node dialer_test.js
+    node worker_test.js
 
 The tests drive the server with their own WebSocket client rather than the one
 in `internal/ws`, so both ends of the framing get checked against each other.
@@ -498,6 +519,14 @@ through a call placed, a call received, a call refused, the keyboard, a line
 that arrives in the URL, and the notification toggle, down to what it does when
 the server turns out to have a different signing key than the one this browser
 subscribed with. Both need only node, no framework and no browser.
+
+`node worker_test.js` drives the service worker with no page in the picture at
+all, which is the only way to see what it does: the page does not know a push
+arrived and the server does not know what was made of one. It checks what gets
+a notification and what does not, that tapping one reaches the call whether or
+not a window is already open, and that a subscription the browser replaced on
+its own is arranged again. Both of the ways this has been wrong so far were in
+there, and both are now cases in that file.
 
 That last one earns its keep. The failure that prompted it was a call arriving
 after an outgoing one and finding a phone that would not ring, and underneath

@@ -38,27 +38,63 @@ async function ring(data) {
   }
   const url = new URL(call.url || '/', self.location.origin).href;
 
-  // A page that is on screen rings by itself, with a sound and the caller in
-  // front of you, which is better than a notification. Telling it is enough,
-  // and a visible page is also what stops the browser adding a notice of its
-  // own about a push that showed nothing.
-  const open = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-  const watching = open.find((c) => c.visibilityState === 'visible' && c.url === url);
-  if (watching) {
-    watching.postMessage({ type: 'push-ring', call });
-    return;
+  let open = [];
+  try {
+    open = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  } catch (e) {
+    // Whatever went wrong asking, a call is still coming in. Everything below
+    // this point has to end in a notification rather than in nothing.
   }
+  const here = open.filter((c) => sameCall(c.url, url));
 
-  await self.registration.showNotification('Incoming call', {
-    body: who(call),
-    tag: TAG,
-    renotify: true,
-    requireInteraction: true,
-    vibrate: [400, 200, 400, 200, 400],
-    icon: '/icon.svg',
-    badge: '/icon.svg',
-    data: { url },
-  });
+  // Only a window somebody is actually looking at rings for itself, with a
+  // sound and the caller on the screen, which beats a notification. Being
+  // focused is what says that, and it is the whole test: a page can be running
+  // and even report itself visible while it sits behind another app, where it
+  // is neither seen nor heard. Getting this wrong in that direction is a
+  // telephone that stays silent, so the doubt goes the other way.
+  const looking = here.some((c) => c.focused === true && c.visibilityState === 'visible');
+
+  // The page is told either way. It is how a page whose socket died while it
+  // was in the background hears that a call is waiting, and it puts the push
+  // in the boot log where it can be seen afterwards.
+  // The test from the settings screen is shown whatever is on screen. Somebody
+  // is standing there waiting to find out whether a notification appears, and
+  // deciding they can already see the page is the one answer that tells them
+  // nothing.
+  const test = call.test === true;
+
+  for (const client of here) {
+    client.postMessage({ type: 'push-ring', call, shown: test || !looking });
+  }
+  if (looking && !test) return;
+
+  await self.registration.showNotification(
+    test ? 'Notifications are working' : 'Incoming call', {
+      body: test
+        ? 'This is the test from the settings screen. A real call looks like this.'
+        : who(call),
+      tag: test ? 'push-test' : TAG,
+      renotify: true,
+      // A call waits to be answered. A test has been answered by appearing.
+      requireInteraction: !test,
+      vibrate: test ? [200] : [400, 200, 400, 200, 400],
+      icon: '/icon.svg',
+      badge: '/icon.svg',
+      data: { url },
+    });
+}
+
+// sameCall compares two call URLs by where they point and not by what is
+// trailing off the end of them. A page keeps whatever query and fragment it
+// was opened with, and none of that changes which call it is.
+function sameCall(a, b) {
+  try {
+    const one = new URL(a), two = new URL(b);
+    return one.origin === two.origin && one.pathname === two.pathname;
+  } catch (e) {
+    return a === b;
+  }
 }
 
 // who is the caller id as a line of text, and "someone" when the network sent

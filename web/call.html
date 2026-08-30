@@ -181,6 +181,15 @@
     cursor: pointer;
   }
   .notice:hover { background: #251517; }
+  /* Not an error: a telephone that works now and will stop working when the
+     page closes. It should be seen without looking like a failure. */
+  .notice.mild {
+    background: #1d1a11;
+    border-color: #6b5a2b;
+    color: #ecd9a4;
+  }
+  .notice.mild:hover { background: #252112; }
+  .notice.mild b { color: var(--amber); }
   .notice b { display: block; color: var(--red); font-weight: 600; }
   .notice span { color: var(--dim); }
 
@@ -654,6 +663,11 @@
             title="telephone line settings" aria-label="telephone line settings"></button>
   </div>
 
+  <button class="notice mild" id="push-warn" hidden>
+    <b>This phone will stop ringing when you close it</b>
+    <span id="push-warn-text"></span>
+  </button>
+
   <button class="notice" id="line-error" hidden>
     <b id="line-error-text"></b>
     <span>tap here to check the account</span>
@@ -815,6 +829,8 @@
 
       <p class="note" id="push-state">Without this, the telephone only rings while this page
          is open.</p>
+
+      <button class="btn" id="push-test" hidden>send a test notification</button>
     </div>
     <div class="sheet-foot">
       <button class="btn warn" id="sip-forget">forget</button>

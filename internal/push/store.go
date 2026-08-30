@@ -148,6 +148,18 @@ type Notice struct {
 	Name   string `json:"name,omitempty"`
 	Number string `json:"number,omitempty"`
 	URL    string `json:"url"`
+	// Test marks the one somebody asked for from the settings screen, so the
+	// worker can say what it is rather than announcing a call that is not
+	// coming.
+	Test bool `json:"test,omitempty"`
+}
+
+// Attempt is what one push service made of one message. It is what the
+// settings screen shows when somebody asks why their telephone is quiet, so
+// the error is the push service's own words and not a summary of them.
+type Attempt struct {
+	Service string `json:"service"`
+	Error   string `json:"error,omitempty"`
 }
 
 // Ringer is what the telephone line reaches for when a call arrives and the
@@ -194,14 +206,35 @@ func (r *Ringer) Ring(room, name, number string) int {
 	if len(subs) == 0 {
 		return 0
 	}
-	body, err := json.Marshal(Notice{
-		Room:   room,
-		Name:   name,
-		Number: number,
-		URL:    "/c/" + room,
-	})
+	notice := Notice{Room: room, Name: name, Number: number, URL: "/c/" + room}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		r.deliver(ctx, room, notice, subs)
+	}()
+	return len(subs)
+}
+
+// Test sends a notification now and waits for the answers.
+//
+// Ring cannot wait: a telephone call is happening and somebody else's server
+// is not going to be allowed to hold it up. This one waits, because a person
+// is standing in front of the settings screen wondering why their telephone is
+// silent, and the answer is nearly always a sentence the push service already
+// said out loud.
+func (r *Ringer) Test(ctx context.Context, room string) []Attempt {
+	subs := r.store.List(room)
+	if len(subs) == 0 {
+		return nil
+	}
+	return r.deliver(ctx, room, Notice{Room: room, URL: "/c/" + room, Test: true}, subs)
+}
+
+// deliver posts one notice to every subscription and reports how each went.
+func (r *Ringer) deliver(ctx context.Context, room string, notice Notice, subs []Subscription) []Attempt {
+	body, err := json.Marshal(notice)
 	if err != nil {
-		return 0
+		return nil
 	}
 	opt := Options{
 		TTL:     r.ttl,
@@ -210,25 +243,36 @@ func (r *Ringer) Ring(room, name, number string) int {
 		// not come back to a stack of calls that have all long since ended.
 		Topic: topicFor(room),
 	}
+
+	var mu sync.Mutex
+	out := make([]Attempt, 0, len(subs))
+	var wg sync.WaitGroup
 	for _, sub := range subs {
+		wg.Add(1)
 		go func(sub Subscription) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			err := r.sender.Send(ctx, sub, body, opt)
-			switch {
+			defer wg.Done()
+			service := serviceOf(sub.Endpoint)
+			attempt := Attempt{Service: service}
+			switch err := r.sender.Send(ctx, sub, body, opt); {
 			case err == nil:
-				r.log.Info("push: rang a browser", "room", room, "service", serviceOf(sub.Endpoint))
+				r.log.Info("push: rang a browser", "room", room, "service", service)
 			case errors.Is(err, ErrGone):
 				r.store.Remove(room, sub.Endpoint)
+				attempt.Error = "the browser dropped this subscription"
 				r.log.Info("push: the subscription is gone, forgetting it",
-					"room", room, "service", serviceOf(sub.Endpoint))
+					"room", room, "service", service)
 			default:
-				r.log.Info("push: could not ring a browser",
-					"room", room, "service", serviceOf(sub.Endpoint), "err", err)
+				attempt.Error = err.Error()
+				r.log.Error("push: could not ring a browser",
+					"room", room, "service", service, "err", err)
 			}
+			mu.Lock()
+			out = append(out, attempt)
+			mu.Unlock()
 		}(sub)
 	}
-	return len(subs)
+	wg.Wait()
+	return out
 }
 
 // topicFor turns a room id into something RFC 8030 will accept as a Topic:

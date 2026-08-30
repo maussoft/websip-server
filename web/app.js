@@ -570,11 +570,77 @@ async function togglePush(on) {
   renderPush();
 }
 
+// testPush is the one tap that answers "why is my telephone silent". The
+// server posts to the push service and waits for the answer, and the answer is
+// nearly always a sentence saying what is wrong, so it goes on the screen as
+// the push service said it rather than as a summary of it.
+async function testPush() {
+  const note = $('push-state');
+  const button = $('push-test');
+  button.disabled = true;
+  note.textContent = 'sending...';
+  try {
+    const res = await fetch('/api/push/test', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ room: ROOM }),
+    });
+    if (!res.ok) throw new Error('the server answered ' + res.status);
+    const { tried } = await res.json();
+    if (!tried || !tried.length) {
+      pushDetail = 'the server has no subscription for this call, so nothing was sent';
+      err('push: the server has nothing to send to for this call');
+    } else {
+      const failed = tried.filter((t) => t.error);
+      if (!failed.length) {
+        pushDetail = 'sent to ' + tried.length +
+          (tried.length === 1 ? ' device. ' : ' devices. ') +
+          'If nothing appeared, the notification was blocked by the system rather ' +
+          'than by this page.';
+        ok('push: the test went to ' + tried.map((t) => t.service).join(', '));
+      } else {
+        pushDetail = failed.map((t) => t.service + ': ' + t.error).join('; ');
+        failed.forEach((t) => err('push: ' + t.service + ' refused it: ' + t.error));
+      }
+    }
+  } catch (e) {
+    pushDetail = e.message;
+    err('push: the test failed: ' + e.message);
+  }
+  button.disabled = false;
+  renderPush();
+}
+
+// renderPushWarning is the line on the page itself, for the case that has no
+// symptom until it is too late: a telephone line that works while you are
+// looking at it and goes silent the moment the page is closed. It says so
+// while the phone is in your hand rather than after the call was missed.
+function renderPushWarning() {
+  const warn = $('push-warn');
+  if (!warn) return;
+  const expectingCalls = sipSettings.enabled && sipSettings.register !== false;
+  if (!expectingCalls || pushWanted) {
+    warn.hidden = true;
+    return;
+  }
+  warn.hidden = false;
+  $('push-warn-text').textContent = pushSupported()
+    ? 'Calls only arrive while this page is open. Turn on notifications to be ' +
+      'told about the ones that come in after you close it.'
+    : 'This browser will not carry notifications, so calls only arrive while ' +
+      'this page is open.';
+}
+
 function renderPush() {
   const box = $('push-enabled');
   if (!box) return;
   box.checked = pushWanted;
   box.disabled = !pushSupported();
+
+  const test = $('push-test');
+  if (test) test.hidden = !pushWanted;
+
+  renderPushWarning();
 
   const note = $('push-state');
   if (!note) return;
@@ -602,7 +668,11 @@ function renderPush() {
 function onWorkerMessage(e) {
   const msg = e.data || {};
   if (msg.type !== 'push-ring') return;
-  log('push: the server says the telephone is ringing');
+  // Which of the two it was is worth writing down. A ring with no notice
+  // behind it looks the same from here as no notification at all, and this is
+  // the line that tells them apart afterwards.
+  log('push: the server says the telephone is ringing' +
+      (msg.shown ? ', and put a notification up' : ', and left it to this page'));
   wakeSocket();
 }
 
@@ -885,6 +955,7 @@ function render() {
   if (!dialable && dialNumber) { dialNumber = ''; paintDial(); }
 
   renderLine();
+  renderPushWarning();
   $('speaker').disabled = !live || !outputApi;
   if (!live) $('devices').hidden = true;
 
@@ -2188,6 +2259,8 @@ function wireControls() {
   };
   $('settings-x').onclick = () => { $('settings').hidden = true; };
   $('push-enabled').onchange = (e) => togglePush(e.target.checked);
+  $('push-test').onclick = testPush;
+  $('push-warn').onclick = openSettings;
   $('sip-save').onclick = applySettings;
   $('sip-forget').onclick = forgetSettings;
 
