@@ -4,6 +4,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mevdschee/websocket-audio-server/internal/hub"
 )
 
 // fakePusher stands in for the notifications: it says whether anybody is
@@ -227,4 +229,97 @@ func waitFor(t *testing.T, d time.Duration, ok func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("the condition was still not true after %v", d)
+}
+
+// The room is two seats, and while a telephone call is in one of them the
+// other is the only way to answer it. Somebody who was sent a notification and
+// tapped it arrives to find a browser already sitting there, and refusing them
+// means the notification led to a call they cannot take.
+func TestASecondHandsetTakesAnUnansweredCall(t *testing.T) {
+	pusher := newFakePusher(true)
+	bn := newBenchWith(t, "handover-room", 42100, func(c *Config) {
+		c.Park = time.Minute
+		c.Pusher = pusher
+	})
+
+	bn.pbx.ring("call-to-two-handsets", "0612345678")
+	bn.b.await(t, "peer-join", nil, 5*time.Second)
+	bn.b.await(t, "peer-state", func(m map[string]any) bool { return m["active"] == true }, 5*time.Second)
+
+	// The other handset opens the call URL, which is what tapping the
+	// notification does.
+	phone := newFakeBrowser()
+	go bn.h.Serve("handover-room", "aaaabbbbccccdddd", phone)
+	hello := phone.await(t, "hello", nil, 5*time.Second)
+	if hello["peer"] == nil || hello["peer"] == "" {
+		t.Fatal("the second handset was let into an empty room, not onto the call")
+	}
+
+	// It has to ring, which means it needs the state and the caller id that
+	// went out before it arrived.
+	ringing := phone.await(t, "peer-state", func(m map[string]any) bool {
+		return m["active"] == true
+	}, 5*time.Second)
+	if ringing["active"] != true {
+		t.Fatal("the call is not ringing on the handset that took it")
+	}
+	info := phone.await(t, "peer-info", nil, 5*time.Second)
+	if info["number"] != "0612345678" {
+		t.Errorf("the caller id did not follow the call: %v", info["number"])
+	}
+
+	// And it can answer, which is the whole point of it being there.
+	phone.say(map[string]any{"type": "state", "active": true, "muted": false})
+	stop := make(chan struct{})
+	go func() {
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		payload := make([]byte, 160)
+		for i := range payload {
+			payload[i] = 0xd5
+		}
+		var seq uint32
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				phone.sendAudio(hub.AudioType(hub.CodecPCMA), seq, payload)
+				seq++
+			}
+		}
+	}()
+	defer close(stop)
+
+	waitFor(t, 5*time.Second, func() bool {
+		packets, _, _ := phone.counts()
+		return packets > 10
+	})
+}
+
+// A call somebody has already answered is a call in progress, and the room is
+// then as full as it looks. Walking in and taking it would be worse than being
+// turned away.
+func TestACallInProgressIsNotTakenOver(t *testing.T) {
+	pusher := newFakePusher(true)
+	bn := newBenchWith(t, "inprogress-room", 42200, func(c *Config) {
+		c.Park = time.Minute
+		c.Pusher = pusher
+	})
+
+	bn.pbx.ring("call-already-answered", "0612345678")
+	bn.b.await(t, "peer-join", nil, 5*time.Second)
+	bn.b.await(t, "peer-state", func(m map[string]any) bool { return m["active"] == true }, 5*time.Second)
+	bn.b.say(map[string]any{"type": "state", "active": true, "muted": false})
+
+	// Give the answer time to reach the hub before the third party arrives.
+	waitFor(t, 3*time.Second, func() bool { return bn.h.HasBrowser("inprogress-room") })
+	time.Sleep(300 * time.Millisecond)
+
+	other := newFakeBrowser()
+	go bn.h.Serve("inprogress-room", "1111222233334444", other)
+	refused := other.await(t, "error", nil, 5*time.Second)
+	if refused["code"] != "room_full" {
+		t.Errorf("the third party got %v, want to be turned away", refused)
+	}
 }

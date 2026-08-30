@@ -128,6 +128,7 @@ let active = false, muted = false, callStart = 0;
 let txSeq = 0, txPackets = 0, txBytes = 0;
 let rxPackets = 0, rxBytes = 0, rxLost = 0, rxTs = 0, lastSeq = null;
 let queued = 0, underruns = 0, shed = 0, sawFirstPacket = false;
+let gapTs = new Set(); // decoder timestamps whose packet followed a loss
 let txStalled = 0;   // packets dropped because the socket was backed up
 let rtt = null;      // round trip through the server, null until measured
 let micTs = 0;
@@ -790,6 +791,31 @@ async function armRinger() {
   log('ringer: the overlay is asking for the click that lifts this');
 }
 
+// callSession tells the system that this is a telephone call rather than
+// something playing.
+//
+// It is the only say a page gets in which speaker a handset uses. There is no
+// API for the earpiece, and there is not going to be one: the routing belongs
+// to the operating system, which knows about the proximity sensor, the
+// headphones, the car and the watch, and a web page does not. What the Audio
+// Session API offers instead is the intent. "play-and-record" is what a call
+// is, and a system that is told so puts a phone held against an ear on the
+// earpiece, the way it does for every other call on the device.
+//
+// Safari has it from 17. Chrome does not yet, on any platform, which is why a
+// call in it comes out of the loudspeaker with nothing to be done about it
+// from here. It costs four lines to be ready for that to change.
+function callSession(onCall) {
+  const session = navigator.audioSession;
+  if (!session) return;
+  try {
+    session.type = onCall ? 'play-and-record' : 'auto';
+  } catch (e) {
+    // A browser that has the object but not this type is no worse off than
+    // one that has neither.
+  }
+}
+
 // ------------------------------------------------------------ the handheld --
 
 // isStandalone reports whether this is the installed app rather than a tab in
@@ -1180,6 +1206,7 @@ function resetDecoder() {
   rxTs = 0;
   lastSeq = null;
   sawFirstPacket = false;
+  gapTs.clear();
   if (playbackNode) playbackNode.port.postMessage('reset');
   // The resampler carries the tail of the previous stream in its history, and
   // a new one has nothing to do with it.
@@ -1268,8 +1295,9 @@ async function routeOutput() {
     playbackNode.connect(ctx.destination);
     log('output: no setSinkId in this browser, following the system default');
   }
-  // There is no web API for the earpiece and loudspeaker switch on a phone;
-  // setSinkId picks a device, and on mobile the system owns the routing.
+  // setSinkId picks between the devices the browser is willing to name, which
+  // on a handset does not include the earpiece: that switch belongs to the
+  // system. callSession above is the whole of what a page can say about it.
   await refreshOutputs();
 }
 
@@ -1424,9 +1452,10 @@ function onDecoded(frame) {
     err('decoder: copy failed ' + e.message);
     return;
   }
+  const gap = gapTs.delete(frame.timestamp);
   frame.close();
   rxLevel = level(pcm);
-  playbackNode.port.postMessage(pcm, [pcm.buffer]);
+  playbackNode.port.postMessage({ pcm, gap }, [pcm.buffer]);
 }
 
 function onAudioMessage(buf) {
@@ -1436,11 +1465,15 @@ function onAudioMessage(buf) {
   if (kind !== CODEC_TYPE.opus && kind !== CODEC_TYPE.pcmu && kind !== CODEC_TYPE.pcma) return;
   const seq = new DataView(buf).getUint32(1);
 
+  let gapped = false;
   if (lastSeq !== null) {
     const gap = (seq - lastSeq - 1) >>> 0;
     // A large value means reordering rather than loss; TCP rules that out, so
     // only count small forward gaps.
-    if (gap > 0 && gap < 1000) rxLost += gap;
+    if (gap > 0 && gap < 1000) {
+      rxLost += gap;
+      gapped = true;
+    }
   }
   lastSeq = seq;
 
@@ -1461,11 +1494,19 @@ function onAudioMessage(buf) {
     if (!playbackNode || !narrowband) return;
     const pcm = narrowband.decode(bytes.subarray(5));
     rxLevel = level(pcm);
-    playbackNode.port.postMessage(pcm, [pcm.buffer]);
+    playbackNode.port.postMessage({ pcm, gap: gapped }, [pcm.buffer]);
     return;
   }
 
   if (!decoder || decoder.state !== 'configured') return;
+  // The ramp that hides the seam has to go on the frame this packet decodes
+  // into, which arrives later and by another route; the timestamp is the only
+  // thing that ties the two together. A frame the decoder never emits would
+  // leave its timestamp here for good, so the set is not allowed to grow.
+  if (gapped) {
+    if (gapTs.size > 50) gapTs.clear();
+    gapTs.add(rxTs);
+  }
   decoder.decode(new EncodedAudioChunk({
     type: 'key', // every Opus packet stands alone
     timestamp: rxTs,
@@ -1724,6 +1765,9 @@ function wakeSocket() {
 // -------------------------------------------------------------- the dialer --
 
 async function startAudio() {
+  // Say what this is before asking for the microphone, because on a handset
+  // the answer decides which hole the sound comes out of.
+  callSession(true);
   log('mic: requesting access');
   stream = await navigator.mediaDevices.getUserMedia({
     audio: {
@@ -1789,6 +1833,7 @@ function stopAudio() {
     ctx = null;
   }
   releaseScreen();
+  callSession(false);
   txLevel = rxLevel = 0;
   muted = false;
   outputApi = null;
@@ -2451,6 +2496,10 @@ async function boot() {
     probe('WebCodecs AudioEncoder', typeof AudioEncoder !== 'undefined'),
     probe('WebCodecs AudioDecoder', typeof AudioDecoder !== 'undefined'),
   ];
+  // Not required for a call, so it is reported rather than demanded: without
+  // it a handset plays the call through its loudspeaker and there is nothing
+  // the page can do about that.
+  probe('audio session (earpiece routing)', !!navigator.audioSession);
   if (checks.includes(false)) {
     err('panic: this browser is missing what the call needs');
     if (!window.isSecureContext) {

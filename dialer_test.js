@@ -137,8 +137,13 @@ function makeEnv(href, opts) {
   };
 
   // Node has its own read-only navigator, so plain assignment is ignored.
+  const session = { type: 'auto', history: [] };
   const nav = {
     userAgent: 'stub',
+    audioSession: {
+      get type() { return session.type; },
+      set type(v) { session.type = v; session.history.push(v); },
+    },
     serviceWorker: {
       register: async () => registration,
       ready: Promise.resolve(registration),
@@ -166,7 +171,7 @@ function makeEnv(href, opts) {
     send(d) { sent.push(typeof d === 'string' ? JSON.parse(d) : d); }
     close() { this.readyState = 3; if (this.onclose) this.onclose({ code: 1000, reason: '' }); }
   };
-  return { sent, push };
+  return { sent, push, session };
 }
 
 // codecInUse reads back what the page decided to speak. app.js keeps that in a
@@ -202,11 +207,11 @@ function deliver(msg) {
 function load(href, opts) {
   const els = makeDom();
   makeAudio();
-  const { sent, push } = makeEnv(href, opts);
+  const { sent, push, session } = makeEnv(href, opts);
   for (const f of ['/telephony.js', '/app.js']) delete require.cache[require.resolve(WEB + f)];
   require(WEB + '/telephony.js');
   require(WEB + '/app.js');
-  return { els, sent, push };
+  return { els, sent, push, session };
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -586,6 +591,26 @@ async function dial(digits) {
   check('answering a ringing phone asks for nothing',
         !lastSentOf(answering.sent, 'ring'),
         JSON.stringify(answering.sent.map((m) => m && m.type)));
+
+  // ---- which speaker a handset uses ---------------------------------------
+  // The page gets one say in it, and only one: that this is a call rather than
+  // something playing. A system told so puts it on the earpiece.
+  const handset = load();
+  await sleep(120);
+  deliver(HELLO);
+  await sleep(60);
+  check('a call has not claimed the audio session before it starts',
+        handset.session.history.length === 0, JSON.stringify(handset.session.history));
+
+  await handset.els['call'].onclick();
+  await sleep(120);
+  check('picking up says this is a call, which is what routes it to the earpiece',
+        handset.session.type === 'play-and-record', handset.session.type);
+
+  handset.els['call'].onclick();
+  await sleep(120);
+  check('and hanging up gives the routing back to the system',
+        handset.session.type === 'auto', handset.session.type);
 
   // ---- whose call this is -------------------------------------------------
   // A call the server just handed out is this browser's own, and it is kept

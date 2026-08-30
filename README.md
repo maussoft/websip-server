@@ -286,6 +286,35 @@ than it needs, picking the quietest frame queued so the seam lands in a pause.
 The server queue is shallow for the same reason, and the browser drops rather
 than letting a backed up socket bank audio it will deliver late.
 
+Every one of those drops ends the same way: two pieces of audio that were never
+next to each other get played back to back, and the step between them is what a
+click is. The missing audio cannot be put back, but the seam can be left at zero
+and come back from zero, so the buffer ramps a couple of milliseconds either
+side of a shed, of a gap in the sequence numbers, and of the silence it falls
+into when it runs dry. Two milliseconds is a couple of cycles of the lowest
+pitch a voice reaches: short enough that none of the speech is audibly missing,
+long enough that the edge is.
+
+### Which speaker a handset uses
+
+A call in a browser comes out of the loudspeaker, and on a telephone held
+against an ear that is the wrong one. There is no API for the earpiece and
+there is not going to be one: the routing belongs to the operating system,
+which knows about the proximity sensor, the headphones, the car and the watch,
+and a web page knows none of that. `setSinkId` picks between devices the
+browser is willing to name, and on a handset the earpiece is not among them.
+
+What a page can say is what it is doing. The Audio Session API takes that:
+`navigator.audioSession.type = "play-and-record"` is a call rather than
+something playing, and a system told so routes it the way it routes every other
+call on the device, earpiece included. This sets it before asking for the
+microphone and gives it back on hanging up.
+
+Safari has it from 17. Chrome does not, on any platform, so a call there comes
+out of the loudspeaker and nothing in the page can change that. The boot log
+says which case you are in. It costs four lines to be ready for that to change,
+and there is no second approach to fall back on.
+
 ### About the output button
 
 `setSinkId` chooses an output *device*, and the button uses whichever form the
@@ -396,6 +425,22 @@ and every handset that had subscribed goes quiet. The page notices, at least:
 it compares the key it subscribed with against the one the server is offering
 and subscribes again when they differ, so a lost key costs a visit rather than
 being permanent.
+
+A notification is an invitation to a call, and it has to lead to one. The room
+is two seats, and while a telephone call is in one of them the other is the
+only way to answer it, so a handset arriving to find another browser already
+sitting there used to be turned away with "this call already has two parties":
+the notification led to a call that could not be taken. It now takes the seat,
+provided the browser holding it has not answered. Two phones on one line work
+exactly that way, both ringing and whichever is picked up getting the call, and
+the one that lost it is told why rather than watching its line go dead. A call
+that has been answered is a call in progress, and the room is then as full as
+it looks.
+
+The caller id is kept for that reason too. It goes out once, when the call
+starts ringing, and a handset that arrives in the middle of the ringing was not
+there to hear it; a telephone ringing with no idea who is calling is half a
+telephone.
 
 A call between two browsers is notified the same way. It needs it more, if
 anything: a telephone call at least arrives at a registration the server is
@@ -571,6 +616,7 @@ when it finds itself in a browser that will not carry them.
 
     go test ./...
     node telephony_test.js
+    node playback_test.js
     node dialer_test.js
     node worker_test.js
 
@@ -583,12 +629,25 @@ That is not a hypothetical; it is what caught the phone matching the ACK to a
 2xx by its branch, which is the one ACK that carries a new one.
 
 `node telephony_test.js` checks the browser's G.711 and the filters around it,
-which is the only real signal processing anywhere in this program.
+which is most of the real signal processing anywhere in this program.
+
+`node playback_test.js` runs the jitter buffer, which is the rest of it, in a
+few lines of stub that stand in for an AudioWorkletGlobalScope. What it
+measures is steps: a tone goes in, and nothing the buffer does to it may move
+the output further between two samples than the tone moves by itself. That one
+number covers all three of the places audio gets cut, because a shed frame, a
+buffer that ran dry and a packet that never arrived all leave the same edge
+behind. It also checks the opposite, that a stream with nothing wrong with it
+comes back out sample for sample, since ramps applied to an ordinary frame
+boundary would smooth a call into mush and every seam check would still pass.
+So would ramps that simply faded the audio away, which is why the level is
+measured alongside.
+
 `node dialer_test.js` runs the page itself against a stub browser, driving it
 through a call placed, a call received, a call refused, the keyboard, a line
 that arrives in the URL, and the notification toggle, down to what it does when
 the server turns out to have a different signing key than the one this browser
-subscribed with. Both need only node, no framework and no browser.
+subscribed with. All three need only node, no framework and no browser.
 
 `node worker_test.js` drives the service worker with no page in the picture at
 all, which is the only way to see what it does: the page does not know a push

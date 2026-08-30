@@ -238,6 +238,9 @@ type Peer struct {
 	// pushEndpoint is where this browser is notified, which the hub wants for
 	// one reason: to leave the caller out when it rings their own room.
 	pushEndpoint string
+	// info is the caller id this party last announced, kept so that somebody
+	// arriving in the middle of the ringing gets it too.
+	info infoMsg
 }
 
 // ID returns the peer's short identifier.
@@ -338,12 +341,19 @@ func (h *Hub) serve(roomID, token string, kind Kind, conn Conn) {
 		done:  make(chan struct{}),
 	}
 
-	other, stale, err := h.join(roomID, p)
+	other, stale, displaced, err := h.join(roomID, p)
 	if stale != nil {
 		// The same browser on a new connection. Drop the old one without
 		// telling the other party, because nobody actually left.
 		h.log.Info("reclaimed slot", "room", roomID, "peer", p.id, "replaced", stale.id)
 		_ = stale.conn.Close(ws.CloseGoingAway, "replaced by a new connection")
+	}
+	if displaced != nil {
+		// Another handset picked the call up. The reason travels in the close
+		// itself, so the page that lost it can say what happened rather than
+		// reporting a line that went dead for no reason.
+		h.log.Info("call taken over", "room", roomID, "peer", p.id, "from", displaced.id)
+		_ = displaced.conn.Close(ws.CloseGoingAway, "the call was picked up on another device")
 	}
 	if err != nil {
 		b, _ := json.Marshal(map[string]string{
@@ -387,6 +397,9 @@ func (h *Hub) serve(roomID, token string, kind Kind, conn Conn) {
 		if codec := other.currentCodec(); codec != "" {
 			p.sendControl(codecMsg{"peer-codec", codec})
 		}
+		if info, ok := other.currentInfo(); ok {
+			p.sendControl(info)
+		}
 	}
 
 	h.log.Info("joined", "room", roomID, "peer", p.id, "kind", kind.String(),
@@ -402,6 +415,13 @@ func (k Kind) String() string {
 		return "line"
 	}
 	return "browser"
+}
+
+// currentInfo is the caller id this party announced, if it announced one.
+func (p *Peer) currentInfo() (infoMsg, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.info, p.info.Type != ""
 }
 
 func (p *Peer) currentCodec() string {
@@ -575,6 +595,11 @@ func (h *Hub) handleControl(p *Peer, data []byte) {
 			other.sendControl(codecMsg{"peer-codec", msg.Codec})
 		}
 	case "info":
+		// Kept, because a party that joins later needs it too: a telephone
+		// ringing with no idea who is calling is half a telephone.
+		p.mu.Lock()
+		p.info = infoMsg{"peer-info", msg.Number, msg.Name}
+		p.mu.Unlock()
 		if other := h.other(p); other != nil {
 			other.sendControl(infoMsg{"peer-info", msg.Number, msg.Name})
 		}
@@ -691,7 +716,7 @@ func (h *Hub) HasBrowser(roomID string) bool {
 
 // join adds p to a room, creating it if needed. It returns the party already
 // there, and any earlier connection of p's own that it displaced.
-func (h *Hub) join(roomID string, p *Peer) (other, stale *Peer, err error) {
+func (h *Hub) join(roomID string, p *Peer) (other, stale, displaced *Peer, err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r := h.rooms[roomID]
@@ -699,10 +724,10 @@ func (h *Hub) join(roomID string, p *Peer) (other, stale *Peer, err error) {
 		// A telephone call cannot conjure a room into being: there would be
 		// nobody in it to ring.
 		if p.kind == Line {
-			return nil, nil, ErrRoomFull
+			return nil, nil, nil, ErrRoomFull
 		}
 		if h.cfg.MaxRooms > 0 && len(h.rooms) >= h.cfg.MaxRooms {
-			return nil, nil, ErrRoomFull
+			return nil, nil, nil, ErrRoomFull
 		}
 		r = &room{id: roomID}
 		h.rooms[roomID] = r
@@ -723,16 +748,37 @@ func (h *Hub) join(roomID string, p *Peer) (other, stale *Peer, err error) {
 	}
 
 	if len(r.peers) >= 2 {
-		return nil, nil, ErrRoomFull
+		// The room is two seats, and while a telephone call is in one of them
+		// the other is the only way to answer it. A browser arriving now is
+		// somebody picking the call up on a second handset, having been sent
+		// a notification about it, and the browser sitting there has not
+		// answered. Two phones on one line work exactly this way: they both
+		// ring, and whichever is picked up gets the call.
+		if p.kind == Browser {
+			displaced = unanswered(r)
+		}
+		if displaced == nil {
+			return nil, nil, nil, ErrRoomFull
+		}
+		for i, q := range r.peers {
+			if q == displaced {
+				displaced.room = nil // its teardown must not announce a departure
+				r.peers = append(r.peers[:i:i], r.peers[i+1:]...)
+				break
+			}
+		}
 	}
 	if len(r.peers) == 1 {
 		other = r.peers[0]
 	}
 	// Whoever finds the room empty holds the line. A party reclaiming its slot
-	// keeps whatever role it had, and a telephone call never holds it.
+	// keeps whatever role it had, one taking over a ringing call inherits it,
+	// and a telephone call never holds it.
 	switch {
 	case stale != nil:
 		p.first.Store(stale.first.Load())
+	case displaced != nil:
+		p.first.Store(displaced.first.Load())
 	case p.kind == Line:
 		p.first.Store(false)
 	default:
@@ -740,7 +786,35 @@ func (h *Hub) join(roomID string, p *Peer) (other, stale *Peer, err error) {
 	}
 	r.peers = append(r.peers, p)
 	p.room = r
-	return other, stale, nil
+	return other, stale, displaced, nil
+}
+
+// unanswered is the browser holding the seat beside a telephone call that is
+// still ringing, which is the one case where somebody arriving may take it.
+// A call that has been picked up is a call in progress, and the room is then
+// as full as it looks. The caller holds h.mu.
+func unanswered(r *room) *Peer {
+	if len(r.peers) != 2 {
+		return nil
+	}
+	var browser, line *Peer
+	for _, q := range r.peers {
+		switch q.kind {
+		case Browser:
+			browser = q
+		case Line:
+			line = q
+		}
+	}
+	if browser == nil || line == nil {
+		return nil
+	}
+	// The line is active from the moment it starts ringing; the browser only
+	// once somebody has answered on it.
+	if browser.active.Load() || !line.active.Load() {
+		return nil
+	}
+	return browser
 }
 
 // leave removes p and tells the other party, dropping the room once empty.
