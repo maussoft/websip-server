@@ -308,6 +308,66 @@ function stopTitleFlash() {
   document.title = 'websocket-audio-server';
 }
 
+// ------------------------------------------------------------- desktop app --
+
+// The desktop client shows this page in a system webview and usually keeps its
+// window hidden in the tray, where a flashing title has nobody to flash at, so
+// it gets told instead. Wails' IPC is the webview's own postMessage bridge,
+// which is a platform API rather than anything this page was served with, and
+// that is the only reason it is reachable from this origin at all; 'EE' is its
+// emit-an-event opcode. A browser has neither bridge and all of this folds
+// down to nothing.
+const desktopSend = (() => {
+  const chromeWebview = window.chrome && window.chrome.webview;
+  if (chromeWebview && chromeWebview.postMessage) {
+    return (m) => chromeWebview.postMessage(m);
+  }
+  const webkitHandler = window.webkit && window.webkit.messageHandlers &&
+    window.webkit.messageHandlers.external;
+  if (webkitHandler) return (m) => webkitHandler.postMessage(m);
+  return null;
+})();
+
+let desktopRing = '';
+let desktopTimer = null;
+
+// The caller id has to travel with the event, because the client cannot read it
+// out of this page and a notice saying only that something is ringing is not
+// worth putting on screen. A telephone call arrives as an active peer one frame
+// before its caller id does, the server sending 'state' and then 'info', so
+// this waits a moment for the name to catch up rather than announcing nobody.
+function updateDesktopRing() {
+  if (!desktopSend) return;
+  if (desktopTimer) clearTimeout(desktopTimer);
+  desktopTimer = setTimeout(sendDesktopRing, 120);
+}
+
+function sendDesktopRing() {
+  desktopTimer = null;
+
+  const ringing = state === 'idle' && peerActive;
+  // The label is part of the key, so a caller id that still lands late corrects
+  // a notice that has already gone out rather than being swallowed.
+  const key = ringing ? peerLabel() : '';
+  if (key === desktopRing) return;
+  desktopRing = key;
+
+  try {
+    desktopSend('EE' + JSON.stringify({
+      name: 'phone:ring',
+      data: [{
+        ringing,
+        label: ringing ? peerLabel() : '',
+        name: ringing ? callerName : '',
+        number: ringing ? callerNumber : '',
+      }],
+    }));
+  } catch (e) {
+    // A webview that will not take the message is not worth breaking the page
+    // over: the page in front of the user still works perfectly well without.
+  }
+}
+
 // armRinger tries, at load, to win the right to make a sound, so a call that
 // arrives later can ring on its own.
 //
@@ -564,6 +624,7 @@ function render() {
   if (!live) $('devices').hidden = true;
 
   updateRinging();
+  updateDesktopRing();
 }
 
 function setState(s) {
