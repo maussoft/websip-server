@@ -20,14 +20,11 @@ Microphones and WebCodecs are only available in a secure context. `localhost`
 counts; a hostname that happens to resolve to 127.0.0.1 does not, so testing on
 a real hostname needs https:
 
-    deploy/certs.sh webmail.103mail.com
-    go run . -addr :8443 \
-        -cert deploy/certs/webmail.103mail.com.crt \
-        -key deploy/certs/webmail.103mail.com.key
+    go run . -addr :8443 -tls -tls-hosts webmail.103mail.com
 
-Import `deploy/certs/local-ca.crt` once and the browser stops warning. There is
-also `-tls`, which generates a throwaway certificate at startup for a quick
-test you are willing to click through.
+`-tls` generates a throwaway certificate at startup and prints its SHA-256, for
+a test you are willing to click the warning through. With a certificate of your
+own, point `-cert` and `-key` at it instead and there is no warning to click.
 
 Useful flags: `-addr`, `-bitrate`, `-frame-ms`, `-max-accounts` (10),
 `-max-phones` (1024), and `-dev` to serve the web assets from disk instead of
