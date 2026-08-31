@@ -2,9 +2,9 @@
 // tell. Everything here exists only so app.js reaches its own logic.
 const fs = require('fs');
 const WEB = require('path').join(__dirname, 'web');
+const html = fs.readFileSync(WEB + '/index.html', 'utf8');
 
 function makeDom() {
-  const html = fs.readFileSync(WEB + '/index.html', 'utf8');
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
   const els = {};
   const mk = (id) => {
@@ -126,7 +126,12 @@ function makeEnv(opts) {
     setItem: (k, v) => ls[k] = String(v),
     removeItem: k => delete ls[k],
   };
-  global.location = { protocol: 'https:', host: 'x.test', href: 'https://x.test/' };
+  // The log only exists with debug=1, and the tests read the log.
+  const search = (opts && opts.search !== undefined) ? opts.search : '?debug=1';
+  global.location = {
+    protocol: 'https:', host: 'x.test', search,
+    href: 'https://x.test/' + search,
+  };
   const track = {
     label: 'stub mic', enabled: true,
     getSettings: () => ({ sampleRate: 48000, channelCount: 1 }), stop() {},
@@ -217,7 +222,7 @@ function makeEnv(opts) {
 // scope of its own, so it is read the way a person would: off the console it
 // prints, which is the page's own account of what it is doing.
 function codecInUse(els) {
-  for (const line of [...els['log'].children].reverse()) {
+  for (const line of [...els['debug'].children].reverse()) {
     const m = /codec: (opus|g\.711 (a|mu)-law)/.exec(line.textContent);
     if (m) return m[1] === 'opus' ? 'opus' : m[2] === 'a' ? 'pcma' : 'pcmu';
   }
@@ -225,7 +230,7 @@ function codecInUse(els) {
 }
 
 function logged(els, text) {
-  return [...els['log'].children].some((line) => line.textContent.includes(text));
+  return [...els['debug'].children].some((line) => line.textContent.includes(text));
 }
 
 // press types a key at the page. tag is what has focus, because a button
@@ -321,8 +326,6 @@ function check(name, ok, detail) {
   els['account-empty'].onclick();
   check('the editor opens on what is stored', els['editor'].hidden === false &&
         els['config'].value === '', JSON.stringify(els['config'].value));
-  check('and the sip log says it is waiting for something to happen',
-        els['siplog'].textContent.includes('nothing yet'), els['siplog'].textContent.slice(0, 30));
 
   els['config'].value = DESK;
   els['config-save'].onclick();
@@ -377,22 +380,25 @@ function check(name, ok, detail) {
     { seq: 1, at: Date.now(), account: 'Front desk', dir: 'tx', text: 'REGISTER sip:pbx.test SIP/2.0' },
     { seq: 2, at: Date.now(), account: 'Front desk', dir: 'rx', text: 'SIP/2.0 200 OK' },
   ] });
+  await sleep(20);
+  check('every sip message goes in the one log, tagged with the account it is from',
+        logged(els, 'sip \u2192 Front desk') && logged(els, 'REGISTER sip:pbx.test') &&
+        logged(els, 'sip \u2190 Front desk') && logged(els, '200 OK'),
+        'both directions');
+  check('in the order they happened, alongside everything else',
+        [...els['debug'].children].map((l) => l.textContent).join('|')
+          .indexOf('REGISTER sip:pbx.test') <
+        [...els['debug'].children].map((l) => l.textContent).join('|').indexOf('200 OK'),
+        'ordered');
+
   els['account-list'].children[0].onclick();
   await sleep(20);
-  check('tapping an account opens its line and its log',
+  check('tapping an account opens the line it was read from',
         els['editor'].hidden === false && els['config'].value === DESK,
         JSON.stringify(els['config'].value));
-  check('and the messages are there to read',
-        els['siplog'].textContent.includes('REGISTER sip:pbx.test') &&
-        els['siplog'].textContent.includes('200 OK'),
-        els['siplog'].children.length + ' entries');
-  check('the log is pointed at the account that was tapped',
-        els['siplog-title'].textContent === 'sip log: Front desk' &&
-        els['siplog-all'].hidden === false, els['siplog-title'].textContent);
-  els['siplog-all'].onclick();
-  check('and there is a way back to all of them',
-        els['siplog-title'].textContent === 'sip log' && els['siplog-all'].hidden === true,
-        els['siplog-title'].textContent);
+  check('and there is no log window anywhere on the page',
+        !html.includes('id="siplog"') && !html.includes('class="console"'),
+        'no panes');
   els['editor-x'].onclick();
 
   // ---- placing a call -----------------------------------------------------
@@ -573,8 +579,7 @@ function check(name, ok, detail) {
         notify.push.told.some((m) => m.type === 'push-phone' && m.phone === id),
         JSON.stringify(notify.push.told));
   check('the accounts screen is the accounts and nothing else',
-        !fs.readFileSync(WEB + '/index.html', 'utf8').includes('id="push-test"') &&
-        !fs.readFileSync(WEB + '/index.html', 'utf8').includes('id="push-state"'),
+        !html.includes('id="push-test"') && !html.includes('id="push-state"'),
         'no notifications section');
 
   // ---- the permission has not been asked for yet --------------------------
@@ -688,6 +693,35 @@ function check(name, ok, detail) {
         String(cold.els['account-list'].children.length));
   check('and the ringer says it is still waiting for the click it needs',
         logged(cold.els, 'will not let an untouched page make a sound'), 'said so');
+
+  // ---- without the flag there is no log on the page -----------------------
+  // The ordinary case has nothing to read here: what a person needs is on the
+  // accounts screen, which says what each line is doing and why.
+  const quiet = load({ search: '' });
+  await sleep(120);
+  deliver(HELLO);
+  deliver({ type: 'sip', lines: [
+    { seq: 1, at: Date.now(), account: 'Front desk', dir: 'tx', text: 'REGISTER sip:pbx.test SIP/2.0' },
+  ] });
+  await sleep(40);
+  check('without debug=1 the page keeps no log at all',
+        quiet.els['debug'].children.length === 0 && quiet.els['debug'].hidden === true,
+        String(quiet.els['debug'].children.length));
+
+  deliver({ type: 'accounts', list: [
+    account('0', 'Front desk', 'failed', { detail: '403 Forbidden' }),
+  ] });
+  await sleep(20);
+  check('and a refused account still says so, which is what the log was for',
+        quiet.els['account-list'].children[0].textContent.includes('403 Forbidden') &&
+        quiet.els['line-error-text'].textContent.includes('403 Forbidden'),
+        quiet.els['line-error-text'].textContent);
+
+  // And with the flag it is on the background rather than in a window.
+  check('with the flag it is the document background it writes to',
+        els['debug'].id === 'debug' && els['debug'].hidden === false &&
+        els['debug'].children.length > 0,
+        String(els['debug'].children.length) + ' lines');
 
   // ---- a server that lost its key -----------------------------------------
   const rekeyed = load({ subscribed: true });

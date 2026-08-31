@@ -248,33 +248,20 @@ sound, which is what the one button at the bottom of it is for. Ignoring it
 costs ringing and nothing else: the accounts register behind it either way, and
 they are on the screen before anybody touches it.
 
-Tapping an account opens the configuration with the caret on that line, and the
-SIP log below it, pointed at that account. One log for all of them rather than
-one each, because what a person opens this for is nearly always a question
-about order: the registration that failed just as the call came in, the account
-that took the call the other one was expected to. Every message either way is
-in it, in full, and the last three hundred lines are kept for a page that was
-not open when they happened. A wrong password is the commonest thing to get
-wrong here, and the log is where the registrar says so in its own words rather
-than in a tooltip on a small badge.
+Tapping an account opens the configuration with the caret on that line. A
+wrong password is the commonest thing to get wrong here, and the row itself is
+where the registrar's own words go: the state and, under it, the reason.
 
 ### The dialer
 
 All of it is on the page at once: the level meters for both directions, the
-figures, the line to call from, the number, the keypad, the log, and the keys.
-The green key places the call and answers one; it turns into a red key that
-hangs up. Beside it are mute and an output picker. A timer runs while the call
+figures, the line to call from, the number, the keypad, and the keys. The green
+key places the call and answers one; it turns into a red key that hangs up. Beside it are mute and an output picker. A timer runs while the call
 is up, and the status line along the foot says where the call stands.
 
 With more than one account there is a picker above the number saying which line
 the call goes out on. With one it says the same thing and cannot be changed,
 which is still worth reading.
-
-The console pane under the header keeps the boot log: feature probes, the codec
-configuration, the audio graph, every call event, and a traffic line every five
-seconds. It scrolls, and it stops following the tail once you scroll back, so
-you can read what happened while the call continues. It takes whatever room the
-rest of the dialer leaves over, down to nothing on a screen that has none.
 
 Building the audio graph inside the click that dials or answers is also what
 keeps the autoplay policy out of the way. A page that already holds a
@@ -312,6 +299,26 @@ alongside it, because it needs no permission at all and a tab that is not on
 screen may not be heard even when the page is allowed to ring. None of this
 reaches a page that is not open at all, which is what the notifications below
 are for.
+
+### The log
+
+There is no log on the page. What a person needs in the ordinary case is on the
+accounts screen, which says what every line is doing and why, and a console
+pane that is only ever read once a year is a console pane in the way for the
+rest of it.
+
+Add `?debug=1` to the URL and it appears, on the document background behind the
+phone, which on a desktop is where all the free room is. It is one log and it
+has everything in it: the feature probes, the codec configuration, the audio
+graph, every call event, a traffic line every five seconds, and every SIP
+message every account sent and received, in full, tagged with the account it
+belongs to.
+
+One log rather than one per account and rather than a pane of its own, because
+what this gets read for is nearly always a question about order: the
+registration that failed just as the call came in, the account that took the
+call the other one was expected to. An order only exists if it is all in one
+place.
 
 ### The three figures
 
@@ -453,9 +460,10 @@ off the hook.
 The warning on the dialer is also a button, and tapping it sends a test
 notification. That is the first thing to reach for when a telephone is silent:
 it goes all the way out to the push service, waits for the answer, and puts
-that answer in the log, because a refused signature, a subscription the browser
-has dropped and nothing subscribed at all read very differently from each other
-and none of them can be told apart by waiting for somebody to call. It shows
+that answer in the log at `?debug=1`, because a refused signature, a
+subscription the browser has dropped and nothing subscribed at all read very
+differently from each other and none of them can be told apart by waiting for
+somebody to call. It shows
 its notification whatever is on screen at the time, because whether one appears
 at all is the question being asked. The server logs the same thing, so
 `journalctl -u websocket-audio-server` says it too.
@@ -592,8 +600,8 @@ subscribed with. All of them need only node, no framework and no browser.
 Two of its cases are there because the bug was real. One gives the page a
 suspended AudioContext whose `resume()` never settles, which is what a browser
 actually hands an untouched page: anything awaiting that is waiting for a
-click, and for a while the socket was. The other is the accounts screen having
-nothing on it but accounts.
+click, and for a while the socket was. The other is the log, which must not be
+on the page without `?debug=1` and must have everything in it with the flag.
 
 `node worker_test.js` drives the service worker with no page in the picture at
 all, which is the only way to see what it does: the page does not know a push

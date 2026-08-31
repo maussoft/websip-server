@@ -57,6 +57,7 @@
     box-shadow: 0 24px 60px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.04);
     padding: 20px;
     position: relative;
+    z-index: 1;
   }
 
   .head { display: flex; align-items: center; gap: 8px; flex: none; }
@@ -127,33 +128,36 @@
   .notice b { display: block; color: var(--red); font-weight: 600; }
   .notice span { color: var(--dim); }
 
-  .console {
-    margin-top: 12px;
-    /* Whatever the rest of the dialer leaves over, down to nothing at all on
-       a screen with nothing to spare. A flex child will not shrink below its
-       own content until min-height says it may, which is what lets this
-       scroll rather than grow. */
-    flex: 1 1 0;
-    min-height: 0;
-    height: 132px;
+  /* Whatever the rest of the dialer leaves over, so the keys sit at the foot
+     of the phone rather than bunching at the top of it. */
+  .spacer { flex: 1 1 0; min-height: 0; }
+
+  /* The log, on the background rather than in a window of its own. It sits
+     behind the phone and takes the whole viewport, which on a desktop is where
+     all the free room is. */
+  .debug {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
     overflow-y: auto;
-    overflow-x: hidden;
-    background: #080a0d;
-    border: 1px solid var(--edge);
-    border-radius: 10px;
-    padding: 8px 10px;
-    font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: #b6c0cc;
+    overscroll-behavior: contain;
+    padding: 10px 14px;
+    font: 10.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #566270;
     white-space: pre-wrap;
     word-break: break-word;
     scrollbar-width: thin;
     scrollbar-color: #2c353f transparent;
   }
-  .console::-webkit-scrollbar { width: 8px; }
-  .console::-webkit-scrollbar-thumb { background: #2c353f; border-radius: 4px; }
-  .t { color: #5d6773; }
-  .err { color: #ff6b6b; }
-  .ok { color: #6fd08c; }
+  .debug::-webkit-scrollbar { width: 8px; }
+  .debug::-webkit-scrollbar-thumb { background: #2c353f; border-radius: 4px; }
+  .t { color: #3c4652; }
+  .err { color: #b3595c; }
+  .ok { color: #4d8560; }
+  /* A SIP message is many lines and wants to read as one block. */
+  .msg { display: block; margin: 3px 0 5px; color: #6d7d8f; }
+  .msg.tx { color: #5b7fa6; }
+  .msg.rx { color: #5e8a68; }
 
   .meters { margin-top: 12px; display: grid; gap: 6px; flex: none; }
   .meter { display: flex; align-items: center; gap: 8px; }
@@ -535,62 +539,6 @@
   }
   #config:focus { outline: none; border-color: #3a5a7d; }
 
-  .log-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 14px 0 5px;
-    padding-top: 12px;
-    border-top: 1px solid var(--edge);
-    font-size: 10px;
-    letter-spacing: .16em;
-    text-transform: uppercase;
-    color: var(--dim);
-    flex: none;
-  }
-  .log-head span { flex: 1; }
-  .log-head button {
-    border: 1px solid var(--edge);
-    background: #1b212a;
-    color: var(--dim);
-    border-radius: 999px;
-    padding: 2px 9px;
-    font: inherit;
-    font-size: 9px;
-    letter-spacing: .1em;
-    text-transform: uppercase;
-    cursor: pointer;
-  }
-  .log-head button:hover { background: #262f3a; color: var(--text); }
-
-  .siplog {
-    height: 200px;
-    overflow-y: auto;
-    background: #080a0d;
-    border: 1px solid var(--edge);
-    border-radius: 10px;
-    padding: 8px 10px;
-    font: 10.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: #b6c0cc;
-    scrollbar-width: thin;
-    scrollbar-color: #2c353f transparent;
-    flex: none;
-  }
-  .siplog::-webkit-scrollbar { width: 8px; }
-  .siplog::-webkit-scrollbar-thumb { background: #2c353f; border-radius: 4px; }
-  .siplog .entry { margin-bottom: 7px; }
-  .siplog .who {
-    display: block;
-    color: #5d6773;
-    font-size: 9.5px;
-    letter-spacing: .06em;
-  }
-  .siplog .body { white-space: pre-wrap; word-break: break-word; }
-  .siplog .tx .body { color: #8fc2ff; }
-  .siplog .rx .body { color: #a8d8b0; }
-  .siplog .ev .body { color: #d7c48a; }
-  .siplog .none { color: var(--dim); }
-
   button { touch-action: manipulation; user-select: none; -webkit-user-select: none; }
   [hidden] { display: none !important; }
 
@@ -600,7 +548,6 @@
     .meters, .figures, .dialpad { margin-top: 8px; }
     .keys, .status { margin-top: 10px; }
     .pad button { padding: 8px 0; }
-    .siplog { height: 140px; }
   }
 
   /* On a handheld, and in an installed app, the dialer is the whole screen
@@ -647,6 +594,11 @@
   }
 </style>
 
+<!-- With ?debug=1 the log goes here: on the document background, behind the
+     phone, where there is room for it. Without the flag there is no log on the
+     page at all, and the accounts still say what state they are in and why. -->
+<div class="debug" id="debug" hidden></div>
+
 <main class="phone" id="phone">
   <div class="head">
     <div class="brand">telephone</div>
@@ -667,7 +619,7 @@
     <span>tap here to look at the account</span>
   </button>
 
-  <div class="console" id="log"></div>
+  <div class="spacer"></div>
 
   <div class="meters">
     <div class="meter"><span>you</span><div class="bar"><i id="tx-level"></i></div></div>
@@ -771,11 +723,6 @@
       <button class="btn" id="config-cancel">cancel</button>
       <button class="btn go" id="config-save">save</button>
     </div>
-    <div class="log-head">
-      <span id="siplog-title">sip log</span>
-      <button id="siplog-all" hidden>show every line</button>
-    </div>
-    <div class="siplog" id="siplog"></div>
   </div>
 </div>
 

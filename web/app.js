@@ -7,8 +7,15 @@
 
 const BOOT = performance.now();
 const $ = (id) => document.getElementById(id);
-const logEl = $('log');
+const logEl = $('debug');
 const sinkEl = $('sink');
+
+// DEBUG puts the log on the page. Without it there is nothing to read here and
+// nothing kept: what a person needs in the ordinary case is on the accounts
+// screen, which says what each line is doing and why. This is for the case
+// where that is not enough, and then what is wanted is everything, including
+// every SIP message either way.
+const DEBUG = new URLSearchParams(location.search).get('debug') === '1';
 
 function randomHex(chars) {
   const bytes = new Uint8Array(chars / 2);
@@ -46,9 +53,10 @@ function stamp() {
 
 // Long calls print thousands of lines, and a log nobody will scroll back that
 // far into is not worth the memory.
-const LOG_LINES = 400;
+const LOG_LINES = 600;
 
-function log(msg, cls) {
+function log(msg, cls, block) {
+  if (!DEBUG) return;
   // Follow the tail only when the reader is already there, so scrolling back
   // through the log is not yanked away on the next line.
   const atTail = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 24;
@@ -61,6 +69,14 @@ function log(msg, cls) {
   if (cls) text.className = cls;
   text.textContent = msg;
   line.append(time, text);
+  // A SIP message is many lines and wants to read as one block under its own
+  // heading rather than being folded into it.
+  if (block) {
+    const body = document.createElement('span');
+    body.className = 'msg ' + (cls === 'tx' || cls === 'rx' ? cls : '');
+    body.textContent = block;
+    line.append(body);
+  }
   logEl.append(line);
   while (logEl.childElementCount > LOG_LINES) logEl.removeChild(logEl.firstChild);
   if (atTail) logEl.scrollTop = logEl.scrollHeight;
@@ -1939,60 +1955,20 @@ function sendAccounts() {
 
 // ------------------------------------------------------------- the sip log --
 
-// Every SIP message every account sent and received, in the order it happened.
-// One log rather than one each: what a person opens this for is nearly always
-// a question about order.
-const SIP_LINES = 400;
-let sipLines = [];
-let sipFilter = '';   // an account's name, or empty for all of them
-
+// Every SIP message every account sent and received goes into the same log as
+// everything else, in the order it happened, tagged with the account it
+// belongs to. One log rather than one each, and one log rather than a pane of
+// its own: what a person reads this for is nearly always a question about
+// order, and an order only exists if it is all in one place.
 function addSipLines(lines) {
-  if (!lines.length) return;
-  sipLines = sipLines.concat(lines);
-  if (sipLines.length > SIP_LINES) sipLines = sipLines.slice(-SIP_LINES);
-  if (!$('editor').hidden) renderSipLog();
-}
-
-function renderSipLog() {
-  const box = $('siplog');
-  const atTail = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
-  box.textContent = '';
-
-  const shown = sipFilter ? sipLines.filter((l) => l.account === sipFilter) : sipLines;
-  $('siplog-all').hidden = !sipFilter;
-  $('siplog-title').textContent = sipFilter ? 'sip log: ' + sipFilter : 'sip log';
-
-  if (!shown.length) {
-    const none = document.createElement('div');
-    none.className = 'none';
-    none.textContent = sipLines.length
-      ? 'nothing from this account yet'
-      : 'nothing yet. Saving an account starts it registering, and every ' +
-        'message either way lands here.';
-    box.append(none);
-    return;
+  for (const line of lines) {
+    const arrow = line.dir === 'tx' ? '\u2192' : line.dir === 'rx' ? '\u2190' : '\u2022';
+    if (!line.dir) {
+      log('sip ' + arrow + ' ' + line.account + ': ' + line.text);
+      continue;
+    }
+    log('sip ' + arrow + ' ' + line.account, line.dir, line.text);
   }
-  for (const line of shown) {
-    const entry = document.createElement('div');
-    entry.className = 'entry ' + (line.dir || 'ev');
-    const who = document.createElement('span');
-    who.className = 'who';
-    const arrow = line.dir === 'tx' ? '→' : line.dir === 'rx' ? '←' : '•';
-    who.textContent = clock(line.at) + ' ' + arrow + ' ' + line.account;
-    const body = document.createElement('span');
-    body.className = 'body';
-    body.textContent = line.text;
-    entry.append(who, body);
-    box.append(entry);
-  }
-  if (atTail) box.scrollTop = box.scrollHeight;
-}
-
-function clock(ms) {
-  const d = new Date(ms || Date.now());
-  return String(d.getHours()).padStart(2, '0') + ':' +
-    String(d.getMinutes()).padStart(2, '0') + ':' +
-    String(d.getSeconds()).padStart(2, '0');
 }
 
 // ------------------------------------------------------------ the screens ---
@@ -2015,14 +1991,11 @@ function closeGate() {
   });
 }
 
-// openEditor shows the accounts as they were typed, and everything they have
-// said to the servers they are registered with. An account passed in points
-// the log at that one and puts the caret on its line.
+// openEditor shows the accounts as they were typed. An account passed in puts
+// the caret on its line.
 function openEditor(account) {
   const box = $('config');
   box.value = configText;
-  sipFilter = account && account.name ? account.name : '';
-  renderSipLog();
   $('editor').hidden = false;
   if (!account) return;
   // Put the caret on the line that was tapped, so editing it is one gesture
@@ -2161,7 +2134,6 @@ function wireControls() {
   $('editor-x').onclick = closeEditor;
   $('config-cancel').onclick = closeEditor;
   $('config-save').onclick = applyConfig;
-  $('siplog-all').onclick = () => { sipFilter = ''; renderSipLog(); };
 
   $('account-pick').onchange = () => { dialFrom = $('account-pick').value; };
 
@@ -2230,6 +2202,9 @@ function wireControls() {
 }
 
 async function boot() {
+  // Said here rather than left to the markup, so the one place that decides
+  // whether there is a log is the one place that knows.
+  logEl.hidden = !DEBUG;
   wireControls();
   buildPad();
   startTimer();
@@ -2247,6 +2222,7 @@ async function boot() {
     .catch(() => log('build: this server does not say which one it is'));
 
   log('telephone: sip accounts, one call, no codecs on the server');
+  log('debug: this log is on because the url says debug=1');
 
   const checks = [
     probe('secure context', window.isSecureContext),
