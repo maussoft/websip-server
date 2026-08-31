@@ -9,8 +9,8 @@ const fs = require('fs');
 const WEB = require('path').join(__dirname, 'web');
 
 const ORIGIN = 'https://ws.test';
-const ROOM = 'abcd-efgh-jkmn';
-const CALL = ORIGIN + '/c/' + ROOM;
+const PHONE = '0123456789abcdef0123456789abcdef';
+const PAGE = ORIGIN + '/';
 const VAPID = 'BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8';
 
 // windowClient is a page as the worker sees one: an address, whether anybody
@@ -68,6 +68,7 @@ function boot() {
       return {
         async match(key) { return w.store.has(key) ? new Response(w.store.get(key)) : undefined; },
         async put(key, res) { w.store.set(key, await res.text()); },
+        async delete(key) { return w.store.delete(key); },
       };
     },
   };
@@ -93,7 +94,9 @@ async function fire(w, type, event) {
 }
 
 const pushEvent = (call) => ({ data: { json: () => call } });
-const INCOMING = { room: ROOM, name: 'Test Caller', number: '0612345678', url: '/c/' + ROOM };
+const INCOMING = {
+  phone: PHONE, name: 'Test Caller', number: '0612345678', to: 'Front desk', url: '/',
+};
 
 let failures = 0;
 function check(name, ok, detail) {
@@ -107,11 +110,16 @@ function check(name, ok, detail) {
   await fire(w, 'push', pushEvent(INCOMING));
   check('a call with no page open puts up a notification', w.shown.length === 1,
         String(w.shown.length));
-  check('and the caller id is on it, because "something is ringing" is not worth a screen',
-        w.shown[0] && w.shown[0].body === 'Test Caller (0612345678)',
-        w.shown[0] && w.shown[0].body);
-  check('and tapping it will lead back to the call',
-        w.shown[0] && w.shown[0].data.url === CALL, w.shown[0] && w.shown[0].data.url);
+  check('and it says what it is', w.shown[0] && w.shown[0].title === 'Incoming phone call',
+        w.shown[0] && w.shown[0].title);
+  check('and who it is from, because "something is ringing" is not worth a screen',
+        w.shown[0] && w.shown[0].body.split('\n')[0] === 'from: Test Caller (0612345678)',
+        w.shown[0] && JSON.stringify(w.shown[0].body));
+  check('and which line it came in on, which is the other half of the decision',
+        w.shown[0] && w.shown[0].body.split('\n')[1] === 'to: Front desk',
+        w.shown[0] && JSON.stringify(w.shown[0].body));
+  check('and tapping it will lead back to the telephone',
+        w.shown[0] && w.shown[0].data.url === PAGE, w.shown[0] && w.shown[0].data.url);
 
   // ---- the page is open ---------------------------------------------------
   // Whatever the page looks like from out here, the notification goes up. Two
@@ -119,7 +127,7 @@ function check(name, ok, detail) {
   // the direction that loses the call, and a notice for a call already on
   // screen costs a glance where the other way costs the call.
   w = boot();
-  const backgrounded = windowClient(CALL, { focused: false, visibility: 'visible' });
+  const backgrounded = windowClient(PAGE, { focused: false, visibility: 'visible' });
   w.clients = [backgrounded];
   await fire(w, 'push', pushEvent(INCOMING));
   check('a page in the background is notified even when it calls itself visible',
@@ -130,7 +138,7 @@ function check(name, ok, detail) {
         JSON.stringify(backgrounded.messages[0]));
 
   w = boot();
-  const watching = windowClient(CALL, { focused: true, visibility: 'visible' });
+  const watching = windowClient(PAGE, { focused: true, visibility: 'visible' });
   w.clients = [watching];
   await fire(w, 'push', pushEvent(INCOMING));
   check('and so is a page that looks like somebody is watching it',
@@ -149,20 +157,20 @@ function check(name, ok, detail) {
   check('a call that stopped ringing takes its notification down with it',
         hushed.length === 1 && hushed[0] === 'incoming-call', JSON.stringify(hushed));
 
-  // ---- looking at a different call ----------------------------------------
+  // ---- a page somewhere else on the site ----------------------------------
   w = boot();
-  w.clients = [windowClient(ORIGIN + '/c/zzzz-yyyy-xxxx', { focused: true, visibility: 'visible' })];
+  w.clients = [windowClient(ORIGIN + '/somewhere/else', { focused: true, visibility: 'visible' })];
   await fire(w, 'push', pushEvent(INCOMING));
-  check('a page on another call is told nothing about this one',
+  check('a page that is not the telephone is told nothing about the call',
         w.shown.length === 1 && w.clients[0].messages.length === 0,
         String(w.clients[0].messages.length));
 
-  // ---- the same call, wearing a query string ------------------------------
+  // ---- the same page, wearing a query string ------------------------------
   w = boot();
-  const withQuery = windowClient(CALL + '?keep=1#x', { focused: true, visibility: 'visible' });
+  const withQuery = windowClient(PAGE + '?keep=1#x', { focused: true, visibility: 'visible' });
   w.clients = [withQuery];
   await fire(w, 'push', pushEvent(INCOMING));
-  check('what trails off the end of the url does not make it another call',
+  check('what trails off the end of the url does not make it another page',
         withQuery.messages.length === 1, String(withQuery.messages.length));
 
   // ---- the browser refuses to say -----------------------------------------
@@ -176,18 +184,18 @@ function check(name, ok, detail) {
   w = boot();
   await fire(w, 'push', { data: { json() { throw new Error('not json'); } } });
   check('a push that cannot be read is still a reason to look',
-        w.shown.length === 1 && w.shown[0].body === 'someone',
+        w.shown.length === 1 && w.shown[0].body === 'from: someone',
         w.shown[0] && w.shown[0].body);
 
-  // ---- the test from the settings screen ----------------------------------
-  // It has to appear even with the settings screen in front of you: somebody
-  // is standing there to find out whether a notification shows up at all, and
+  // ---- the test from the opening screen -----------------------------------
+  // It has to appear even with that screen in front of you: somebody is
+  // standing there to find out whether a notification shows up at all, and
   // "you can already see the page" is the one answer that tells them nothing.
   w = boot();
-  const settings = windowClient(CALL, { focused: true, visibility: 'visible' });
+  const settings = windowClient(PAGE, { focused: true, visibility: 'visible' });
   w.clients = [settings];
-  await fire(w, 'push', pushEvent({ room: ROOM, url: '/c/' + ROOM, test: true }));
-  check('the test notification shows with the settings screen in front of you',
+  await fire(w, 'push', pushEvent({ phone: PHONE, url: '/', test: true }));
+  check('the test notification shows with the opening screen in front of you',
         w.shown.length === 1, String(w.shown.length));
   check('and says what it is rather than announcing a call that is not coming',
         w.shown[0] && w.shown[0].title === 'Notifications are working',
@@ -198,11 +206,11 @@ function check(name, ok, detail) {
 
   // ---- tapping it ---------------------------------------------------------
   w = boot();
-  const open = windowClient(CALL);
+  const open = windowClient(PAGE);
   w.clients = [open];
   let closed = false;
   await fire(w, 'notificationclick', {
-    notification: { data: { url: CALL }, close() { closed = true; } },
+    notification: { data: { url: PAGE }, close() { closed = true; } },
   });
   check('tapping the notification brings the page that is already open forward',
         open.gotFocus && w.opened.length === 0, String(open.gotFocus));
@@ -210,32 +218,32 @@ function check(name, ok, detail) {
 
   w = boot();
   await fire(w, 'notificationclick', {
-    notification: { data: { url: CALL }, close() {} },
+    notification: { data: { url: PAGE }, close() {} },
   });
-  check('with nothing open it opens the call itself',
-        w.opened.length === 1 && w.opened[0] === CALL, w.opened[0]);
+  check('with nothing open it opens the telephone itself',
+        w.opened.length === 1 && w.opened[0] === PAGE, w.opened[0]);
 
   // ---- the browser replacing a subscription behind everyone's back --------
   w = boot();
-  await fire(w, 'message', { data: { type: 'push-room', room: ROOM } });
+  await fire(w, 'message', { data: { type: 'push-phone', phone: PHONE } });
   await fire(w, 'pushsubscriptionchange', { oldSubscription: null, newSubscription: null });
   const sent = w.fetched.find((f) => f.url === '/api/push/subscribe');
   check('a subscription the browser replaced is arranged again from the worker',
-        !!sent && sent.body.room === ROOM &&
+        !!sent && sent.body.phone === PHONE &&
         sent.body.subscription.endpoint === 'https://push.test/new',
-        JSON.stringify(sent && sent.body.room));
+        JSON.stringify(sent && sent.body.phone));
   check('and it subscribes with the key the server signs with',
         !!w.subscribed && w.subscribed.userVisibleOnly === true &&
         w.subscribed.applicationServerKey.length === 65,
         w.subscribed && String(w.subscribed.applicationServerKey.length));
 
-  // A room the page asked to be forgotten is not resubscribed, or switching
-  // notifications off would quietly switch itself back on.
+  // A telephone the page asked to be forgotten is not resubscribed, or
+  // switching notifications off would quietly switch itself back on.
   w = boot();
-  await fire(w, 'message', { data: { type: 'push-room', room: ROOM } });
-  await fire(w, 'message', { data: { type: 'push-forget', room: ROOM } });
+  await fire(w, 'message', { data: { type: 'push-phone', phone: PHONE } });
+  await fire(w, 'message', { data: { type: 'push-forget' } });
   await fire(w, 'pushsubscriptionchange', { oldSubscription: null, newSubscription: null });
-  check('a room that was switched off stays off',
+  check('a telephone that was switched off stays off',
         !w.fetched.some((f) => f.url === '/api/push/subscribe'),
         JSON.stringify(w.fetched.map((f) => f.url)));
 

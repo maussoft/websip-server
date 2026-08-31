@@ -1,28 +1,55 @@
-// A browser thin enough to run the dialer and thick enough that it cannot
+// A browser thin enough to run the telephone and thick enough that it cannot
 // tell. Everything here exists only so app.js reaches its own logic.
 const fs = require('fs');
 const WEB = require('path').join(__dirname, 'web');
 
 function makeDom() {
-  const html = fs.readFileSync(WEB + '/call.html', 'utf8');
+  const html = fs.readFileSync(WEB + '/index.html', 'utf8');
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
   const els = {};
-  const mk = (id) => ({
-    id, tagName: 'DIV', textContent: '', className: '', value: '', checked: false,
-    hidden: false, disabled: false, title: '', href: '', style: {},
-    scrollTop: 0, clientHeight: 100, scrollHeight: 100, childElementCount: 0,
-    children: [], firstChild: null,
-    classList: {
-      _s: new Set(),
-      add(...c) { c.forEach(x => this._s.add(x)); },
-      remove(...c) { c.forEach(x => this._s.delete(x)); },
-      toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); },
-      contains(c) { return this._s.has(c); },
-    },
-    append(...k) { this.children.push(...k); this.childElementCount = this.children.length; this.firstChild = this.children[0]; },
-    removeChild() { this.children.shift(); this.childElementCount = this.children.length; this.firstChild = this.children[0]; },
-    setAttribute() {}, getAttribute() { return null; }, addEventListener() {}, focus() {},
-  });
+  const mk = (id) => {
+    const el = {
+      id, tagName: 'DIV', className: '', value: '', checked: false,
+      hidden: false, disabled: false, title: '', href: '', style: {},
+      placeholder: '', scrollTop: 0, clientHeight: 100, scrollHeight: 100,
+      childElementCount: 0, children: [], firstChild: null,
+      classList: {
+        _s: new Set(),
+        add(...c) { c.forEach(x => this._s.add(x)); },
+        remove(...c) { c.forEach(x => this._s.delete(x)); },
+        toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); },
+        contains(c) { return this._s.has(c); },
+      },
+      append(...k) {
+        this.children.push(...k);
+        this.childElementCount = this.children.length;
+        this.firstChild = this.children[0];
+      },
+      removeChild() {
+        this.children.shift();
+        this.childElementCount = this.children.length;
+        this.firstChild = this.children[0];
+      },
+      setAttribute() {}, getAttribute() { return null; }, addEventListener() {},
+      focus() {}, setSelectionRange() {},
+    };
+    // Writing textContent replaces everything inside, which is how the page
+    // empties a list before filling it again.
+    let text = '';
+    Object.defineProperty(el, 'textContent', {
+      get() {
+        if (text) return text;
+        return el.children.map((c) => c.textContent).join('');
+      },
+      set(v) {
+        text = String(v);
+        el.children = [];
+        el.childElementCount = 0;
+        el.firstChild = null;
+      },
+    });
+    return el;
+  };
   for (const id of ids) els[id] = mk(id);
   global.document = {
     getElementById: (id) => els[id] || (els[id] = mk(id)),
@@ -56,7 +83,7 @@ function makeAudio() {
     close() { this.state = 'closed'; }
   };
   global.AudioWorkletNode = class { constructor() { Object.assign(this, node()); } };
-  const codec = (stateName) => class {
+  const codec = () => class {
     constructor(opts) { this.state = 'unconfigured'; this._o = opts; }
     static async isConfigSupported(cfg) { return { supported: true, config: cfg }; }
     configure() { this.state = 'configured'; }
@@ -71,7 +98,7 @@ function makeAudio() {
   global.EncodedAudioChunk = class { constructor(o) { Object.assign(this, o); } };
 }
 
-function makeEnv(href, opts) {
+function makeEnv(opts) {
   // In a browser window is the global object, which is what makes a script
   // that assigns to window visible to the next script as a bare name.
   global.window = global;
@@ -84,19 +111,17 @@ function makeEnv(href, opts) {
   };
   global.performance = { now: () => Date.now() };
   global.crypto = require('crypto').webcrypto;
-  const ss = {}, ls = {};
-  global.sessionStorage = { getItem: k => ss[k] ?? null, setItem: (k, v) => ss[k] = String(v), removeItem: k => delete ss[k] };
-  global.localStorage = { getItem: k => ls[k] ?? null, setItem: (k, v) => ls[k] = String(v), removeItem: k => delete ls[k] };
-  const u = new URL(href || 'https://x.test/c/abcd-efgh-jkmn');
-  global.location = {
-    pathname: u.pathname, protocol: u.protocol, host: u.host,
-    search: u.search, href: u.href,
+  const ls = (opts && opts.storage) || {};
+  global.localStorage = {
+    getItem: k => ls[k] ?? null,
+    setItem: (k, v) => ls[k] = String(v),
+    removeItem: k => delete ls[k],
   };
-  const hist = { last: null, replaceState: (state, title, url) => { hist.last = url; } };
-  global.history = hist;
-  const track = { label: 'stub mic', enabled: true, getSettings: () => ({ sampleRate: 48000, channelCount: 1 }), stop() {} };
-  // Notifications. The page only reaches for any of this behind the toggle in
-  // the settings, so it is here to be watched rather than to work.
+  global.location = { protocol: 'https:', host: 'x.test', href: 'https://x.test/' };
+  const track = {
+    label: 'stub mic', enabled: true,
+    getSettings: () => ({ sampleRate: 48000, channelCount: 1 }), stop() {},
+  };
   const push = {
     told: [], calls: [], key: VAPID,
     subscribed: !!(opts && opts.subscribed),
@@ -120,11 +145,12 @@ function makeEnv(href, opts) {
   };
   const registration = {
     active: { postMessage: (m) => push.told.push(m) },
+    update: async () => {},
     pushManager: {
       getSubscription: async () => (push.subscribed ? subscription : null),
-      subscribe: async (opts) => {
+      subscribe: async (o) => {
         push.subscribed = true;
-        subscription.options.applicationServerKey = opts.applicationServerKey;
+        subscription.options.applicationServerKey = o.applicationServerKey;
         return subscription;
       },
     },
@@ -133,7 +159,8 @@ function makeEnv(href, opts) {
     const body = init && init.body ? JSON.parse(init.body) : null;
     push.calls.push({ url, body });
     if (url === '/api/push/key') return { ok: true, json: async () => ({ key: push.key }) };
-    return { ok: true, status: 204 };
+    if (url === '/api/version') return { ok: true, json: async () => ({ build: 'stub', push: true }) };
+    return { ok: true, status: 204, json: async () => ({ tried: [] }) };
   };
 
   // Node has its own read-only navigator, so plain assignment is ignored.
@@ -169,9 +196,12 @@ function makeEnv(href, opts) {
       setTimeout(() => this.onopen && this.onopen(), 0);
     }
     send(d) { sent.push(typeof d === 'string' ? JSON.parse(d) : d); }
-    close() { this.readyState = 3; if (this.onclose) this.onclose({ code: 1000, reason: '' }); }
+    close(code) {
+      this.readyState = 3;
+      if (this.onclose) this.onclose({ code: code || 1000, reason: '' });
+    }
   };
-  return { sent, push, session };
+  return { sent, push, session, storage: ls };
 }
 
 // codecInUse reads back what the page decided to speak. app.js keeps that in a
@@ -179,11 +209,14 @@ function makeEnv(href, opts) {
 // prints, which is the page's own account of what it is doing.
 function codecInUse(els) {
   for (const line of [...els['log'].children].reverse()) {
-    const text = line.children.map((c) => c.textContent).join('');
-    const m = /codec: (opus|g\.711 (a|mu)-law)/.exec(text);
+    const m = /codec: (opus|g\.711 (a|mu)-law)/.exec(line.textContent);
     if (m) return m[1] === 'opus' ? 'opus' : m[2] === 'a' ? 'pcma' : 'pcmu';
   }
   return 'none';
+}
+
+function logged(els, text) {
+  return [...els['log'].children].some((line) => line.textContent.includes(text));
 }
 
 // press types a key at the page. tag is what has focus, because a button
@@ -202,16 +235,15 @@ function deliver(msg) {
   global.WebSocket.last.onmessage({ data: JSON.stringify(msg) });
 }
 
-// load boots a copy of the page. href is what the address bar says when it
-// starts, which is the only way to watch what the page makes of it.
-function load(href, opts) {
+// load boots a copy of the page.
+function load(opts) {
   const els = makeDom();
   makeAudio();
-  const { sent, push, session } = makeEnv(href, opts);
+  const env = makeEnv(opts);
   for (const f of ['/telephony.js', '/app.js']) delete require.cache[require.resolve(WEB + f)];
   require(WEB + '/telephony.js');
   require(WEB + '/app.js');
-  return { els, sent, push, session };
+  return { els, ...env };
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -220,190 +252,251 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 // something. It is the sender's public key from the example in RFC 8291.
 const VAPID = 'BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8';
 
+// The accounts as somebody would type them, and as the server reports them
+// back once it has read and registered them.
+const DESK = '"Front desk" <sip:1001:secret@pbx.test>';
+const MOBILE = '"Mobile" <sip:1002:secret@pbx.test>;regint=0';
 
-// ---------------------------------------------------------------- the run --
+const account = (id, name, state, extra) => ({
+  id, line: Number(id) + 1, name, address: 'sip:100' + (Number(id) + 1) + '@pbx.test',
+  server: 'pbx.test:5060 UDP', state, config: DESK, ...extra,
+});
 
-const { els, sent } = load();
+const HELLO = {
+  type: 'hello', maxAccounts: 10, push: true,
+  audio: { sampleRate: 48000, channels: 1, frameMs: 20, bitrate: 24000 },
+};
 
 let failures = 0;
 function check(name, ok, detail) {
   console.log((ok ? 'ok   ' : 'FAIL ') + name + (detail ? '  (' + detail + ')' : ''));
   if (!ok) failures++;
 }
-const status = () => els['status'].className + ' | ' + els['status-text'].textContent;
-const lastSent = (type) => [...sent].reverse().find((m) => m && m.type === type);
-const lastSentOf = (box, type) => [...box].reverse().find((m) => m && m.type === type);
-
-// hello is what the server says once the socket is up.
-const HELLO = {
-  type: 'hello', room: 'abcd-efgh-jkmn', self: 'aaa', first: true,
-  audio: { sampleRate: 48000, channels: 1, frameMs: 20, bitrate: 24000 },
-};
-
-// configure fills in an account, the way a person would behind the cog. The
-// register box is ticked in the page, so tick it here too.
-function configure() {
-  els['sip-enabled'].checked = true;
-  els['sip-register'].checked = true;
-  els['sip-server'].value = 'pbx.test';
-  els['sip-port'].value = '5060';
-  els['sip-user'].value = '1001';
-  els['sip-password'].value = 'secret';
-  els['sip-save'].onclick();
-}
-
-// dial taps a number out on the keypad and presses the green key.
-async function dial(digits) {
-  for (const d of digits) {
-    const key = els['pad'].children.find((b) => b.children[0].textContent === d);
-    key.onpointerdown();
-    if (key.onpointerup) key.onpointerup();
-  }
-  await els['call'].onclick();
-  await sleep(60);
-}
 
 (async () => {
+  const { els, sent, storage } = load();
+  const status = () => els['status'].className + ' | ' + els['status-text'].textContent;
+  const lastSent = (type) => [...sent].reverse().find((m) => m && m.type === type);
+  const lastSentOf = (box, type) => [...box].reverse().find((m) => m && m.type === type);
+  const key = (d) => els['pad'].children.find((b) => b.children[0].textContent === d);
+  const tap = (d) => { const k = key(d); k.onpointerdown(); if (k.onpointerup) k.onpointerup(); };
+
   await sleep(120);
   deliver(HELLO);
   await sleep(60);
-  check('the page starts on the line, waiting', status().includes('idle'), status());
-  check('the room is the number field\'s placeholder',
-        els['dial-input'].placeholder === 'abcd-efgh-jkmn', els['dial-input'].placeholder);
-  check('and there is a way into the settings before the line exists',
-        els['role'].hidden === false && !!els['role'].onclick, els['role'].textContent);
 
-  configure();
+  // ---- how it starts ------------------------------------------------------
+  check('the telephone opens on its accounts', els['gate'].hidden === false, 'shown');
+  check('and says there are none yet', els['account-empty'].hidden === false,
+        els['gate-lead'].textContent);
+  check('the empty configuration still goes to the server',
+        !!lastSent('accounts') && lastSent('accounts').config === '',
+        JSON.stringify(lastSent('accounts')));
+  check('the keypad is dead until there is a line',
+        els['pad'].children.every((b) => b.disabled) && els['number'].disabled === true,
+        'all disabled');
+
+  // Nothing about which telephone this is belongs on the screen.
+  const phoneId = storage['websocket-audio-server.phone'];
+  check('this telephone has an id of its own', /^[0-9a-f]{32}$/.test(phoneId || ''),
+        String(phoneId));
+  check('and it is nowhere on the screen',
+        !logged(els, phoneId) && !els['status-text'].textContent.includes(phoneId) &&
+        !els['number'].placeholder.includes(phoneId), 'not shown');
+  check('nor is the connection, which has no id anybody could read',
+        !logged(els, 'room') && !logged(els, phoneId), 'no ids in the log');
+
+  // ---- typing an account in ----------------------------------------------
+  els['edit-accounts'].onclick();
+  check('the editor opens on what is stored', els['editor'].hidden === false &&
+        els['config'].value === '', JSON.stringify(els['config'].value));
+  check('and the sip log says it is waiting for something to happen',
+        els['siplog'].textContent.includes('nothing yet'), els['siplog'].textContent.slice(0, 30));
+
+  els['config'].value = DESK;
+  els['config-save'].onclick();
   await sleep(20);
-  check('the account is kept in this browser',
-        !!localStorage.getItem('websocket-audio-server.sip'), 'stored');
-  check('the line badge appears', els['line-chip'].hidden === false, 'shown');
-  check('the account goes to the server', !!lastSent('sip-configure'), 'sent');
-  check('the pad stays dead until the line is up',
-        els['dial-input'].disabled === true && els['dial-back'].disabled === true &&
+  check('saving keeps the accounts in this browser',
+        storage['websocket-audio-server.accounts'] === DESK,
+        JSON.stringify(storage['websocket-audio-server.accounts']));
+  check('and hands them to the server, which is the only thing that can register',
+        lastSent('accounts').config === DESK, JSON.stringify(lastSent('accounts')));
+  check('the editor closes on save', els['editor'].hidden === true, 'closed');
+
+  // ---- registering --------------------------------------------------------
+  deliver({ type: 'accounts', list: [account('0', 'Front desk', 'registering')] });
+  await sleep(20);
+  check('an account being registered is amber',
+        els['lines-chip'].className.includes('work') &&
+        els['account-list'].children[0].className.includes('work'),
+        els['account-list'].children[0].className);
+  check('and it cannot be dialled from yet',
         els['pad'].children.every((b) => b.disabled), 'all disabled');
-  // A disabled button still reports a pointer going down on it, so pressing
-  // one has to leave the number and the status line exactly where they were.
-  const dead = els['pad'].children.find((b) => b.children[0].textContent === '#');
-  dead.onpointerdown();
-  if (dead.onpointerup) dead.onpointerup();
-  await sleep(20);
-  check('and a dead key does not reach the number or the status line',
-        els['dial-input'].value === '' && !status().includes('#'), status());
-  check('the line badge is the way to the account now',
-        els['line-chip'].onclick === els['role'].onclick && !!els['line-chip'].onclick, 'wired');
 
-  deliver({ type: 'sip-status', state: 'failed', detail: '403 Forbidden',
-            account: '1001@pbx.test' });
+  deliver({ type: 'accounts', list: [
+    account('0', 'Front desk', 'failed', { detail: '403 Forbidden' }),
+  ] });
   await sleep(20);
-  check('a refused registration says so on the page',
+  check('a refused account is red',
+        els['lines-chip'].className.includes('bad') &&
+        els['account-list'].children[0].className.includes('bad'),
+        els['account-list'].children[0].className);
+  check('and what the registrar said is on the page, not in a tooltip',
         els['line-error'].hidden === false &&
         els['line-error-text'].textContent.includes('403 Forbidden'),
         els['line-error-text'].textContent);
-  check('and leaves the pad dead', els['pad'].children.every((b) => b.disabled),
-        'all disabled');
 
-  deliver({ type: 'sip-status', state: 'registered', account: '1001@pbx.test' });
+  deliver({ type: 'accounts', list: [account('0', 'Front desk', 'registered')] });
   await sleep(20);
-  check('the refusal clears when the line comes up', els['line-error'].hidden === true,
-        els['line-error-text'].textContent);
-  check('and comes alive once the line registers',
-        els['dial-input'].disabled === false && els['dial-back'].disabled === false &&
-        els['pad'].children.every((b) => !b.disabled), 'all enabled');
+  check('a registered account is green',
+        els['lines-chip'].className.includes('on') &&
+        els['account-list'].children[0].className.includes('on'),
+        els['account-list'].children[0].className);
+  check('the refusal clears with it', els['line-error'].hidden === true, 'cleared');
+  check('and the keypad comes alive',
+        els['pad'].children.every((b) => !b.disabled) && els['number'].disabled === false,
+        'all enabled');
+  check('the dialer knows which line it is calling from',
+        els['account-pick'].children.length === 1 &&
+        els['account-pick'].children[0].textContent === 'from: Front desk',
+        els['account-pick'].children.map((o) => o.textContent).join(','));
 
-  // ---- a call that connects, and is ended from here --------------------
-  await dial('123');
-  check('dialling sends the number', (lastSent('sip-dial') || {}).target === '123',
-        JSON.stringify(lastSent('sip-dial')));
-  check('the microphone is live for the call', status().includes('ringing'), status());
+  // ---- the sip log --------------------------------------------------------
+  deliver({ type: 'sip', lines: [
+    { seq: 1, at: Date.now(), account: 'Front desk', dir: 'tx', text: 'REGISTER sip:pbx.test SIP/2.0' },
+    { seq: 2, at: Date.now(), account: 'Front desk', dir: 'rx', text: 'SIP/2.0 200 OK' },
+  ] });
+  els['account-list'].children[0].onclick();
+  await sleep(20);
+  check('tapping an account opens its line and its log',
+        els['editor'].hidden === false && els['config'].value === DESK,
+        JSON.stringify(els['config'].value));
+  check('and the messages are there to read',
+        els['siplog'].textContent.includes('REGISTER sip:pbx.test') &&
+        els['siplog'].textContent.includes('200 OK'),
+        els['siplog'].children.length + ' entries');
+  check('the log is pointed at the account that was tapped',
+        els['siplog-title'].textContent === 'sip log: Front desk' &&
+        els['siplog-all'].hidden === false, els['siplog-title'].textContent);
+  els['siplog-all'].onclick();
+  check('and there is a way back to all of them',
+        els['siplog-title'].textContent === 'sip log' && els['siplog-all'].hidden === true,
+        els['siplog-title'].textContent);
+  els['editor-x'].onclick();
 
-  deliver({ type: 'peer-join', peer: 'line1' });
-  deliver({ type: 'peer-state', active: false, muted: false });
-  deliver({ type: 'peer-info', number: '123' });
-  await sleep(40);
-  check('ringback while the far end is rung', status().includes('ringing: 123'), status());
+  // ---- placing a call -----------------------------------------------------
+  els['gate-ok'].onclick();
+  await sleep(20);
+  check('the opening screen steps out of the way', els['gate'].hidden === true, 'closed');
 
-  deliver({ type: 'peer-codec', codec: 'pcma' });
-  deliver({ type: 'peer-state', active: true, muted: false });
+  tap('1'); tap('2'); tap('3');
+  check('the keypad types a number', els['number'].value === '123', els['number'].value);
+  await els['call'].onclick();
+  await sleep(60);
+  check('the green key dials it from the account that is up',
+        (lastSent('dial') || {}).target === '123' && lastSent('dial').account === '0',
+        JSON.stringify(lastSent('dial')));
+  check('and the field is clear for the next number', els['number'].value === '',
+        JSON.stringify(els['number'].value));
+
+  deliver({ type: 'call', state: 'calling', account: '0', label: 'Front desk', number: '123' });
+  await sleep(20);
+  check('the page follows the call the server is placing',
+        status().includes('ringing') && status().includes('calling 123'), status());
+
+  deliver({ type: 'call', state: 'ringing', account: '0', label: 'Front desk', number: '123' });
+  await sleep(20);
+  check('and says when the far end is ringing', status().includes('ringing 123'), status());
+
+  deliver({ type: 'call', state: 'up', account: '0', label: 'Front desk',
+            number: '123', codec: 'pcma' });
   await sleep(40);
   check('the call connects', status().includes('connected'), status());
-  check('and it speaks what the network chose', codecInUse(els) === 'pcma', codecInUse(els));
+  check('and this end speaks whatever the network chose, since nothing transcodes',
+        codecInUse(els) === 'pcma', codecInUse(els));
 
-  await els['call'].onclick();
+  tap('5');
+  await sleep(20);
+  check('the keypad sends tones once a call is up',
+        (lastSent('digits') || {}).digits === '5', JSON.stringify(lastSent('digits')));
+  check('and the number field is frozen while it does',
+        els['number'].disabled === true && els['back'].disabled === true, 'frozen');
+
+  els['mute'].onclick();
+  await sleep(20);
+  check('mute tells the server too', (lastSent('mute') || {}).muted === true,
+        JSON.stringify(lastSent('mute')));
+  els['mute'].onclick();
+
+  els['call'].onclick();
   await sleep(40);
-  check('hanging up says goodbye', !!lastSent('bye'), 'bye sent');
-  deliver({ type: 'peer-bye' });
-  deliver({ type: 'peer-leave', peer: 'line1' });
-  await sleep(60);
-  check('hanging up leaves the phone on its line', status().includes('idle'), status());
-  check('and back to opus for the next party', codecInUse(els) === 'opus', codecInUse(els));
+  check('the red key hangs up', !!lastSent('hangup'), 'hangup sent');
+  deliver({ type: 'call', state: 'idle', detail: 'the browser hung up' });
+  await sleep(40);
+  check('and the phone goes back on hook', status().includes('idle'), status());
+  check('back to opus for whatever comes next', codecInUse(els) === 'opus', codecInUse(els));
 
-  // ---- being called back ----------------------------------------------
-  deliver({ type: 'peer-join', peer: 'line2' });
-  deliver({ type: 'peer-info', number: '0612345678', name: 'Someone' });
-  deliver({ type: 'peer-codec', codec: 'pcma' });
-  deliver({ type: 'peer-state', active: true, muted: false });
-  await sleep(60);
-  check('a call after an outgoing one rings',
-        status().includes('ringing') && status().includes('incoming'), status());
-  check('the caller is named', status().includes('Someone'), status());
+  // ---- being called -------------------------------------------------------
+  deliver({ type: 'call', state: 'incoming', account: '0', label: 'Front desk',
+            number: '0612345678', name: 'Someone', codec: 'pcma' });
+  await sleep(40);
+  check('an incoming call rings', status().includes('ringing'), status());
+  check('and says who it is from', status().includes('Someone'), status());
+  check('and which line it came in on', status().includes('Front desk'), status());
   check('the green key offers to answer',
-        els['call'].className.includes('answer') && !els['call'].disabled, els['call'].className);
+        els['call'].className.includes('answer') && els['call'].className.includes('ring'),
+        els['call'].className);
 
   await els['call'].onclick();
   await sleep(60);
-  check('answering picks up', (lastSent('state') || {}).active === true, JSON.stringify(lastSent('state')));
+  check('answering says so, and nothing else', !!lastSent('answer'), 'answer sent');
+  deliver({ type: 'call', state: 'up', account: '0', label: 'Front desk',
+            number: '0612345678', name: 'Someone', codec: 'pcma' });
+  await sleep(40);
   check('the answered call is connected', status().includes('connected'), status());
 
-  deliver({ type: 'peer-bye' });
-  deliver({ type: 'peer-leave', peer: 'line2' });
-  await sleep(60);
-
-  // ---- a call that is refused before it ever connects -------------------
-  await dial('9');
-  deliver({ type: 'peer-join', peer: 'line3' });
-  deliver({ type: 'peer-state', active: false, muted: false });
+  deliver({ type: 'call', state: 'idle', detail: 'BYE' });
   await sleep(40);
-  deliver({ type: 'sip-ended', detail: '486 Busy Here' });
-  await sleep(40);
-  check('a refused call puts the handset down rather than ringing on',
+  check('and it ends when the far end hangs up', status().includes('ended') ||
         status().includes('idle'), status());
-  deliver({ type: 'peer-leave', peer: 'line3' });
-  await sleep(40);
 
-  // ---- and the line still works afterwards ------------------------------
-  deliver({ type: 'peer-join', peer: 'line4' });
-  deliver({ type: 'peer-state', active: true, muted: false });
-  await sleep(60);
-  check('the line still takes calls after a refused one',
-        status().includes('ringing'), status());
+  // ---- more than one account ---------------------------------------------
+  els['edit-accounts'].onclick();
+  els['config'].value = DESK + '\n' + MOBILE;
+  els['config-save'].onclick();
+  await sleep(20);
+  deliver({ type: 'accounts', list: [
+    account('0', 'Front desk', 'registered'),
+    { ...account('1', 'Mobile', 'outbound'), detail: 'not registering, so calls can only go out' },
+  ] });
+  await sleep(20);
+  check('both accounts get a row of their own',
+        els['account-list'].children.length === 2,
+        String(els['account-list'].children.length));
+  check('and both can be called from',
+        els['account-pick'].children.length === 2,
+        els['account-pick'].children.map((o) => o.textContent).join(','));
+  check('an outbound only line still counts as up',
+        els['account-list'].children[1].className.includes('on'),
+        els['account-list'].children[1].className);
+  check('the badge counts the lines rather than naming one of them',
+        els['lines-chip-text'].textContent === '2 lines', els['lines-chip-text'].textContent);
 
-  // ---- the keypad sends tones once a call is up -------------------------
+  els['account-pick'].value = '1';
+  els['account-pick'].onchange();
+  tap('9');
   await els['call'].onclick();
   await sleep(60);
-  const five = els['pad'].children.find((b) => b.children[0].textContent === '5');
-  five.onpointerdown();
-  if (five.onpointerup) five.onpointerup();
-  await sleep(20);
-  check('the keypad sends tones during a call',
-        (lastSent('sip-digits') || {}).digits === '5', JSON.stringify(lastSent('sip-digits')));
-  check('and the number field is frozen while it does',
-        els['dial-input'].disabled === true && els['dial-back'].disabled === true, 'frozen');
-  press('Enter');
+  check('and the call goes out on the line that was picked',
+        (lastSent('dial') || {}).account === '1', JSON.stringify(lastSent('dial')));
+  deliver({ type: 'call', state: 'idle', detail: 'done' });
   await sleep(40);
-  check('enter does not place a second call during one',
-        (lastSent('sip-dial') || {}).target === '9',
-        JSON.stringify(lastSent('sip-dial')));
 
-  // ---- the keyboard ----------------------------------------------------
-  await els['call'].onclick(); // back on hook
-  deliver({ type: 'peer-leave', peer: 'line4' });
-  await sleep(60);
-
+  // ---- the keyboard -------------------------------------------------------
   press('7');
   await sleep(20);
-  check('a digit off the keyboard starts a number', els['dial-input'].value === '7',
-        JSON.stringify(els['dial-input'].value));
+  check('a digit off the keyboard starts a number', els['number'].value === '7',
+        JSON.stringify(els['number'].value));
 
   // A button keeps focus after it has been clicked, which used to stop the
   // keyboard working for the rest of the session.
@@ -411,121 +504,68 @@ async function dial(digits) {
   press('*', 'BUTTON');
   await sleep(20);
   check('the keyboard still works with a button focused',
-        els['dial-input'].value === '70*', els['dial-input'].value);
+        els['number'].value === '70*', els['number'].value);
 
   press('Backspace');
   await sleep(20);
-  check('backspace deletes a digit', els['dial-input'].value === '70',
-        els['dial-input'].value);
+  check('backspace deletes a digit', els['number'].value === '70', els['number'].value);
 
-  // Typing in the settings form is typing, not dialling.
-  press('5', 'INPUT');
+  // Typing into the accounts is typing, not dialling.
+  press('5', 'TEXTAREA');
   await sleep(20);
-  check('typing in a form field does not dial', els['dial-input'].value === '70',
-        els['dial-input'].value);
+  check('typing in a field does not dial', els['number'].value === '70', els['number'].value);
 
   press('Enter');
   await sleep(80);
-  check('enter places the call', (lastSent('sip-dial') || {}).target === '70',
-        JSON.stringify(lastSent('sip-dial')));
-  check('and the field is clear for the next number', els['dial-input'].value === '',
-        JSON.stringify(els['dial-input'].value));
-
-  // ---- the field on the phone dials on its own --------------------------
-  await els['call'].onclick(); // back on hook
+  check('enter places the call', (lastSent('dial') || {}).target === '70',
+        JSON.stringify(lastSent('dial')));
+  deliver({ type: 'call', state: 'idle', detail: 'done' });
   await sleep(40);
-  els['dial-input'].value = '0800  1 2 3 abc';
-  els['dial-input'].oninput();
+
+  els['number'].value = '0800  1 2 3 abc';
+  els['number'].oninput();
   check('the field keeps only what a telephone can dial',
-        els['dial-input'].value === '0800123', els['dial-input'].value);
-  await els['call'].onclick();
-  await sleep(80);
-  check('the green key rings what the field says',
-        (lastSent('sip-dial') || {}).target === '0800123',
-        JSON.stringify(lastSent('sip-dial')));
+        els['number'].value === '0800123', els['number'].value);
 
-  // ---- and losing the line puts the room back in it ---------------------
-  await els['call'].onclick(); // back on hook
-  await sleep(40);
-  els['dial-input'].value = '999';
-  els['dial-input'].oninput();
-  deliver({ type: 'sip-status', state: 'failed', detail: '401 Unauthorized' });
+  // ---- an account that does not read --------------------------------------
+  deliver({ type: 'accounts', list: [
+    { id: '0', line: 1, name: 'line 1', state: 'unreadable', config: 'nonsense',
+      detail: 'that is not a sip address' },
+  ] });
   await sleep(20);
-  check('a lost line clears the number and leaves the room showing',
-        els['dial-input'].value === '' && els['dial-input'].disabled === true,
-        JSON.stringify(els['dial-input'].value));
+  check('a line that does not read is still on the screen, with the reason',
+        els['account-list'].children.length === 1 &&
+        els['account-list'].children[0].className.includes('bad') &&
+        els['account-list'].children[0].textContent.includes('not a sip address'),
+        els['account-list'].children[0].textContent.slice(0, 60));
+  check('and the keypad goes dead with it',
+        els['pad'].children.every((b) => b.disabled) && els['number'].value === '',
+        'all disabled');
 
-  // ---- an account that arrives in the url, which is what a qr code is ----
-  const CONFIG = {
-    server: 'pbx.example.com', port: 5061, transport: 'tcp',
-    domain: 'example.com', user: '2002', password: 'hunter2',
-    displayName: 'Front desk', register: false, expires: 600,
-  };
-  const param = Buffer.from(JSON.stringify(CONFIG)).toString('base64url');
-  const two = load('https://x.test/c/abcd-efgh-jkmn?sip=' + param + '&keep=1');
-  await sleep(120);
-  check('an account in the url is kept in this browser like a typed one',
-        !!localStorage.getItem('websocket-audio-server.sip'), 'stored');
-  const stored = JSON.parse(localStorage.getItem('websocket-audio-server.sip'));
-  check('every field survives the trip',
-        stored.server === 'pbx.example.com' && stored.port === 5061 &&
-        stored.transport === 'tcp' && stored.domain === 'example.com' &&
-        stored.user === '2002' && stored.password === 'hunter2' &&
-        stored.displayName === 'Front desk' && stored.register === false &&
-        stored.expires === 600,
-        JSON.stringify(stored));
-  check('and a config with a server in it switches the line on',
-        stored.enabled === true, JSON.stringify(stored.enabled));
-  check('the password comes straight back out of the address bar',
-        history.last === '/c/abcd-efgh-jkmn?keep=1', String(history.last));
-  check('the line badge is up before the socket even opens',
-        two.els['line-chip'].hidden === false, 'shown');
-
-  deliver(HELLO);
-  await sleep(60);
-  const config = [...two.sent].reverse().find((m) => m && m.type === 'sip-configure');
-  check('and the account goes to the server on the hello',
-        config && config.sip.user === '2002' && config.sip.password === 'hunter2',
-        JSON.stringify(config && config.sip.user));
-  check('the settings form is filled in from the url too',
-        (two.els['role'].onclick(), two.els['sip-server'].value === 'pbx.example.com' &&
-         two.els['sip-transport'].value === 'tcp' && two.els['sip-enabled'].checked === true),
-        two.els['sip-server'].value);
-
-  // ---- a url that carries nonsense ---------------------------------------
-  const three = load('https://x.test/c/abcd-efgh-jkmn?sip=not-base64url-json');
-  await sleep(120);
-  const complained = [...three.els['log'].children].some((line) =>
-    line.children.map((c) => c.textContent).join('').includes('not base64url encoded json'));
-  check('a broken config says so and leaves the phone standing',
-        complained && three.els['role'].hidden === false, 'complained');
-
-  // ---- being told about a call with the page closed ----------------------
+  // ---- being told about a call with the page closed -----------------------
   // Notifications are not a setting. With the permission already given the
   // page arranges them on its own, with nothing to find and nothing to tick.
   const notify = load();
   await sleep(120);
   deliver(HELLO);
   await sleep(60);
-
+  const id = notify.storage['websocket-audio-server.phone'];
   const subscribed = notify.push.calls.find((c) => c.url === '/api/push/subscribe');
   check('a page that may notify does so without being asked to',
-        !!subscribed && subscribed.body.room === 'abcd-efgh-jkmn' &&
+        !!subscribed && subscribed.body.phone === id &&
         subscribed.body.subscription.endpoint === 'https://push.test/abc',
-        JSON.stringify(subscribed && subscribed.body.room));
+        JSON.stringify(subscribed && subscribed.body.phone));
   check('and it hands the push service the key the server signs with',
         notify.push.subscribed && notify.push.calls.some((c) => c.url === '/api/push/key'),
         'subscribed');
-  check('the worker is told the room too, for when it is the only one left',
-        notify.push.told.some((m) => m.type === 'push-room' && m.room === 'abcd-efgh-jkmn'),
+  check('the worker is told which telephone this is, for when it is the only one left',
+        notify.push.told.some((m) => m.type === 'push-phone' && m.phone === id),
         JSON.stringify(notify.push.told));
   check('and the test button is there once there is something to test',
         notify.els['push-test'].hidden === false, 'shown');
 
   // ---- the permission has not been asked for yet --------------------------
-  // It can only be asked for in answer to a touch, so the page waits for one
-  // rather than giving up on notifications for the visit.
-  const untouched = load(undefined, { permission: 'default' });
+  const untouched = load({ permission: 'default' });
   await sleep(120);
   deliver(HELLO);
   await sleep(60);
@@ -540,68 +580,49 @@ async function dial(digits) {
         JSON.stringify(untouched.push.calls.map((c) => c.url)));
 
   // ---- the permission was refused -----------------------------------------
-  // A permission taken away after this browser had already subscribed, which
-  // is the case that leaves something behind on the server.
-  const blocked = load(undefined, { permission: 'denied', subscribed: true });
+  const blocked = load({ permission: 'denied', subscribed: true });
   await sleep(120);
   deliver(HELLO);
   await sleep(60);
   check('a blocked site does not pretend to have arranged anything',
         !blocked.push.calls.some((c) => c.url === '/api/push/subscribe'),
         JSON.stringify(blocked.push.calls.map((c) => c.url)));
-  check('and it tells the server to stop holding a line on its behalf',
+  check('and it tells the server to stop holding accounts on its behalf',
         blocked.push.calls.some((c) => c.url === '/api/push/unsubscribe'),
         JSON.stringify(blocked.push.calls.map((c) => c.url)));
 
-  // A line that expects calls with no notifications behind it is a telephone
-  // that goes quiet the moment the page closes, and that has no symptom until
-  // the call has already been missed.
-  blocked.els['sip-enabled'].checked = true;
-  blocked.els['sip-register'].checked = true;
-  blocked.els['sip-server'].value = 'pbx.test';
-  blocked.els['sip-user'].value = '1001';
-  blocked.els['sip-save'].onclick();
-  await sleep(60);
+  // An account that expects calls with no notifications behind it is a
+  // telephone that goes quiet the moment the page closes, and that has no
+  // symptom until the call has already been missed.
+  deliver({ type: 'accounts', list: [account('0', 'Front desk', 'registered')] });
+  await sleep(40);
   check('so the page says so, where it will be read before the call comes',
         blocked.els['push-warn'].hidden === false &&
         /blocked/.test(blocked.els['push-warn-text'].textContent),
         blocked.els['push-warn-text'].textContent.slice(0, 40));
 
-  // ---- calling somebody who does not have the page open -------------------
-  // The page says it is placing a call, because from the server every way of
-  // picking a handset up looks the same and only one of them is a call.
-  const placing = load();
+  // ---- the accounts survive the page ---------------------------------------
+  const kept = load({ storage: { 'websocket-audio-server.accounts': DESK } });
   await sleep(120);
   deliver(HELLO);
   await sleep(60);
-  placing.els['call'].onclick();
-  await sleep(120);
-  check('picking up with nobody there asks the server to ring the room',
-        !!lastSentOf(placing.sent, 'ring'), JSON.stringify(lastSentOf(placing.sent, 'ring')));
-
-  // Answering is not calling, and neither is dialling a number down the line.
-  const answering = load();
-  await sleep(120);
-  deliver(HELLO);
-  deliver({ type: 'peer-join', peer: 'bbb' });
-  deliver({ type: 'peer-state', active: true, muted: false });
-  await sleep(60);
-  answering.els['call'].onclick();
-  await sleep(120);
-  check('answering a ringing phone asks for nothing',
-        !lastSentOf(answering.sent, 'ring'),
-        JSON.stringify(answering.sent.map((m) => m && m.type)));
+  check('a page that opens again hands its accounts over on the hello',
+        (lastSentOf(kept.sent, 'accounts') || {}).config === DESK,
+        JSON.stringify(lastSentOf(kept.sent, 'accounts')));
 
   // ---- which speaker a handset uses ---------------------------------------
   // The page gets one say in it, and only one: that this is a call rather than
   // something playing. A system told so puts it on the earpiece.
-  const handset = load();
+  const handset = load({ storage: { 'websocket-audio-server.accounts': DESK } });
   await sleep(120);
   deliver(HELLO);
+  deliver({ type: 'accounts', list: [account('0', 'Front desk', 'registered')] });
   await sleep(60);
   check('a call has not claimed the audio session before it starts',
         handset.session.history.length === 0, JSON.stringify(handset.session.history));
 
+  handset.els['number'].value = '123';
+  handset.els['number'].oninput();
   await handset.els['call'].onclick();
   await sleep(120);
   check('picking up says this is a call, which is what routes it to the earpiece',
@@ -612,41 +633,24 @@ async function dial(digits) {
   check('and hanging up gives the routing back to the system',
         handset.session.type === 'auto', handset.session.type);
 
-  // ---- whose call this is -------------------------------------------------
-  // A call the server just handed out is this browser's own, and it is kept
-  // where the telephone account is kept, so the page at "/" can read it and go
-  // straight there.
-  const own = load('https://x.test/c/abcd-efgh-jkmn?new=1');
+  // ---- two tabs on one telephone ------------------------------------------
+  const taken = load();
   await sleep(120);
-  check('a freshly minted call is remembered as this browser\'s own',
-        localStorage.getItem('websocket-audio-server.room') === 'abcd-efgh-jkmn',
-        String(localStorage.getItem('websocket-audio-server.room')));
-  check('and the mark comes straight back out of the address bar',
-        history.last === '/c/abcd-efgh-jkmn', String(history.last));
-  check('the page itself is none the wiser about the mark',
-        own.els['log'].children.length > 0, 'booted');
-
-  // One somebody else sent over is not written down at all, so whatever was
-  // already there stays: you are a guest on their call, and your own number
-  // is still yours the next time you open the app.
-  load('https://x.test/c/zzzz-yyyy-xxxx');
-  await sleep(120);
-  check('a call somebody else sent is not written down as your own',
-        localStorage.getItem('websocket-audio-server.room') === null,
-        String(localStorage.getItem('websocket-audio-server.room')));
+  deliver(HELLO);
+  await sleep(40);
+  global.WebSocket.last.close(4001);
+  await sleep(40);
+  check('a telephone opened somewhere else stops rather than fighting over it',
+        logged(taken.els, 'opened in another window'), 'said so');
 
   // ---- a server that lost its key -----------------------------------------
-  const rekeyed = load();
-  await sleep(120);
+  const rekeyed = load({ subscribed: true });
+  rekeyed.push.key = 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4';
+  await sleep(150);
   check('a server with a new key makes the browser subscribe again',
-        (rekeyed.push.subscribed = true,
-         rekeyed.push.key = 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
-         true), 'set up');
-  const again = load();
-  await sleep(120);
-  const noticed = [...again.els['log'].children].some((line) =>
-    line.children.map((c) => c.textContent).join('').includes('subscribed through'));
-  check('and says which push service is carrying it', noticed, 'logged');
+        logged(rekeyed.els, 'the server has a new key'), 'noticed');
+  check('and says which push service is carrying it',
+        logged(rekeyed.els, 'subscribed through'), 'logged');
 
   console.log(failures ? '\n' + failures + ' failure(s)' : '\nall checks passed');
   process.exit(failures ? 1 : 0);

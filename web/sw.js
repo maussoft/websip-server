@@ -4,23 +4,22 @@
 // A push message arrives at this browser's own push service, which hands it to
 // this worker even when every tab is shut. It is decrypted by the browser, the
 // server having encrypted it to keys only this browser holds, and what comes
-// out is the caller id. Tapping the notification opens the call, and from
-// there the page takes over and the call is answered like any other.
+// out is who the call is from and which line it came in on. Tapping the
+// notification opens the telephone, and from there the page takes over and the
+// call is answered like any other.
 //
-// There is nothing cached here. The page is a boot log that wants to be the
-// current one every time it is opened, and a stale copy of a telephone is
-// worse than no telephone.
+// There is nothing cached here. The page wants to be the current one every
+// time it is opened, and a stale copy of a telephone is worse than none.
 
 // One notification at a time. A second call replacing the first is right: the
 // first one is not ringing any more.
 const TAG = 'incoming-call';
 
-// Where the rooms this browser wants to be told about are kept. A room outlives
-// any page, because the whole point is being reachable with no page open, and a
-// worker has no localStorage; the cache is the store that is left.
-const STORE = 'push-rooms';
-const STORE_KEY = '/rooms';
-const MAX_ROOMS = 8;
+// Which telephone this browser is. It outlives any page, because the whole
+// point is being reachable with no page open, and a worker has no
+// localStorage; the cache is the store that is left.
+const STORE = 'push-phone';
+const STORE_KEY = '/phone';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
@@ -45,7 +44,7 @@ async function ring(data) {
     // Whatever went wrong asking, a call is still coming in. Everything below
     // this point has to end in a notification rather than in nothing.
   }
-  const here = open.filter((c) => sameCall(c.url, url));
+  const here = open.filter((c) => samePage(c.url, url));
 
   // The page is told, which is how one whose socket died while it was in the
   // background hears that a call is waiting, and it puts the push in the boot
@@ -71,10 +70,14 @@ async function ring(data) {
   const test = call.test === true;
 
   await self.registration.showNotification(
-    test ? 'Notifications are working' : 'Incoming call', {
+    test ? 'Notifications are working' : 'Incoming phone call', {
+      // Three lines: what it is, who it is from, and which of this
+      // telephone's lines is ringing. With more than one account the last of
+      // those is half of what somebody needs before deciding to answer, and
+      // the notification is often all they will see.
       body: test
-        ? 'This is the test from the settings screen. A real call looks like this.'
-        : who(call),
+        ? 'This is the test from the opening screen. A real call looks like this.'
+        : lines(call),
       tag: test ? 'push-test' : TAG,
       renotify: true,
       // A call waits to be answered. A test has been answered by appearing.
@@ -86,16 +89,24 @@ async function ring(data) {
     });
 }
 
-// sameCall compares two call URLs by where they point and not by what is
-// trailing off the end of them. A page keeps whatever query and fragment it
-// was opened with, and none of that changes which call it is.
-function sameCall(a, b) {
+// samePage compares two URLs by where they point and not by what is trailing
+// off the end of them. A page keeps whatever query and fragment it was opened
+// with, and none of that changes which page it is.
+function samePage(a, b) {
   try {
     const one = new URL(a), two = new URL(b);
     return one.origin === two.origin && one.pathname === two.pathname;
   } catch (e) {
     return a === b;
   }
+}
+
+// lines is the body of the notification: who the call is from, and which
+// account it arrived on.
+function lines(call) {
+  const out = ['from: ' + who(call)];
+  if (call.to) out.push('to: ' + call.to);
+  return out.join('\n');
 }
 
 // who is the caller id as a line of text, and "someone" when the network sent
@@ -116,17 +127,17 @@ self.addEventListener('notificationclick', (event) => {
 async function answer(url) {
   const open = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
   for (const client of open) {
-    if (client.url === url && 'focus' in client) return client.focus();
+    if (samePage(client.url, url) && 'focus' in client) return client.focus();
   }
   if (self.clients.openWindow) return self.clients.openWindow(url);
 }
 
-// ------------------------------------------------------- which rooms ring --
+// --------------------------------------------------- which telephone rings --
 
 self.addEventListener('message', (event) => {
   const msg = event.data || {};
-  if (msg.type === 'push-room') event.waitUntil(remember(msg.room));
-  if (msg.type === 'push-forget') event.waitUntil(forget(msg.room));
+  if (msg.type === 'push-phone') event.waitUntil(remember(msg.phone));
+  if (msg.type === 'push-forget') event.waitUntil(forget());
   // The call was answered, or it stopped ringing. Whether the notification is
   // still worth having is the page's to say, because the page is the one that
   // knows; out here it would only be guesswork again.
@@ -143,34 +154,31 @@ async function hush() {
   }
 }
 
-async function rooms() {
+async function phone() {
   try {
     const cache = await caches.open(STORE);
     const stored = await cache.match(STORE_KEY);
-    if (!stored) return [];
-    const list = await stored.json();
-    return Array.isArray(list) ? list : [];
+    if (!stored) return '';
+    const id = await stored.text();
+    return typeof id === 'string' ? id : '';
   } catch (e) {
-    return [];
+    return '';
   }
 }
 
-async function save(list) {
+async function remember(id) {
+  if (!id) return;
   const cache = await caches.open(STORE);
-  await cache.put(STORE_KEY, new Response(JSON.stringify(list.slice(-MAX_ROOMS))));
+  await cache.put(STORE_KEY, new Response(id));
 }
 
-async function remember(room) {
-  if (!room) return;
-  const list = await rooms();
-  if (list.includes(room)) return;
-  list.push(room);
-  await save(list);
-}
-
-async function forget(room) {
-  const list = await rooms();
-  await save(list.filter((r) => r !== room));
+async function forget() {
+  try {
+    const cache = await caches.open(STORE);
+    await cache.delete(STORE_KEY);
+  } catch (e) {
+    // Nothing stored is the state that was wanted anyway.
+  }
 }
 
 // A browser may replace a subscription on its own, and it does not wait for a
@@ -179,8 +187,8 @@ async function forget(room) {
 self.addEventListener('pushsubscriptionchange', (event) => event.waitUntil(rearrange(event)));
 
 async function rearrange(event) {
-  const list = await rooms();
-  if (!list.length) return;
+  const id = await phone();
+  if (!id) return;
 
   let sub = event.newSubscription;
   if (!sub) {
@@ -192,13 +200,11 @@ async function rearrange(event) {
       applicationServerKey: bytes(key),
     });
   }
-  for (const room of list) {
-    await fetch('/api/push/subscribe', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ room, subscription: sub.toJSON() }),
-    });
-  }
+  await fetch('/api/push/subscribe', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ phone: id, subscription: sub.toJSON() }),
+  });
 }
 
 // bytes turns the server's base64url key into what subscribe() wants, which is

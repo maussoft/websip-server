@@ -1,46 +1,14 @@
 'use strict';
 
-// The dialer. The page holds a call between exactly two browsers; everything
-// underneath is Opus over a WebSocket, and the console pane shows it happening.
+// The telephone. One socket to the server carries the accounts up, the
+// registrations and the SIP log back down, and the audio of the one call this
+// handset can be on. There is no second browser anywhere in this program: a
+// call is always between this page and a telephone network.
 
 const BOOT = performance.now();
 const $ = (id) => document.getElementById(id);
 const logEl = $('log');
 const sinkEl = $('sink');
-const ROOM = location.pathname.replace(/^\/c\//, '');
-
-// Which call is this browser's own, kept beside the telephone account because
-// it is the same kind of thing: something about this browser rather than about
-// this call. The app opens at "/", which is a page that reads this and goes
-// straight there.
-//
-// Only a call the server has just minted is written here, and the mark saying
-// so is read before anything can rewrite the address bar. A URL somebody else
-// sent arrives without one, so opening it borrows their call for as long as
-// the page is open and leaves your own number where it was.
-const ROOM_KEY = 'websocket-audio-server.room';
-const MINTED_PARAM = 'new';
-const MINTED = new URLSearchParams(location.search).has(MINTED_PARAM);
-
-function claimRoom() {
-  if (!MINTED) return;
-  try {
-    localStorage.setItem(ROOM_KEY, ROOM);
-  } catch (e) {
-    // Private mode, or storage switched off. The app mints another one next
-    // time, which is a worse telephone but still a telephone.
-  }
-  // And the mark comes out of the address bar, so what gets shared or
-  // bookmarked from here is the call and nothing else.
-  try {
-    const url = new URL(location.href);
-    url.searchParams.delete(MINTED_PARAM);
-    history.replaceState(null, '', url.pathname + url.search + url.hash);
-  } catch (e) {
-    // An address bar that will not be rewritten is not worth a failed boot.
-  }
-}
-
 
 function randomHex(chars) {
   const bytes = new Uint8Array(chars / 2);
@@ -48,19 +16,24 @@ function randomHex(chars) {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-// SESSION identifies this browser rather than this connection, so that moving
-// from wifi to mobile data reconnects as the same party instead of arriving as
-// a third one. It is kept per tab and survives a reload.
-const SESSION = (() => {
-  const key = 'websocket-audio-server.session';
+// PHONE is which telephone this browser is. It is generated here, kept here,
+// and never appears in the address bar: there is one URL for the app and
+// nothing in it, so there is nothing to share, bookmark, or read over
+// somebody's shoulder. The server takes it as the name of a phone and as the
+// only credential for one, which is why it is 128 bits rather than a counter.
+const PHONE_KEY = 'websocket-audio-server.phone';
+const PHONE = (() => {
   try {
-    const stored = sessionStorage.getItem(key);
-    if (stored && /^[0-9a-f]{8,64}$/.test(stored)) return stored;
-    const fresh = randomHex(16);
-    sessionStorage.setItem(key, fresh);
+    const stored = localStorage.getItem(PHONE_KEY);
+    if (stored && /^[0-9a-f]{16,64}$/.test(stored)) return stored;
+    const fresh = randomHex(32);
+    localStorage.setItem(PHONE_KEY, fresh);
     return fresh;
   } catch (e) {
-    return randomHex(16); // private mode, or storage switched off
+    // Private mode, or storage switched off. The telephone works for as long
+    // as the page is open and is a different one next time, which is a worse
+    // telephone but still a telephone.
+    return randomHex(32);
   }
 })();
 
@@ -75,7 +48,7 @@ function stamp() {
 // far into is not worth the memory.
 const LOG_LINES = 400;
 
-function log(msg, cls, href) {
+function log(msg, cls) {
   // Follow the tail only when the reader is already there, so scrolling back
   // through the log is not yanked away on the next line.
   const atTail = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 24;
@@ -88,12 +61,6 @@ function log(msg, cls, href) {
   if (cls) text.className = cls;
   text.textContent = msg;
   line.append(time, text);
-  if (href) {
-    const a = document.createElement('a');
-    a.href = href;
-    a.textContent = href;
-    line.append(a);
-  }
   logEl.append(line);
   while (logEl.childElementCount > LOG_LINES) logEl.removeChild(logEl.firstChild);
   if (atTail) logEl.scrollTop = logEl.scrollHeight;
@@ -109,37 +76,39 @@ function probe(name, present) {
 
 // ------------------------------------------------------------------ state --
 
-// Negotiated by the server so both browsers always agree.
+// What the server told this page to encode.
 let audio = { sampleRate: 48000, channels: 1, frameMs: 20, bitrate: 24000 };
 let frameSize = 960;
 let frameUs = 20000;
+let maxAccounts = 10;
 
-let state = 'boot'; // boot, idle, live, ended, error
-let stateError = '';
+let booted = false;      // the browser has everything a call needs
+let bootError = '';
+let connected = false;
 
 let ctx, stream, micTrack, sock;
 let encoder, decoder, decoderConfig;
 let captureNode, playbackNode, silentSink, sourceNode, streamDest;
 
-let selfId = null, peerId = null, peerActive = false, peerMuted = false;
-let isFirst = false; // arrived first, and so holds the line
-let active = false, muted = false, callStart = 0;
+// The call, as the server reports it: idle, incoming, calling, ringing, early
+// or up. The page never invents a state of its own, because the call belongs
+// to the telephone network and this end only asks.
+let call = { state: 'idle' };
+let audioUp = false;
+let muted = false;
+let callStart = 0;
+let hungUpHere = false;  // this end put the handset down, so no busy tone
 
 let txSeq = 0, txPackets = 0, txBytes = 0;
 let rxPackets = 0, rxBytes = 0, rxLost = 0, rxTs = 0, lastSeq = null;
-let queued = 0, underruns = 0, shed = 0, sawFirstPacket = false;
+let queued = 0, underruns = 0, shed = 0, dropped = 0, sawFirstPacket = false;
 let gapTs = new Set(); // decoder timestamps whose packet followed a loss
-let txStalled = 0;   // packets dropped because the socket was backed up
-let rtt = null;      // round trip through the server, null until measured
+let txStalled = 0;     // packets dropped because the socket was backed up
 let micTs = 0;
 
 let reconnectDelay = 1000;
 let reconnectTimer = null;
-let stopped = false;  // the server turned us away, or we hung up
-let lineBusy = false; // the room looked full, which may only be temporary
-
-const BUSY_ATTEMPTS = 8;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let stopped = false;
 
 let outputApi = null;  // 'context', 'element', or null
 let outputs = [];
@@ -147,18 +116,15 @@ let currentSink = '';
 
 let txLevel = 0, rxLevel = 0, txShown = 0, rxShown = 0;
 
-// The codec in use with the other party. Two browsers always speak Opus; a
-// telephone call speaks whatever its network chose, which is usually G.711.
+// The codec on the wire. Opus until a call says otherwise, which it usually
+// does: most of the telephone network speaks G.711 and nothing else.
 let codec = 'opus';
-let narrowband = null;   // the G.711 path, built only when it is needed
-let earlyMedia = false;  // the network is sending audio before anyone answered
+let narrowband = null;
 
-// Who is on the far end, when the far end is a telephone rather than a browser.
-let callerNumber = '', callerName = '';
-
-// The telephone line: the account this server registers with on our behalf,
-// and where that stands.
-let sipStatus = { state: 'off' };
+// The accounts, as the server last reported them, and the text they were read
+// from. The text is this browser's, the states are the server's.
+let accounts = [];
+let dialFrom = '';   // the account id the dialer is pointed at
 let dialNumber = '';
 
 // CODEC_TYPE is the first byte of a binary message, which names what follows.
@@ -171,9 +137,8 @@ let ringTimer = null;
 let ringWanted = null;   // 'incoming', 'ringback', 'busy', or null
 let ringComplained = false;
 let titleTimer = null;
-let busyUntil = 0;       // beep until this moment after the far end hangs up
+let busyUntil = 0;
 let busyTimer = null;
-let everConnected = false;
 
 // ----------------------------------------------------------------- ringing --
 
@@ -181,7 +146,6 @@ let everConnected = false;
 // the caller hears while the far phone is ringing; incoming is the double ring
 // the called party hears.
 const CADENCE = {
-  // A steady 425 Hz for the network tones, and a struck bell for the ring.
   ringback: { period: 5.0, bursts: [[0, 1.0]], voice: 'tone', peak: 0.16 },
   incoming: { period: 3.2, bursts: [[0, 0.45], [0.65, 0.45]], voice: 'bell', peak: 0.22 },
   busy: { period: 1.0, bursts: [[0, 0.5]], voice: 'tone', peak: 0.16 },
@@ -231,29 +195,23 @@ function buildVoice(c, voice, dest) {
   return running;
 }
 
-// busyActive reports whether the line is still beeping at the far end's exit.
 function busyActive() {
   return busyUntil > 0 && performance.now() < busyUntil;
 }
 
-// BUSY_MS is how long the busy tone beeps after the far end hangs up. It is
-// short on purpose: it is an explanation, not a punishment, and the line has
-// to be free again quickly because the other party may well be calling
+// BUSY_MS is how long the busy tone beeps after a call ends at the far end. It
+// is short on purpose: it is an explanation, not a punishment, and the line
+// has to be free again quickly because the other party may well be calling
 // straight back.
 const BUSY_MS = 3000;
 
-// startBusy beeps for a moment after the other party hangs up, the way a phone
-// does, and then puts this handset down too.
 function startBusy() {
   busyUntil = performance.now() + BUSY_MS;
   if (busyTimer) clearTimeout(busyTimer);
   busyTimer = setTimeout(() => {
     busyTimer = null;
     busyUntil = 0;
-    // The far end ended the call, so end this one too, and go back to waiting
-    // rather than ringing at a line nobody is on.
-    if (state === 'live') hangUp(false);
-    else render();
+    render();
   }, BUSY_MS + 100);
 }
 
@@ -331,7 +289,7 @@ function startTitleFlash() {
   let lit = false;
   titleTimer = setInterval(() => {
     lit = !lit;
-    document.title = lit ? '\u260e INCOMING CALL' : 'websocket-audio-server';
+    document.title = lit ? '☎ INCOMING CALL' : 'telephone';
   }, 800);
 }
 
@@ -340,67 +298,54 @@ function stopTitleFlash() {
     clearInterval(titleTimer);
     titleTimer = null;
   }
-  document.title = 'websocket-audio-server';
+  document.title = 'telephone';
 }
 
-// ------------------------------------------------------------- desktop app --
+function updateRinging() {
+  let want = null;
+  if (call.state === 'incoming') want = 'incoming';
+  else if (busyActive()) want = 'busy';
+  else if (call.state === 'calling' || call.state === 'ringing') want = 'ringback';
 
-// The desktop client shows this page in a system webview and usually keeps its
-// window hidden in the tray, where a flashing title has nobody to flash at, so
-// it gets told instead. Wails' IPC is the webview's own postMessage bridge,
-// which is a platform API rather than anything this page was served with, and
-// that is the only reason it is reachable from this origin at all; 'EE' is its
-// emit-an-event opcode. A browser has neither bridge and all of this folds
-// down to nothing.
-const desktopSend = (() => {
-  const chromeWebview = window.chrome && window.chrome.webview;
-  if (chromeWebview && chromeWebview.postMessage) {
-    return (m) => chromeWebview.postMessage(m);
+  if (want === ringWanted) return;
+  ringWanted = want;
+  stopTone();
+
+  if (want === 'incoming') startTitleFlash();
+  else stopTitleFlash();
+
+  if (!want) {
+    log('ringer: stopped');
+    return;
   }
-  const webkitHandler = window.webkit && window.webkit.messageHandlers &&
-    window.webkit.messageHandlers.external;
-  if (webkitHandler) return (m) => webkitHandler.postMessage(m);
-  return null;
-})();
-
-let desktopRing = '';
-let desktopTimer = null;
-
-// The caller id has to travel with the event, because the client cannot read it
-// out of this page and a notice saying only that something is ringing is not
-// worth putting on screen. A telephone call arrives as an active peer one frame
-// before its caller id does, the server sending 'state' and then 'info', so
-// this waits a moment for the name to catch up rather than announcing nobody.
-function updateDesktopRing() {
-  if (!desktopSend) return;
-  if (desktopTimer) clearTimeout(desktopTimer);
-  desktopTimer = setTimeout(sendDesktopRing, 120);
-}
-
-function sendDesktopRing() {
-  desktopTimer = null;
-
-  const ringing = state === 'idle' && peerActive;
-  // The label is part of the key, so a caller id that still lands late corrects
-  // a notice that has already gone out rather than being swallowed.
-  const key = ringing ? peerLabel() : '';
-  if (key === desktopRing) return;
-  desktopRing = key;
-
-  try {
-    desktopSend('EE' + JSON.stringify({
-      name: 'phone:ring',
-      data: [{
-        ringing,
-        label: ringing ? peerLabel() : '',
-        name: ringing ? callerName : '',
-        number: ringing ? callerNumber : '',
-      }],
-    }));
-  } catch (e) {
-    // A webview that will not take the message is not worth breaking the page
-    // over: the page in front of the user still works perfectly well without.
+  if (want === 'busy') {
+    const c = ctx || ringCtx;
+    if (c) {
+      startTone(c, 'busy');
+      log('ringer: busy tone, the call ended at the other end');
+    }
+    return;
   }
+  if (want === 'ringback') {
+    // The caller just clicked to dial, so the call context is running.
+    if (ctx) {
+      startTone(ctx, 'ringback');
+      log('ringer: ringback, waiting for the far end to answer');
+    }
+    return;
+  }
+  ensureRingCtx().then((ready) => {
+    if (ringWanted !== 'incoming') return; // the call moved on while we waited
+    if (!ready) {
+      if (!ringComplained) {
+        ringComplained = true;
+        log('ringer: the browser holds audio until this page is clicked once');
+      }
+      return;
+    }
+    startTone(ringCtx, 'incoming');
+    log('ringer: a call is coming in');
+  });
 }
 
 // ---------------------------------------------------------- notifications --
@@ -414,20 +359,13 @@ function sendDesktopRing() {
 // envelope for their own browsers and cannot open it, and there is no account
 // with any of them to sign up for: that keypair is the whole arrangement.
 //
-// It is what turns a page into a telephone. The server keeps the line
+// It is what turns a page into a telephone. The server keeps the accounts
 // registered after the page has closed, so a call still arrives; this is how
 // somebody gets told that one has.
 
-// None of it is a setting. A telephone that rings is what this is for, so the
-// page arranges notifications on every visit and says so on the page itself
-// when it cannot. The one part that is not ours to decide is the browser's
-// permission, which only a person can give and only in answer to a touch, so
-// that is asked once at the first touch and the answer reported rather than
-// remembered.
-
 let swReg = null;
-let pushSub = null;    // the browser's subscription, which every room shares
-let pushReady = false; // the server is holding one for this call
+let pushSub = null;
+let pushReady = false;
 let pushDetail = '';
 let pushAsked = false;
 
@@ -498,7 +436,7 @@ async function initPush() {
         'the browser\'s settings for the site can undo';
       err('push: ' + pushDetail);
       // It can never show anything again, so the server should stop holding a
-      // subscription for it and stop keeping a line open on its behalf.
+      // subscription for it and stop keeping accounts registered on its behalf.
       try {
         await dropPush();
       } catch (e) {
@@ -546,7 +484,7 @@ async function askPush() {
 }
 
 // arrangePush subscribes, if this browser has not already, and tells the
-// server which room the subscription is for.
+// server which telephone the subscription is for.
 //
 // The server's key is checked against the one an existing subscription was
 // made with. A server that generated a new keypair cannot send to a
@@ -577,24 +515,22 @@ async function arrangePush() {
   const sent = await fetch('/api/push/subscribe', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ room: ROOM, subscription: sub.toJSON() }),
+    body: JSON.stringify({ phone: PHONE, subscription: sub.toJSON() }),
   });
   if (!sent.ok) throw new Error('the server refused the subscription');
 
-  // The worker is told the room as well, because it is the one still around
-  // when the browser decides to replace the subscription with nothing open.
-  if (swReg.active) swReg.active.postMessage({ type: 'push-room', room: ROOM });
+  // The worker is told which telephone this is as well, because it is the one
+  // still around when the browser decides to replace the subscription with
+  // nothing open.
+  if (swReg.active) swReg.active.postMessage({ type: 'push-phone', phone: PHONE });
   pushReady = true;
-  // And the server is told which subscription is this browser's own, so that
-  // ringing the room does not ring the handset placing the call.
-  sendPushEndpoint();
   pushDetail = '';
   log('push: subscribed through ' + serviceOf(sub.endpoint));
 }
 
-// dropPush tells the server to stop, for this room. It is what a browser that
-// has had its permission taken away owes the server, which would otherwise
-// hold a telephone line open to notify something that can never be notified.
+// dropPush tells the server to stop. It is what a browser that has had its
+// permission taken away owes the server, which would otherwise hold accounts
+// registered in order to notify something that can never be notified.
 async function dropPush() {
   const sub = pushSub || (swReg && await swReg.pushManager.getSubscription());
   pushReady = false;
@@ -602,9 +538,9 @@ async function dropPush() {
   await fetch('/api/push/unsubscribe', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ room: ROOM, endpoint: sub.endpoint }),
+    body: JSON.stringify({ phone: PHONE, endpoint: sub.endpoint }),
   });
-  if (swReg && swReg.active) swReg.active.postMessage({ type: 'push-forget', room: ROOM });
+  if (swReg && swReg.active) swReg.active.postMessage({ type: 'push-forget' });
 }
 
 // serviceOf is the host of a push endpoint. The rest of it is the capability
@@ -630,13 +566,13 @@ async function testPush() {
     const res = await fetch('/api/push/test', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ room: ROOM }),
+      body: JSON.stringify({ phone: PHONE }),
     });
     if (!res.ok) throw new Error('the server answered ' + res.status);
     const { tried } = await res.json();
     if (!tried || !tried.length) {
-      pushDetail = 'the server has no subscription for this call, so nothing was sent';
-      err('push: the server has nothing to send to for this call');
+      pushDetail = 'the server has no subscription for this telephone, so nothing was sent';
+      err('push: the server has nothing to send to');
     } else {
       const failed = tried.filter((t) => t.error);
       if (!failed.length) {
@@ -659,13 +595,13 @@ async function testPush() {
 }
 
 // renderPushWarning is the line on the page itself, for the case that has no
-// symptom until it is too late: a telephone line that works while you are
-// looking at it and goes quiet the moment the page is closed. It says so while
-// the phone is still in your hand rather than after the call was missed.
+// symptom until it is too late: a telephone that works while you are looking
+// at it and goes quiet the moment the page is closed. It says so while the
+// phone is still in your hand rather than after the call was missed.
 function renderPushWarning() {
   const warn = $('push-warn');
   if (!warn) return;
-  const expectingCalls = sipSettings.enabled && sipSettings.register !== false;
+  const expectingCalls = accounts.some((a) => a.state === 'registered' || a.state === 'registering');
   if (!expectingCalls || pushReady) {
     warn.hidden = true;
     return;
@@ -701,15 +637,14 @@ function renderPush() {
     return;
   }
   note.textContent = pushReady
-    ? 'This device is notified when a call comes in, and the server holds the ' +
-      'telephone line open after you close the page.'
+    ? 'This device is notified when a call comes in, and the server keeps the ' +
+      'accounts registered after you close the page.'
     : 'Arranging notifications, so calls arrive with this page closed.';
 }
 
-// onWorkerMessage is a push the worker did not turn into a notification,
-// because this page was in front of somebody at the time. It is also the news
-// that a call is waiting, which a page whose socket died while it was in the
-// background would otherwise be the last to hear.
+// onWorkerMessage is a push the worker turned into a notification. It is also
+// the news that a call is waiting, which a page whose socket died while it was
+// in the background would otherwise be the last to hear.
 function onWorkerMessage(e) {
   const msg = e.data || {};
   if (msg.type !== 'push-ring') return;
@@ -724,8 +659,7 @@ function onWorkerMessage(e) {
 let notified = false;
 
 function hushNotification() {
-  const ringing = state === 'idle' && peerActive;
-  if (ringing) {
+  if (call.state === 'incoming') {
     notified = true;
     return;
   }
@@ -768,7 +702,6 @@ async function armRinger() {
   try {
     const status = await navigator.permissions.query({ name: 'microphone' });
     permission = status.state;
-    // If the grant arrives later, take the chance to arm the ringer then.
     status.onchange = () => {
       permission = status.state;
       if (status.state === 'granted') primeRinger();
@@ -788,7 +721,18 @@ async function armRinger() {
         'decision", and it will ring by itself from then on');
   }
   log('ringer: or set this site\'s autoplay permission to allow audio');
-  log('ringer: the overlay is asking for the click that lifts this');
+  log('ringer: the opening screen is asking for the click that lifts this');
+}
+
+// primeRinger arms the ringer on the first interaction of any kind, so a call
+// arriving later can actually be heard.
+function primeRinger() {
+  ensureRingCtx().then((ready) => {
+    if (ready && ringWanted === 'incoming' && ringOsc.length === 0) {
+      startTone(ringCtx, 'incoming');
+      log('ringer: released by your click, ringing now');
+    }
+  });
 }
 
 // callSession tells the system that this is a telephone call rather than
@@ -868,191 +812,239 @@ function releaseScreen() {
   wakeLock = null;
 }
 
-// showRingGate asks for the one click the browser insists on before a page may
-// make a sound, and says plainly why it is asking. The click is the whole
-// point, so any click on the overlay will do. The rest of the phone carries on
-// behind it, so ignoring it costs ringing and nothing else.
-function showRingGate() {
-  const gate = $('gate');
-  gate.hidden = false;
-  log('ringer: waiting for a click, which is the only thing that lets a page ring');
-
-  let dismissed = false;
-  gate.onclick = async () => {
-    if (dismissed) return;
-    dismissed = true;
-    gate.hidden = true;
-    enterFullscreen(); // first, while the tap still counts as one
-    if (await ensureRingCtx()) {
-      ok('ringer: armed by your click, this phone can ring now');
-      primeRinger(); // a call may already have been waiting for this
-    } else {
-      err('ringer: still blocked, set this site\'s autoplay permission to allow audio');
-    }
-  };
-}
-
-// primeRinger arms the ringer on the first interaction of any kind, so a call
-// arriving later can actually be heard.
-function primeRinger() {
-  ensureRingCtx().then((ready) => {
-    // A ring that was held back when it started should begin now rather than
-    // wait for the call to change state again.
-    if (ready && ringWanted === 'incoming' && ringOsc.length === 0) {
-      startTone(ringCtx, 'incoming');
-      log('ringer: released by your click, ringing now');
-    }
-  });
-}
-
-function updateRinging() {
-  // Either party may place the call, so the ring follows the green key rather
-  // than the line: the one who pressed it first is the caller and hears
-  // ringback, and the other one's phone rings until it picks up.
-  // A call arriving outranks the tail of a busy tone. The far end hanging up
-  // and calling straight back is common, and a leftover tone must not swallow
-  // the ring that follows it.
-  let want = null;
-  if (state === 'idle' && peerActive) want = 'incoming';
-  else if (busyActive()) want = 'busy';
-  else if (state === 'live' && !peerActive && !earlyMedia) want = 'ringback';
-
-  if (want === ringWanted) return;
-  ringWanted = want;
-  stopTone();
-
-  if (want === 'incoming') startTitleFlash();
-  else stopTitleFlash();
-
-  if (!want) {
-    log('ringer: stopped');
-    return;
-  }
-  if (want === 'busy') {
-    const c = ctx || ringCtx;
-    if (c) {
-      startTone(c, 'busy');
-      log('ringer: busy tone, the other party hung up');
-    }
-    return;
-  }
-  if (want === 'ringback') {
-    // The caller just clicked to pick up, so the call context is running.
-    if (ctx) {
-      startTone(ctx, 'ringback');
-      log('ringer: ringback, waiting for the other party' +
-          (peerId ? ' to answer' : ' to arrive'));
-    }
-    return;
-  }
-  ensureRingCtx().then((ready) => {
-    if (ringWanted !== 'incoming') return; // the call moved on while we waited
-    if (!ready) {
-      if (!ringComplained) {
-        ringComplained = true;
-        log('ringer: the browser holds audio until this page is clicked once');
-      }
-      return;
-    }
-    startTone(ringCtx, 'incoming');
-    log('ringer: the other party is calling');
-  });
-}
-
 // --------------------------------------------------------------- rendering --
+
+// stateOf maps an account's state to the three colours a person reads without
+// having to know any of the words behind them.
+function stateOf(a) {
+  switch (a.state) {
+    case 'registered':
+    case 'outbound':
+      return 'on';
+    case 'registering':
+      return 'work';
+    case 'failed':
+    case 'unreadable':
+      return 'bad';
+    default:
+      return '';
+  }
+}
+
+// usable reports whether an account can carry a call out.
+function usable(a) {
+  return a.state === 'registered' || a.state === 'outbound';
+}
+
+function dialable() {
+  return connected && accounts.some(usable);
+}
+
+// currentAccount is the line the dialer is pointed at.
+function currentAccount() {
+  return accounts.find((a) => a.id === dialFrom && usable(a)) ||
+    accounts.find(usable) || null;
+}
+
+function renderAccounts() {
+  // The badge in the header: the worst thing any account is doing, because
+  // that is the one worth a person's attention.
+  const chip = $('lines-chip');
+  const text = $('lines-chip-text');
+  const up = accounts.filter(usable).length;
+  const bad = accounts.filter((a) => stateOf(a) === 'bad').length;
+  const busy = accounts.filter((a) => stateOf(a) === 'work').length;
+  let cls = '';
+  let label = 'no accounts';
+  if (accounts.length === 0) {
+    label = 'add an account';
+  } else if (bad) {
+    cls = 'bad';
+    label = bad + (bad === 1 ? ' account failed' : ' accounts failed');
+  } else if (busy) {
+    cls = 'work';
+    label = 'registering';
+  } else if (up) {
+    cls = 'on';
+    label = up === 1 ? accounts.find(usable).name : up + ' lines';
+  }
+  chip.className = 'chip ' + cls;
+  text.textContent = label;
+
+  // The rows on the opening screen: one per line of the configuration.
+  const list = $('account-list');
+  list.textContent = '';
+  for (const a of accounts) {
+    const row = document.createElement('button');
+    row.className = 'line ' + stateOf(a);
+    const dot = document.createElement('i');
+    const body = document.createElement('div');
+    const name = document.createElement('b');
+    name.textContent = a.name || ('line ' + a.line);
+    const under = document.createElement('small');
+    under.textContent = a.address ? a.address + ' — ' + a.server : a.config;
+    body.append(name, under);
+    if (a.detail) {
+      const why = document.createElement('small');
+      const em = document.createElement('em');
+      em.textContent = a.state + ': ' + a.detail;
+      why.append(em);
+      body.append(why);
+    }
+    if (a.warnings && a.warnings.length) {
+      const ignored = document.createElement('small');
+      ignored.textContent = 'ignored: ' + a.warnings.join(', ');
+      body.append(ignored);
+    }
+    row.append(dot, body);
+    row.onclick = () => openEditor(a);
+    list.append(row);
+  }
+  $('account-empty').hidden = accounts.length > 0;
+
+  // A refused registration is nearly always a wrong password, and the badge is
+  // too small to say so. Put what the registrar answered on the page itself,
+  // where it is read, and let it lead back to the line that caused it.
+  const failed = accounts.find((a) => stateOf(a) === 'bad');
+  $('line-error').hidden = !failed;
+  if (failed) {
+    $('line-error-text').textContent = (failed.name || 'an account') + ': ' +
+      (failed.detail || 'registration failed');
+  }
+
+  renderPicker();
+  renderGateLead();
+}
+
+// renderPicker keeps the dialer's choice of line in step with the accounts,
+// remembering the one that was picked wherever it has moved to.
+function renderPicker() {
+  const pick = $('account-pick');
+  const options = accounts.filter(usable);
+  const wanted = dialFrom;
+  pick.textContent = '';
+  for (const a of options) {
+    const o = document.createElement('option');
+    o.value = a.id;
+    o.textContent = 'from: ' + a.name;
+    pick.append(o);
+  }
+  if (options.length === 0) {
+    const o = document.createElement('option');
+    o.value = '';
+    o.textContent = accounts.length ? 'no line is up yet' : 'no accounts configured';
+    pick.append(o);
+  }
+  if (options.some((a) => a.id === wanted)) pick.value = wanted;
+  else if (options.length) dialFrom = pick.value = options[0].id;
+  else dialFrom = '';
+  // With one line there is nothing to choose, and a select that cannot be
+  // changed is still worth showing: it says which line the call goes out on.
+  pick.disabled = options.length < 2 || call.state !== 'idle';
+}
+
+function renderGateLead() {
+  const lead = $('gate-lead');
+  if (!accounts.length) {
+    lead.textContent = 'This telephone has no accounts yet. Add one and it can be rung.';
+    return;
+  }
+  const bad = accounts.filter((a) => stateOf(a) === 'bad').length;
+  const busy = accounts.filter((a) => stateOf(a) === 'work').length;
+  const up = accounts.filter(usable).length;
+  if (busy) {
+    lead.textContent = 'Registering ' + accounts.length +
+      (accounts.length === 1 ? ' account.' : ' accounts.');
+  } else if (bad) {
+    lead.textContent = bad + (bad === 1 ? ' account is not working.' : ' accounts are not working.') +
+      ' Tap one to see what the server said.';
+  } else if (up) {
+    lead.textContent = up === 1 ? 'One line, ready.' : up + ' lines, ready.';
+  } else {
+    lead.textContent = 'None of these accounts is up.';
+  }
+}
+
+// callLabel is who is on the other end of the call, as far as anybody here
+// knows.
+function callLabel() {
+  if (call.name && call.number) return call.name + ' (' + call.number + ')';
+  return call.name || call.number || 'the far end';
+}
 
 function render() {
   const status = $('status');
-  const call = $('call');
-
-  // Remember that a real conversation happened, so a departure can be told
-  // apart from somebody who never picked up in the first place.
-  if (state === 'live' && peerActive) everConnected = true;
+  const key = $('call');
 
   let cls = 'idle';
   let msg = '';
-  switch (state) {
-    case 'boot':
-      msg = 'starting';
-      break;
-    case 'idle':
-      if (peerActive) { cls = 'ringing'; msg = 'incoming call from: ' + peerLabel(); }
-      // A number in the field is what the green key rings, so say that
-      // rather than talking about the room it is standing in front of.
-      else if (dialNumber.trim()) msg = 'press the green key to call: ' + dialNumber.trim();
-      else if (!peerId) msg = 'press the green key to start the call';
-      else msg = 'press the green key to call: ' + peerLabel();
-      break;
-    case 'live':
-      if (busyActive()) { cls = 'ended'; msg = 'the other party hung up'; }
-      else if (!peerId) { cls = 'ringing'; msg = 'on the line, nobody else here yet'; }
-      else if (!peerActive) {
+  if (!booted) {
+    cls = 'error';
+    msg = bootError || 'starting';
+  } else if (!connected) {
+    cls = 'ended';
+    msg = 'not connected to the server';
+  } else {
+    switch (call.state) {
+      case 'idle':
+        if (busyActive()) { cls = 'ended'; msg = 'the call ended'; }
+        else if (!accounts.length) msg = 'add an account to make a call';
+        else if (!dialable()) msg = 'waiting for a line to come up';
+        else if (dialNumber.trim()) msg = 'press the green key to call: ' + dialNumber.trim();
+        else msg = 'ready';
+        break;
+      case 'incoming':
         cls = 'ringing';
-        msg = earlyMedia ? 'connecting: ' + peerLabel() : 'ringing: ' + peerLabel();
-      }
-      else { cls = 'live'; msg = peerMuted ? 'connected, they are muted' : 'connected'; }
-      break;
-    case 'ended':
-      cls = 'ended';
-      msg = 'call ended';
-      break;
-    case 'error':
-      cls = 'error';
-      msg = stateError || 'error';
-      break;
+        msg = 'incoming on ' + (call.label || 'a line') + ': ' + callLabel();
+        break;
+      case 'calling':
+        cls = 'ringing';
+        msg = 'calling ' + callLabel();
+        break;
+      case 'ringing':
+        cls = 'ringing';
+        msg = 'ringing ' + callLabel();
+        break;
+      case 'early':
+        cls = 'ringing';
+        msg = 'connecting: ' + callLabel();
+        break;
+      case 'up':
+        cls = 'live';
+        msg = 'connected to ' + callLabel() + (call.codec ? ' — ' + call.codec : '');
+        break;
+    }
   }
   status.className = 'status ' + cls;
   $('status-text').textContent = msg;
 
-  const live = state === 'live';
-  call.className = 'key big ' + (live ? 'hangup' : 'answer') +
-    (state === 'idle' && peerActive ? ' ring' : '');
-  call.title = live ? 'hang up' : (peerActive ? 'answer' : 'call');
-  call.disabled = state === 'boot' || state === 'error';
+  // The microphone being live is part of this: a dial that has gone out and
+  // not been answered yet is still a call to be able to give up on, and the
+  // key that gives it up is the red one.
+  const onCall = call.state !== 'idle' || audioUp;
+  const answering = call.state === 'incoming';
+  key.className = 'key big ' + (onCall && !answering ? 'hangup' : 'answer') +
+    (answering ? ' ring' : '');
+  key.title = answering ? 'answer' : onCall ? 'hang up' : 'call';
+  key.disabled = !booted || (!onCall && !dialable());
 
-  const role = $('role');
-  // Who holds the line, which is a fact about the room rather than a
-  // permission: either party may press the green key. The telephone line
-  // chip stands in the same corner and means something else by "line", so
-  // the badge steps aside whenever that chip is up. Until the room has said
-  // who arrived first the badge is only the way into the settings, and there
-  // has to be one of those on the page at all times, so it says so instead.
-  const seated = state !== 'boot' && state !== 'error';
-  role.hidden = sipSettings.enabled;
-  role.textContent = seated ? (isFirst ? 'your line' : 'their line') : 'settings';
-  role.classList.toggle('owns', seated && isFirst);
-
-  $('mute').disabled = !live;
+  $('mute').disabled = call.state !== 'up';
   $('mute').classList.toggle('on', muted);
 
-  // The pad dials numbers and sends tones, and both of those need a
-  // telephone line. Without one there is nowhere for a digit to go, so every
-  // key that puts one there goes dead, an open pad closes itself, and the
-  // field goes back to being the room's name.
-  // While a call is up the pad sends tones down it rather than composing a
-  // number, so the field and its rubber have nothing left to do.
-  const dialable = lineActive();
-  $('dial-input').disabled = !dialable || live;
-  $('dial-back').disabled = !dialable || live;
-  for (const b of $('pad').children) b.disabled = !dialable;
-  if (!dialable && dialNumber) { dialNumber = ''; paintDial(); }
+  // The pad dials numbers and, once a call is up, sends the tones an IVR asks
+  // for. Without a line there is nowhere for a digit to go.
+  const canType = dialable() && call.state === 'idle';
+  $('number').disabled = !canType;
+  $('back').disabled = !canType;
+  for (const b of $('pad').children) b.disabled = !dialable();
+  if (!dialable() && dialNumber) { dialNumber = ''; paintDial(); }
 
-  renderLine();
+  $('speaker').disabled = call.state !== 'up' || !outputApi;
+  if (call.state !== 'up') $('devices').hidden = true;
+
   renderPushWarning();
-  // Walking out of a call by mistake is not a thing a telephone should let you
-  // do with one tap.
-  $('new-room').disabled = live;
-  $('speaker').disabled = !live || !outputApi;
-  if (!live) $('devices').hidden = true;
-
   updateRinging();
-  updateDesktopRing();
   hushNotification();
-}
-
-function setState(s) {
-  state = s;
-  render();
 }
 
 function paintMeters() {
@@ -1073,28 +1065,42 @@ function level(samples) {
 
 // latencyParts breaks the delay down into the pieces this program controls, so
 // the figure on screen can be explained rather than merely displayed.
+//
+// There is no round trip in it. A telephone call has no second browser to
+// bounce a timestamp off, and the network on the far side of the SIP server is
+// not this program's to measure; what is left is what happens here, which is
+// the part that can actually be acted on.
 function latencyParts() {
-  const network = rtt === null ? 0 : rtt / 2; // one way, half the measured trip
-  const buffer = queued * audio.frameMs;    // audio waiting in the jitter buffer
-  const frame = audio.frameMs;              // gathered before encoding can start
+  const buffer = queued * audio.frameMs;  // audio waiting in the jitter buffer
+  const frame = audio.frameMs;            // gathered before encoding can start
   const output = ctx ? (ctx.outputLatency || ctx.baseLatency || 0) * 1000 : 0;
-  return { network, buffer, frame, output, total: network + buffer + frame + output };
+  return { buffer, frame, output, total: buffer + frame + output };
+}
+
+// discardedShare is the fraction of the far end's audio that never reached the
+// ear: lost on the way, shed to give delay back, or dropped because it arrived
+// too late to be worth playing.
+function discardedShare() {
+  const gone = rxLost + shed + dropped;
+  const expected = rxPackets + rxLost;
+  if (expected <= 0) return null;
+  return gone / expected;
 }
 
 // grade colours a figure the way a call feels: comfortable, noticeable, bad.
-function grade(el, ms, fair, poor) {
+function grade(el, value, fair, poor) {
   el.classList.remove('good', 'fair', 'poor');
-  el.classList.add(ms >= poor ? 'poor' : ms >= fair ? 'fair' : 'good');
+  el.classList.add(value >= poor ? 'poor' : value >= fair ? 'fair' : 'good');
 }
 
 function paintFigures() {
   const latency = $('fig-latency');
   const buffer = $('fig-buffer');
-  const trip = $('fig-rtt');
+  const lost = $('fig-lost');
 
-  if (state !== 'live') {
-    for (const el of [latency, buffer, trip]) {
-      el.textContent = '\u2014';
+  if (call.state !== 'up' && call.state !== 'early') {
+    for (const el of [latency, buffer, lost]) {
+      el.textContent = '—';
       el.classList.remove('good', 'fair', 'poor');
     }
     return;
@@ -1107,22 +1113,22 @@ function paintFigures() {
   buffer.textContent = Math.round(p.buffer) + ' ms';
   grade(buffer, p.buffer, 100, 200);
 
-  if (rtt !== null) {
-    trip.textContent = Math.round(rtt) + ' ms';
-    grade(trip, rtt, 100, 250);
+  const share = discardedShare();
+  if (share === null) {
+    lost.textContent = '—';
+    lost.classList.remove('good', 'fair', 'poor');
   } else {
-    trip.textContent = '\u2014';
-    trip.classList.remove('good', 'fair', 'poor');
+    lost.textContent = (share * 100).toFixed(1) + ' %';
+    grade(lost, share * 100, 1, 5);
   }
 }
 
 function startTimer() {
   setInterval(() => {
-    if (state !== 'live') {
+    if (call.state !== 'up') {
       $('timer').textContent = '';
       return;
     }
-
     const s = Math.floor((performance.now() - callStart) / 1000);
     $('timer').textContent =
       String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
@@ -1201,7 +1207,7 @@ async function setupDecoder() {
 }
 
 // resetDecoder clears codec state when the stream on the wire restarts, which
-// happens whenever the other party reloads or a new one arrives.
+// happens at the start of every call.
 function resetDecoder() {
   rxTs = 0;
   lastSeq = null;
@@ -1209,7 +1215,7 @@ function resetDecoder() {
   gapTs.clear();
   if (playbackNode) playbackNode.port.postMessage('reset');
   // The resampler carries the tail of the previous stream in its history, and
-  // a new one has nothing to do with it.
+  // a new call has nothing to do with it.
   if (narrowband) narrowband.reset();
   if (!decoder || decoder.state === 'closed') return;
   try {
@@ -1252,17 +1258,21 @@ function setupGraph() {
     },
   });
   playbackNode.port.onmessage = (e) => {
-    if (e.data && e.data.stat) {
-      queued = e.data.queued;
-      if (e.data.underruns > underruns) {
-        underruns = e.data.underruns;
-        log('jitter: underrun, refilling buffer (' + underruns + ' total)');
-      }
-      if (e.data.shed > shed) {
-        const gave = (e.data.shed - shed) * audio.frameMs;
-        shed = e.data.shed;
-        log('jitter: buffer too deep, gave back ' + gave + 'ms of delay');
-      }
+    if (!e.data || !e.data.stat) return;
+    queued = e.data.queued;
+    if (e.data.underruns > underruns) {
+      underruns = e.data.underruns;
+      log('jitter: underrun, refilling buffer (' + underruns + ' total)');
+    }
+    if (e.data.shed > shed) {
+      const gave = (e.data.shed - shed) * audio.frameMs;
+      shed = e.data.shed;
+      log('jitter: buffer too deep, gave back ' + gave + 'ms of delay');
+    }
+    if (e.data.dropped > dropped) {
+      const lost = e.data.dropped - dropped;
+      dropped = e.data.dropped;
+      log('jitter: dropped ' + lost + ' frame(s) that arrived far too late');
     }
   };
 
@@ -1357,7 +1367,7 @@ async function selectOutput(deviceId, label) {
 // ----------------------------------------------------------- audio in, out --
 
 // onCaptured encodes one frame of microphone audio, with whichever codec the
-// other party turned out to speak.
+// call turned out to be running on.
 function onCaptured(pcm) {
   txLevel = muted ? 0 : level(pcm);
   if (codec !== 'opus') {
@@ -1396,7 +1406,7 @@ function onEncoded(chunk) {
 }
 
 // sendAudio frames one payload and sends it. The first byte says which codec
-// it is, so the far end never has to guess and neither side has to wait for a
+// it is, so the server never has to guess and neither side has to wait for a
 // handshake before it can change.
 function sendAudio(kind, payload) {
   if (!sock || sock.readyState !== WebSocket.OPEN) return;
@@ -1422,8 +1432,9 @@ function sendAudio(kind, payload) {
 }
 
 // setCodec switches what this page speaks. It is called when the server says
-// what the telephone at the other end negotiated, which it only learns once
-// the call is being set up.
+// what the far end negotiated, which it only learns once the call is being set
+// up. Nothing anywhere converts one codec into another: this end encodes what
+// the far end asked for, and the server forwards the bytes.
 function setCodec(name) {
   if (!CODEC_TYPE[name]) name = 'opus';
   if (name === codec && (name === 'opus' || narrowband)) return;
@@ -1468,8 +1479,8 @@ function onAudioMessage(buf) {
   let gapped = false;
   if (lastSeq !== null) {
     const gap = (seq - lastSeq - 1) >>> 0;
-    // A large value means reordering rather than loss; TCP rules that out, so
-    // only count small forward gaps.
+    // A large value means reordering rather than loss, so only count small
+    // forward gaps.
     if (gap > 0 && gap < 1000) {
       rxLost += gap;
       gapped = true;
@@ -1522,129 +1533,94 @@ function send(obj) {
   if (sock && sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(obj));
 }
 
-function sendState() {
-  send({ type: 'state', muted, active });
-}
-
 function onControl(msg) {
   switch (msg.type) {
     case 'hello':
-      selfId = msg.self;
-      peerId = msg.peer || null;
-      peerActive = false;
-      peerMuted = false;
-      isFirst = !!msg.first;
       if (msg.audio) audio = msg.audio;
+      if (msg.maxAccounts) maxAccounts = msg.maxAccounts;
       frameSize = Math.round(audio.sampleRate * audio.frameMs / 1000);
       frameUs = audio.frameMs * 1000;
-      ok('net: session ' + selfId + ' room ' + msg.room +
-         (isFirst ? ' (first here, you hold the line)' : ' (second here, they hold the line)'));
-      log('net: negotiated opus ' + audio.sampleRate + 'Hz ' + audio.channels + 'ch ' +
-          audio.frameMs + 'ms ' + audio.bitrate + 'bps');
-      // The server needs the account before it can register, and it holds it
-      // only in memory, so it is handed over again on every reconnect. The
-      // same goes for the subscription: the server keeps it against this
-      // connection, and a reconnect is a new one.
-      sendSipConfig();
-      sendPushEndpoint();
+      log('net: opus ' + audio.sampleRate + 'Hz ' + audio.channels + 'ch ' +
+          audio.frameMs + 'ms ' + audio.bitrate + 'bps, up to ' + maxAccounts + ' accounts');
+      if (!msg.push) log('net: this server has notifications switched off');
+      // The server needs the accounts before it can register, and it holds
+      // them in memory only, so they are handed over again on every visit and
+      // on every reconnect.
+      sendAccounts();
       break;
-    case 'role':
-      isFirst = !!msg.first;
-      log('role: ' + (isFirst ? 'you hold the line now'
-                              : 'the other party holds the line'));
-      break;
-    case 'peer-join':
-      peerId = msg.peer;
-      peerActive = false;
-      peerMuted = false;
-      clearBusy(); // somebody is back, stop beeping at the empty line
-      ok('peer: ' + peerId + ' joined');
-      resetDecoder();
-      break;
-    case 'peer-leave':
-      log('peer: ' + (msg.peer || peerId) + ' left');
-      peerId = null;
-      peerActive = false;
-      callerNumber = callerName = '';
-      earlyMedia = false;
-      setCodec('opus'); // the next party in this room is a browser until told otherwise
-      rxLevel = 0;
-      resetDecoder();
-      if (state === 'live' && everConnected) {
-        everConnected = false;
-        startBusy();
+    case 'accounts':
+      accounts = Array.isArray(msg.list) ? msg.list : [];
+      for (const a of accounts) {
+        const key = a.id + ':' + a.state + ':' + (a.detail || '');
+        if (reported.get(a.id) === key) continue;
+        reported.set(a.id, key);
+        log('line: ' + (a.name || 'line ' + a.line) + ' — ' + a.state +
+            (a.detail ? ': ' + a.detail : ''),
+            stateOf(a) === 'bad' ? 'err' : stateOf(a) === 'on' ? 'ok' : null);
       }
-      break;
-    case 'peer-codec':
-      // The far end is a telephone, and its network chose the codec. This is
-      // the only moment either side learns what to speak.
-      setCodec(msg.codec || 'opus');
-      break;
-    case 'peer-info':
-      callerNumber = msg.number || '';
-      callerName = msg.name || '';
-      if (callerNumber || callerName) log('line: the caller is ' + peerLabel());
-      break;
-    case 'sip-status':
-      sipStatus = msg;
-      log('line: ' + msg.state + (msg.detail ? ' \u2014 ' + msg.detail : '') +
-          (msg.account ? ' [' + msg.account + ']' : ''),
-          msg.state === 'failed' ? 'err' : msg.state === 'registered' ? 'ok' : null);
+      renderAccounts();
       render();
       break;
-    case 'sip-progress':
-      // The network is playing its own ringback, or an announcement saying
-      // why this call is not going to work. Either is worth more than a tone
-      // we generate, so stop making one over the top of it.
-      earlyMedia = true;
-      log('line: audio from the network, using it instead of our own ringback');
+    case 'call':
+      onCall(msg);
       break;
-    case 'sip-ended':
-      log('line: the telephone call ended' + (msg.detail ? ': ' + msg.detail : ''));
-      // A call that was refused, or that failed before it ever reached this
-      // room, has no party to say goodbye on its behalf. Without this the
-      // page sits listening to its own ringback at a line that is not there.
-      if (state === 'live' && !peerActive) {
-        hangUp(false);
-        startBusy();
+    case 'sip':
+      addSipLines(msg.lines || []);
+      break;
+    case 'note':
+      log('server: ' + msg.text, 'err');
+      break;
+  }
+}
+
+// reported remembers what has already been printed about each account, so a
+// status repeated on every reconnect does not fill the log.
+const reported = new Map();
+
+// onCall is the whole of what this page knows about the call it is on. The
+// server owns that state, because the telephone network does.
+function onCall(msg) {
+  const was = call.state;
+  call = msg;
+
+  if (msg.state !== 'idle') clearBusy();
+
+  if (was === 'idle' && msg.state !== 'idle') {
+    resetDecoder();
+    rxPackets = rxLost = shed = dropped = underruns = 0;
+    txPackets = txStalled = 0;
+    hungUpHere = false;
+  }
+  if (msg.codec) setCodec(msg.codec);
+
+  switch (msg.state) {
+    case 'incoming':
+      log('call: incoming on ' + (msg.label || 'a line') + ' from ' + callLabel());
+      break;
+    case 'calling':
+      log('call: dialling ' + (msg.number || ''));
+      break;
+    case 'ringing':
+      log('call: the far end is ringing');
+      break;
+    case 'early':
+      log('call: audio from the network, using it instead of our own ringback');
+      break;
+    case 'up':
+      if (was !== 'up') {
+        callStart = performance.now();
+        ok('call: connected' + (msg.codec ? ' on ' + msg.codec : ''));
+        keepScreenAwake();
       }
       break;
-    case 'peer-bye':
-      // The other party put its handset down. Do the same, and beep for a
-      // moment so it is clear the call ended rather than merely went quiet.
-      log('peer: hung up');
-      peerActive = false;
-      peerMuted = false;
-      rxLevel = 0;
-      resetDecoder();
-      if (state === 'live') {
-        hangUp(false);
-        startBusy();
+    case 'idle':
+      if (was !== 'idle') {
+        log('call: ended' + (msg.detail ? ': ' + msg.detail : ''));
+        stopAudio();
+        // A call that ended at the far end gets the tone that says so. One
+        // this handset put down does not: the person who did it knows.
+        if (!hungUpHere) startBusy();
       }
-      break;
-    case 'peer-state':
-      peerMuted = !!msg.muted;
-      peerActive = !!msg.active;
-      log('peer: ' + (peerActive ? 'picked up' : 'on the line') +
-          ', microphone ' + (peerMuted ? 'muted' : 'live'));
-      break;
-    case 'peer-echo':
-      // Hand the far side's own timestamp straight back to it.
-      send({ type: 'echo-reply', t: msg.t });
-      break;
-    case 'peer-echo-reply':
-      // Timer precision is deliberately coarse in browsers, so a loopback
-      // call legitimately measures zero. Zero is an answer, not a missing one.
-      rtt = Math.max(0, performance.now() - msg.t);
-      break;
-    case 'error':
-      err('server: ' + msg.code + ': ' + msg.message);
-      stateError = msg.message;
-      // A full room is not necessarily final. A party that dropped off the
-      // network still holds its slot until the server times it out, so this
-      // is worth waiting on; anything else is a real refusal.
-      if (msg.code === 'room_full') lineBusy = true;
-      else stopped = true;
       break;
   }
   render();
@@ -1653,8 +1629,8 @@ function onControl(msg) {
 // connect opens the socket and resolves once the server has said hello.
 function connect() {
   const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') +
-    location.host + '/ws/' + ROOM + '?s=' + SESSION;
-  log('net: connecting ' + url);
+    location.host + '/ws?p=' + PHONE;
+  log('net: connecting');
 
   return new Promise((resolve, reject) => {
     let greeted = false;
@@ -1674,6 +1650,8 @@ function connect() {
         onControl(msg);
         if (msg.type === 'hello' && !greeted) {
           greeted = true;
+          connected = true;
+          render();
           resolve();
         }
         return;
@@ -1686,37 +1664,29 @@ function connect() {
     sock.onclose = (e) => {
       log('net: closed code=' + e.code + (e.reason ? ' reason=' + e.reason : ''),
           e.code === 1000 ? null : 'err');
-      peerId = null;
-      peerActive = false;
+      connected = false;
+      // The call went with the socket, whatever it was doing.
+      if (call.state !== 'idle') {
+        call = { state: 'idle' };
+        stopAudio();
+      }
+      // 4001 is this telephone being opened somewhere else. Two tabs fighting
+      // over one set of registrations is worse than one tab that stops.
+      if (e.code === 4001) {
+        stopped = true;
+        bootError = 'this telephone was opened in another window';
+        booted = false;
+        err('net: ' + bootError);
+      }
+      render();
       if (!greeted) {
-        reject(new Error(stopped ? 'refused by the server' : 'closed before hello'));
+        reject(new Error('closed before hello'));
         return;
       }
       if (stopped) return;
       scheduleReconnect();
-      render();
     };
   });
-}
-
-// dial connects, waiting out a line that only looks full.
-async function dial() {
-  let wait = 1000;
-  for (let attempt = 1; attempt <= BUSY_ATTEMPTS; attempt++) {
-    lineBusy = false;
-    try {
-      await connect();
-      return true;
-    } catch (e) {
-      if (stopped || !lineBusy) throw e;
-      if (attempt === BUSY_ATTEMPTS) break;
-      log('net: the line is busy, trying again in ' + (wait / 1000).toFixed(1) + 's');
-      await sleep(wait);
-      wait = Math.min(wait * 1.6, 8000);
-    }
-  }
-  stopped = true;
-  return false;
 }
 
 function scheduleReconnect() {
@@ -1728,19 +1698,9 @@ function scheduleReconnect() {
   reconnectTimer = setTimeout(async () => {
     reconnectTimer = null;
     try {
-      if (!await dial()) {
-        stateError = 'the call is full';
-        setState('error');
-        return;
-      }
+      await connect();
       reconnectDelay = 1000;
-      resetDecoder();
-      sendState();
       ok('net: reconnected');
-      // Coming back from a dropped connection puts the phone on the line
-      // again, which means it is waiting for a call rather than finished.
-      if (state === 'ended') setState('idle');
-      else render();
     } catch (e) {
       reconnectDelay = Math.min(reconnectDelay * 2, 10000);
       scheduleReconnect();
@@ -1765,6 +1725,7 @@ function wakeSocket() {
 // -------------------------------------------------------------- the dialer --
 
 async function startAudio() {
+  if (audioUp) return;
   // Say what this is before asking for the microphone, because on a handset
   // the answer decides which hole the sound comes out of.
   callSession(true);
@@ -1807,9 +1768,15 @@ async function startAudio() {
   await setupDecoder();
   setupGraph();
   await routeOutput();
+  audioUp = true;
+  muted = false;
+  micTs = 0;
+  txSeq = 0;
 }
 
 function stopAudio() {
+  if (!audioUp) return;
+  audioUp = false;
   try {
     if (encoder && encoder.state !== 'closed') encoder.close();
     if (decoder && decoder.state !== 'closed') decoder.close();
@@ -1838,115 +1805,89 @@ function stopAudio() {
   muted = false;
   outputApi = null;
   outputs = [];
+  queued = 0;
+  setCodec('opus');
 }
 
-async function pickUp() {
-  $('call').disabled = true;
-  log(peerActive ? 'call: answering' : 'call: placing the call');
+// bringUpAudio starts the microphone inside the click that asked for a call,
+// which is what keeps the autoplay policy out of the way. It reports whether
+// there is anything to talk with.
+async function bringUpAudio() {
   try {
     await startAudio();
+    return true;
   } catch (e) {
-    err('panic: ' + (e.name === 'NotAllowedError' ? 'microphone permission denied' : e.message));
-    stateError = 'could not start audio';
+    err('call: ' + (e.name === 'NotAllowedError'
+      ? 'the microphone was refused, and a call needs one'
+      : e.message));
     stopAudio();
-    setState('error');
-    return;
+    return false;
   }
-  active = true;
-  callStart = performance.now();
-  sendState();
-  setState('live');
-  keepScreenAwake();
-  ok('call: audio running, press m to mute');
 }
 
-// hangUp puts the handset down. The line stays open, because the socket is
-// what keeps this browser on its call URL and a phone that has hung up is
-// still a phone that can be rung. Closing the socket instead is what leaves
-// the room, and after that nothing can reach this page until somebody presses
-// a key: the other party's ring would arrive at a browser that is no longer
-// there to hear it.
-//
-// tell is false when the far end is the one that ended the call, so that a
-// goodbye is not bounced straight back at it.
-function hangUp(tell = true) {
+async function answerCall() {
+  if (call.state !== 'incoming') return;
+  $('call').disabled = true;
+  log('call: answering');
+  if (!await bringUpAudio()) {
+    render();
+    return;
+  }
+  send({ type: 'answer' });
+  render();
+}
+
+async function placeCall() {
+  const target = dialNumber.trim();
+  if (!target) {
+    log('call: type a number first');
+    return;
+  }
+  const from = currentAccount();
+  if (!from) {
+    err('call: none of the accounts is up, so there is no line to call on');
+    return;
+  }
+  $('call').disabled = true;
+  if (!await bringUpAudio()) {
+    render();
+    return;
+  }
+  send({ type: 'dial', account: from.id, target });
+  log('call: dialling ' + target + ' from ' + from.name);
+  // The number has gone to the call, so the field is clear for the next one
+  // rather than quietly prefixing it with this one.
+  setDial('');
+  render();
+}
+
+function hangUp() {
+  hungUpHere = true;
   log('call: hanging up');
-  stopTone();
-  ringWanted = null;
-  clearBusy();
-  everConnected = false;
-  const wasLive = state === 'live';
-  active = false;
-  earlyMedia = false;
-  callerNumber = callerName = '';
-  // Say plainly that the call is over rather than only that the microphone
-  // stopped, or the other party reads it as a call it is still placing and
-  // sits there listening to ringback.
-  if (tell && wasLive && peerId) send({ type: 'bye' });
-  sendState();
+  send({ type: 'hangup' });
   stopAudio();
-  peerActive = false;
-  if (sock && sock.readyState === WebSocket.OPEN) {
-    setState('idle'); // back to waiting, still reachable
-    return;
-  }
-  // The connection itself is what went away. Climb back onto the line rather
-  // than sitting there waiting to be told to: a phone that has hung up should
-  // become reachable again without anybody touching it.
-  setState('ended');
-  if (!stopped) scheduleReconnect();
+  call = { state: 'idle' };
+  render();
 }
 
-async function onCallKey() {
-  if (state === 'live') return hangUp();
-  if (state === 'ended') {
-    log('call: redialling');
-    stopped = false;
-    reconnectDelay = 1000;
-    try {
-      await dial();
-    } catch (e) {
-      err('panic: ' + e.message);
-      stateError = 'could not reach the server';
-      setState('error');
-      return;
-    }
-    setState('idle');
-  }
-  // A number in the field is a number to ring. An empty field is the room,
-  // which is what the placeholder has been saying all along.
-  if (dialNumber.trim() && lineActive()) return dialOut();
-
-  // Picking the handset up with nobody on the line is placing a call, and the
-  // other party may not have the page open to hear it. Answering one is not,
-  // and neither is dialling a number down the telephone line, which is why
-  // the page says which of the three this is rather than leaving the server
-  // to tell them apart from a state message they all send.
-  const calling = !peerActive;
-  await pickUp();
-  if (calling && state === 'live') send({ type: 'ring' });
+function onCallKey() {
+  if (call.state === 'incoming') return answerCall();
+  // audioUp with no call is a dial that went out and has not come back yet.
+  // Pressing the key again gives it up rather than starting another one.
+  if (call.state !== 'idle' || audioUp) return hangUp();
+  return placeCall();
 }
 
 function toggleMute() {
-  if (state !== 'live') return;
+  if (call.state !== 'up') return;
   muted = !muted;
   if (micTrack) micTrack.enabled = !muted;
-  sendState();
+  send({ type: 'mute', muted });
   log('mic: ' + (muted ? 'muted' : 'live'));
   render();
 }
 
 // ------------------------------------------------------------------- stats --
-
-function startEchoProbe() {
-  setInterval(() => {
-    if (state !== 'live' || !peerId) {
-      rtt = null;
-      return;
-    }
-    send({ type: 'echo', t: performance.now() });
-  }, 2000);
-}
 
 let lastStat = { tx: 0, rx: 0, at: performance.now() };
 function startStats() {
@@ -1959,301 +1900,175 @@ function startStats() {
     lastStat = { tx: txBytes, rx: rxBytes, at: now };
     if (!moved) return;
     const p = latencyParts();
-    log('lat: mouth to ear about ' + Math.round(p.total) + 'ms = net ' +
-        Math.round(p.network) + ' + jitter ' + Math.round(p.buffer) +
-        ' + frame ' + Math.round(p.frame) + ' + output ' + Math.round(p.output));
+    const share = discardedShare();
+    log('lat: mouth to ear about ' + Math.round(p.total) + 'ms = jitter ' +
+        Math.round(p.buffer) + ' + frame ' + Math.round(p.frame) +
+        ' + output ' + Math.round(p.output));
     log('stat: tx ' + txPackets + 'p ' + txKbps.toFixed(1) + 'kbit/s | ' +
         'rx ' + rxPackets + 'p ' + rxKbps.toFixed(1) + 'kbit/s | ' +
         'jbuf ' + queued + 'f/' + queued * audio.frameMs + 'ms' +
-        (rtt === null ? '' : ' | rtt ' + rtt.toFixed(0) + 'ms') +
-        ' | shed ' + shed + ' | underruns ' + underruns +
-        ' | lost ' + rxLost +
+        ' | lost ' + rxLost + ' | shed ' + shed + ' | dropped ' + dropped +
+        ' | underruns ' + underruns +
+        (share === null ? '' : ' | discarded ' + (share * 100).toFixed(1) + '%') +
         (txStalled ? ' | tx-stalled ' + txStalled : ''));
   }, 5000);
 }
 
-// ------------------------------------------------------- the telephone line --
+// ---------------------------------------------------------- the accounts ----
 
-// The account this server registers with on our behalf. It is kept in this
-// browser, because it belongs to the person sitting here rather than to the
-// server: the server holds it only while this page is open, and a second
-// browser opening the same call URL has its own, or none.
-const SIP_KEY = 'websocket-audio-server.sip';
+// The accounts are kept in this browser, because they belong to the person
+// sitting here rather than to the server: the server is handed them over the
+// socket, holds them in memory for as long as it is keeping the registrations
+// standing, and never writes them anywhere.
+const CONFIG_KEY = 'websocket-audio-server.accounts';
 
-const BLANK_SIP = {
-  enabled: false,
-  server: '',
-  port: 5060,
-  transport: 'udp',
-  domain: '',
-  user: '',
-  authUser: '',
-  password: '',
-  displayName: '',
-  register: true,
-  expires: 300,
-};
-
-function loadSip() {
+function loadConfig() {
   try {
-    const raw = localStorage.getItem(SIP_KEY);
-    if (!raw) return { ...BLANK_SIP };
-    return { ...BLANK_SIP, ...JSON.parse(raw) };
+    return localStorage.getItem(CONFIG_KEY) || '';
   } catch (e) {
-    // Private mode, storage switched off, or something else wrote nonsense
-    // here. A phone with no line is still a phone.
-    return { ...BLANK_SIP };
+    return '';
   }
 }
 
-let sipSettings = loadSip();
+let configText = loadConfig();
 
-function saveSip() {
+function saveConfig(text) {
+  configText = text;
   try {
-    localStorage.setItem(SIP_KEY, JSON.stringify(sipSettings));
+    localStorage.setItem(CONFIG_KEY, text);
   } catch (e) {
-    err('line: could not save the settings: ' + e.message);
+    err('accounts: could not save them in this browser: ' + e.message);
   }
 }
 
-// An account can also arrive in the URL, which is what lets a QR code stand in
-// for typing eleven fields into a telephone by hand. It is one parameter
-// holding the whole JSON config, base64url encoded: a QR code grows with every
-// character, and a dozen separate query parameters is a wall of squares that
-// no camera reads on the first try.
-const SIP_PARAM = 'sip';
-
-// sanitizeSip keeps whatever the URL carried to the shape the rest of the
-// phone expects. The server is handed this straight afterwards, so a field of
-// the wrong type has to be turned into the right one here rather than found
-// out over there.
-function sanitizeSip(raw) {
-  const text = (v) => (v == null ? '' : String(v).trim());
-  const whole = (v, fallback, min) => {
-    const n = parseInt(v, 10);
-    return Number.isFinite(n) && n >= min ? n : fallback;
-  };
-  const transport = text(raw.transport).toLowerCase();
-  return {
-    // A config that carries a server means to be used, so the line comes up
-    // unless the config says otherwise in as many words.
-    enabled: raw.enabled === undefined ? !!text(raw.server) : !!raw.enabled,
-    server: text(raw.server),
-    port: whole(raw.port, 5060, 1),
-    transport: transport === 'tcp' ? 'tcp' : 'udp',
-    domain: text(raw.domain),
-    user: text(raw.user),
-    authUser: text(raw.authUser),
-    password: raw.password == null ? '' : String(raw.password),
-    displayName: text(raw.displayName),
-    register: raw.register !== false,
-    expires: whole(raw.expires, 300, 30),
-  };
+// sendAccounts hands them to the server, which is the only way it can register
+// on our behalf. It goes over the same socket the call does.
+function sendAccounts() {
+  send({ type: 'accounts', config: configText });
 }
 
-// decodeSipParam reads the JSON back out of the parameter. base64url is base64
-// with two of its characters swapped for ones a URL leaves alone and the
-// padding dropped, so both go back before the browser will look at it.
-function decodeSipParam(param) {
-  const b64 = param.replace(/-/g, '+').replace(/_/g, '/');
-  const bin = atob(b64 + '='.repeat((4 - b64.length % 4) % 4));
-  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
-  return JSON.parse(new TextDecoder().decode(bytes));
+// ------------------------------------------------------------- the sip log --
+
+// Every SIP message every account sent and received, in the order it happened.
+// One log rather than one each: what a person opens this for is nearly always
+// a question about order.
+const SIP_LINES = 400;
+let sipLines = [];
+let sipFilter = '';   // an account's name, or empty for all of them
+
+function addSipLines(lines) {
+  if (!lines.length) return;
+  sipLines = sipLines.concat(lines);
+  if (sipLines.length > SIP_LINES) sipLines = sipLines.slice(-SIP_LINES);
+  if (!$('editor').hidden) renderSipLog();
 }
 
-// applyUrlConfig takes the account out of the URL and puts it where a typed
-// one would have gone. It runs before the socket is open, so the server hears
-// about it on the hello like any other account.
-function applyUrlConfig() {
-  const url = new URL(location.href);
-  const param = url.searchParams.get(SIP_PARAM);
-  if (param === null) return;
+function renderSipLog() {
+  const box = $('siplog');
+  const atTail = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
+  box.textContent = '';
 
-  // The password has been read, so it leaves the address bar before anything
-  // can copy it, share it, or leave it standing in the history.
-  url.searchParams.delete(SIP_PARAM);
-  history.replaceState(null, '', url.pathname + url.search + url.hash);
+  const shown = sipFilter ? sipLines.filter((l) => l.account === sipFilter) : sipLines;
+  $('siplog-all').hidden = !sipFilter;
+  $('siplog-title').textContent = sipFilter ? 'sip log: ' + sipFilter : 'sip log';
 
-  let raw;
-  try {
-    raw = decodeSipParam(param);
-  } catch (e) {
-    err('line: the account in the url is not base64url encoded json');
+  if (!shown.length) {
+    const none = document.createElement('div');
+    none.className = 'none';
+    none.textContent = sipLines.length
+      ? 'nothing from this account yet'
+      : 'nothing yet. Saving an account starts it registering, and every ' +
+        'message either way lands here.';
+    box.append(none);
     return;
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    err('line: the account in the url is not a json object');
-    return;
+  for (const line of shown) {
+    const entry = document.createElement('div');
+    entry.className = 'entry ' + (line.dir || 'ev');
+    const who = document.createElement('span');
+    who.className = 'who';
+    const arrow = line.dir === 'tx' ? '→' : line.dir === 'rx' ? '←' : '•';
+    who.textContent = clock(line.at) + ' ' + arrow + ' ' + line.account;
+    const body = document.createElement('span');
+    body.className = 'body';
+    body.textContent = line.text;
+    entry.append(who, body);
+    box.append(entry);
   }
-
-  sipSettings = sanitizeSip(raw);
-  saveSip();
-  log('line: taken from the url: ' + (sipSettings.enabled
-    ? sipSettings.user + '@' + (sipSettings.domain || sipSettings.server)
-    : 'switched off'));
+  if (atTail) box.scrollTop = box.scrollHeight;
 }
 
-// sendPushEndpoint names this browser's subscription to the server. It goes
-// over the call's own socket rather than with the subscription, because it is
-// about this connection rather than about the room: the server needs to know
-// which of a room's subscriptions belongs to the party it is talking to.
-function sendPushEndpoint() {
-  if (!pushSub) return;
-  send({ type: 'push', endpoint: pushSub.endpoint });
+function clock(ms) {
+  const d = new Date(ms || Date.now());
+  return String(d.getHours()).padStart(2, '0') + ':' +
+    String(d.getMinutes()).padStart(2, '0') + ':' +
+    String(d.getSeconds()).padStart(2, '0');
 }
 
-// sendSipConfig hands the account to the server, which is the only way it can
-// log in for us. It goes over the same socket the call does.
-function sendSipConfig() {
-  if (!sock || sock.readyState !== WebSocket.OPEN) return;
-  send({ type: 'sip-configure', sip: sipSettings });
-}
+// ------------------------------------------------------------ the screens ---
 
-// peerLabel is who the other party is, preferring the name a telephone network
-// supplied over the anonymous id a browser gets.
-function peerLabel() {
-  if (callerName && callerNumber) return callerName + ' (' + callerNumber + ')';
-  return callerName || callerNumber || peerId || 'nobody';
-}
-
-// lineActive reports whether the telephone line can actually carry a call.
-// A line that was told not to register never reaches "registered": it settles
-// on "off" once the transport is up, and that is as ready as it gets.
-function lineActive() {
-  if (!sipSettings.enabled) return false;
-  const s = (sipStatus && sipStatus.state) || '';
-  return s === 'registered' || (!sipSettings.register && s === 'off');
-}
-
-// renderLine draws the badge that says where the line stands, which is the
-// only part of the telephone that is worth screen space when it is idle.
-function renderLine() {
-  const chip = $('line-chip');
-  const notice = $('line-error');
-  if (!chip) return;
-  if (!sipSettings.enabled) {
-    chip.hidden = true;
-    notice.hidden = true;
-    return;
-  }
-  chip.hidden = false;
-
-  const s = sipStatus || {};
-  let cls = 'work';
-  let label = s.state || 'connecting';
-  switch (s.state) {
-    case 'registered':
-      cls = 'on';
-      label = s.account || 'registered';
-      break;
-    case 'off':
-      cls = '';
-      label = sipSettings.register ? 'line off' : 'outbound only';
-      break;
-    case 'failed':
-      cls = 'bad';
-      label = 'line failed';
-      break;
-    case 'registering':
-      label = 'registering';
-      break;
-    case 'connecting':
-      label = 'connecting';
-      break;
-  }
-  chip.className = 'chip ' + cls;
-  $('line-chip-text').textContent = label;
-  chip.title = [s.account, s.server, s.transport, s.detail]
-    .filter(Boolean).join(' — ') || 'telephone line';
-
-  // A refused registration is nearly always a wrong password, and the chip is
-  // too small to say so. Put what the registrar answered on the page itself,
-  // where it is read, and let it lead back to the form that caused it.
-  const failed = s.state === 'failed';
-  notice.hidden = !failed;
-  if (failed) {
-    $('line-error-text').textContent =
-      'the telephone line was refused: ' + (s.detail || 'registration failed');
-  }
-}
-
-// fillSettings puts the stored account into the form.
-function fillSettings() {
-  $('sip-enabled').checked = !!sipSettings.enabled;
-  $('sip-server').value = sipSettings.server || '';
-  $('sip-port').value = sipSettings.port || '';
-  $('sip-transport').value = sipSettings.transport || 'udp';
-  $('sip-expires').value = sipSettings.expires || '';
-  $('sip-user').value = sipSettings.user || '';
-  $('sip-password').value = sipSettings.password || '';
-  $('sip-domain').value = sipSettings.domain || '';
-  $('sip-authuser').value = sipSettings.authUser || '';
-  $('sip-name').value = sipSettings.displayName || '';
-  $('sip-register').checked = sipSettings.register !== false;
-
-  const s = sipStatus || {};
-  const state = $('settings-state');
-  if (!sipSettings.enabled) {
-    state.textContent = 'This phone can register with a SIP server and answer the calls ' +
-      'that arrive on it, the way a desk phone does.';
-  } else if (s.detail) {
-    state.textContent = s.state + ': ' + s.detail;
-  } else {
-    state.textContent = s.state || 'connecting';
-  }
-}
-
-// readSettings takes the form back into the stored account.
-function readSettings() {
-  const port = parseInt($('sip-port').value, 10);
-  const expires = parseInt($('sip-expires').value, 10);
-  return {
-    enabled: $('sip-enabled').checked,
-    server: $('sip-server').value.trim(),
-    port: Number.isFinite(port) && port > 0 ? port : 5060,
-    transport: $('sip-transport').value,
-    domain: $('sip-domain').value.trim(),
-    user: $('sip-user').value.trim(),
-    authUser: $('sip-authuser').value.trim(),
-    password: $('sip-password').value,
-    displayName: $('sip-name').value.trim(),
-    register: $('sip-register').checked,
-    expires: Number.isFinite(expires) && expires >= 30 ? expires : 300,
-  };
-}
-
-function openSettings() {
-  fillSettings();
+function openGate() {
+  renderAccounts();
   renderPush();
-  $('settings').hidden = false;
+  $('gate').hidden = false;
 }
 
-function applySettings() {
-  sipSettings = readSettings();
-  saveSip();
-  $('settings').hidden = true;
-  render();
-  if (!sock || sock.readyState !== WebSocket.OPEN) {
-    err('line: not connected to the server, the account will go over on the next connection');
+function closeGate() {
+  $('gate').hidden = true;
+  enterFullscreen(); // first, while the tap still counts as one
+  ensureRingCtx().then((ready) => {
+    if (ready) {
+      ok('ringer: armed, this phone can ring now');
+      primeRinger();
+    } else {
+      log('ringer: still blocked, set this site\'s autoplay permission to allow audio');
+    }
+  });
+}
+
+// openEditor shows the accounts as they were typed, and everything they have
+// said to the servers they are registered with. An account passed in points
+// the log at that one and puts the caret on its line.
+function openEditor(account) {
+  const box = $('config');
+  box.value = configText;
+  sipFilter = account && account.name ? account.name : '';
+  renderSipLog();
+  $('editor').hidden = false;
+  if (!account) return;
+  // Put the caret on the line that was tapped, so editing it is one gesture
+  // rather than a hunt through a textarea.
+  const lines = configText.split('\n');
+  let at = 0;
+  for (let i = 0; i < lines.length && i < account.line - 1; i++) at += lines[i].length + 1;
+  const end = at + (lines[account.line - 1] || '').length;
+  try {
+    box.focus({ preventScroll: true });
+    box.setSelectionRange(at, end);
+  } catch (e) {
+    // A browser that will not place the caret still shows the text.
+  }
+}
+
+function closeEditor() {
+  $('editor').hidden = true;
+}
+
+function applyConfig() {
+  const text = $('config').value;
+  const lines = text.split('\n').filter((l) => l.trim() && !l.trim().startsWith('#'));
+  if (lines.length > maxAccounts) {
+    err('accounts: this server takes ' + maxAccounts + ', and there are ' + lines.length);
+  }
+  saveConfig(text);
+  reported.clear();
+  closeEditor();
+  if (!connected) {
+    err('accounts: not connected, they will go over on the next connection');
     return;
   }
-  sendSipConfig();
-  log(sipSettings.enabled
-    ? 'line: registering ' + sipSettings.user + '@' +
-      (sipSettings.domain || sipSettings.server) + ' over ' + sipSettings.transport.toUpperCase()
-    : 'line: switched off');
-}
-
-function forgetSettings() {
-  sipSettings = { ...BLANK_SIP };
-  try {
-    localStorage.removeItem(SIP_KEY);
-  } catch (e) { /* nothing stored is the state we wanted anyway */ }
-  sipStatus = { state: 'off' };
-  fillSettings();
-  render();
-  sendSipConfig(); // an empty account tells the server to let the line go
-  log('line: the credentials have been forgotten');
+  sendAccounts();
+  log('accounts: saved ' + lines.length + (lines.length === 1 ? ' account' : ' accounts'));
 }
 
 // -------------------------------------------------------------- the keypad --
@@ -2296,7 +2111,7 @@ function buildPad() {
       }
     };
     b.onpointercancel = () => { clearTimeout(held); held = null; };
-    b.disabled = !lineActive();
+    b.disabled = true;
     pad.append(b);
   }
 }
@@ -2306,9 +2121,9 @@ function buildPad() {
 function pressKey(digit) {
   // A disabled button still reports a pointer going down on it, so a dead pad
   // has to say no here rather than leave it to the browser.
-  if (!lineActive()) return;
-  if (state === 'live' && peerId) {
-    send({ type: 'sip-digits', digits: digit });
+  if (!dialable()) return;
+  if (call.state !== 'idle') {
+    send({ type: 'digits', digits: digit });
     log('keypad: sent ' + digit);
     return;
   }
@@ -2327,32 +2142,8 @@ function setDial(next) {
 function paintDial() {
   // Writing the same string back would move the caret out from under the
   // person typing, so only write when it has actually changed.
-  const box = $('dial-input');
+  const box = $('number');
   if (box.value !== dialNumber) box.value = dialNumber;
-}
-
-// dialOut places a call over the telephone line. The microphone has to be
-// running before the call goes out, both because there would otherwise be
-// nothing to send and because building the audio graph inside the click is
-// what keeps the autoplay policy out of the way.
-async function dialOut() {
-  const target = dialNumber.trim();
-  if (!target) return;
-  if (!sipSettings.enabled) {
-    err('line: there is no telephone line configured, tap the badge first');
-    return;
-  }
-  if (state !== 'live') {
-    await pickUp();
-    if (state !== 'live') return; // the microphone was refused
-  }
-  callerNumber = target;
-  callerName = '';
-  send({ type: 'sip-dial', target });
-  // The number has gone to the call, so the pad is clear for the next one
-  // rather than quietly prefixing it with this one.
-  setDial('');
-  log('line: dialling ' + target);
 }
 
 // -------------------------------------------------------------------- boot --
@@ -2367,13 +2158,23 @@ function wireControls() {
     panel.hidden = !panel.hidden;
   };
 
-  // Whichever badge the header is showing is the way to the account behind
-  // it, which is the only place either of them comes from.
-  $('line-chip').onclick = openSettings;
-  $('role').onclick = openSettings;
-  $('line-error').onclick = openSettings;
+  $('lines-chip').onclick = openGate;
+  $('line-error').onclick = () => openEditor(accounts.find((a) => stateOf(a) === 'bad'));
+  $('push-warn').onclick = openGate;
 
-  const box = $('dial-input');
+  $('gate-ok').onclick = closeGate;
+  $('gate-x').onclick = closeGate;
+  $('edit-accounts').onclick = () => openEditor(null);
+  $('push-test').onclick = testPush;
+
+  $('editor-x').onclick = closeEditor;
+  $('config-cancel').onclick = closeEditor;
+  $('config-save').onclick = applyConfig;
+  $('siplog-all').onclick = () => { sipFilter = ''; renderSipLog(); };
+
+  $('account-pick').onchange = () => { dialFrom = $('account-pick').value; };
+
+  const box = $('number');
   box.oninput = () => {
     // Only what a telephone can dial gets in, however it was pasted.
     setDial(box.value.replace(/[^0-9*#+]/g, ''));
@@ -2383,36 +2184,11 @@ function wireControls() {
     e.preventDefault();
     onCallKey();
   };
-  $('settings-x').onclick = () => { $('settings').hidden = true; };
-  $('push-test').onclick = testPush;
-
-  // A new call, which the app has no other way to reach: it opens on the last
-  // one and an installed app has no address bar to type /new into.
-  $('new-room').onclick = () => {
-    if (state === 'live') return;
-    log('call: leaving this one for a new call url');
-    location.href = '/new';
-  };
-  $('push-warn').onclick = openSettings;
-  $('sip-save').onclick = applySettings;
-  $('sip-forget').onclick = forgetSettings;
-
-  $('dial-back').onclick = () => setDial(dialNumber.slice(0, -1));
-
-  $('copy').onclick = async () => {
-    try {
-      await navigator.clipboard.writeText(location.href);
-      // The key is an icon now, so the tick is what says it worked.
-      $('copy').classList.add('done');
-      setTimeout(() => $('copy').classList.remove('done'), 1200);
-    } catch (e) {
-      err('could not copy the url: ' + e.message);
-    }
-  };
+  $('back').onclick = () => setDial(dialNumber.slice(0, -1));
 
   // A wake lock is dropped whenever the page is hidden, so take it again.
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && state === 'live') keepScreenAwake();
+    if (document.visibilityState === 'visible' && call.state === 'up') keepScreenAwake();
   });
 
   window.addEventListener('pointerdown', primeRinger);
@@ -2422,15 +2198,17 @@ function wireControls() {
 
   window.addEventListener('keydown', (e) => {
     const tag = e.target.tagName;
-    // Typing into the settings form is typing, not dialling.
+    // Typing into the accounts is typing, not dialling.
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     // Leave the browser's own shortcuts alone.
     if (e.metaKey || e.ctrlKey || e.altKey) return;
 
     if (e.key === 'Escape') {
-      $('settings').hidden = true;
+      if (!$('editor').hidden) closeEditor();
+      else if (!$('gate').hidden) closeGate();
       return;
     }
+    if (!$('editor').hidden || !$('gate').hidden) return;
     if (e.key === 'm' || e.key === 'M') { toggleMute(); return; }
 
     // The number keys dial. A telephone with a keyboard in front of it should
@@ -2439,13 +2217,12 @@ function wireControls() {
     // it is clicked: refusing keys while one has it would mean the keyboard
     // stopped working the moment you touched a key with the mouse.
     if (/^[0-9*#+]$/.test(e.key)) {
-      if (!$('settings').hidden) return;
-      if (!lineActive()) return;
+      if (!dialable()) return;
       pressKey(e.key);
       e.preventDefault();
       return;
     }
-    if (!lineActive() || state === 'live') return;
+    if (!dialable() || call.state !== 'idle') return;
     if (e.key === 'Backspace') {
       setDial(dialNumber.slice(0, -1));
       e.preventDefault();
@@ -2453,7 +2230,7 @@ function wireControls() {
     }
     // Enter on a focused button is that button being pressed, and the browser
     // is about to do it.
-    if (e.key === 'Enter' && tag !== 'BUTTON') dialOut();
+    if (e.key === 'Enter' && tag !== 'BUTTON') onCallKey();
   });
 
   window.addEventListener('beforeunload', () => {
@@ -2462,16 +2239,10 @@ function wireControls() {
 }
 
 async function boot() {
-  $('dial-input').placeholder = ROOM;
-
   wireControls();
-  claimRoom();
-  applyUrlConfig();
   buildPad();
-  renderLine();
   startTimer();
   startStats();
-  startEchoProbe();
   requestAnimationFrame(paintMeters);
 
   // Which build answered. It is the first thing to look at when a change does
@@ -2484,9 +2255,7 @@ async function boot() {
       (v.push ? '' : ', notifications off')))
     .catch(() => log('build: this server does not say which one it is'));
 
-  log('websocket-audio-server: two party opus over a websocket');
-  log('room: ' + ROOM + '  session: ' + SESSION);
-  log('share this url with the other party: ', null, location.href);
+  log('telephone: sip accounts, one call, no codecs on the server');
 
   const checks = [
     probe('secure context', window.isSecureContext),
@@ -2501,7 +2270,7 @@ async function boot() {
   // the page can do about that.
   probe('audio session (earpiece routing)', !!navigator.audioSession);
   if (checks.includes(false)) {
-    err('panic: this browser is missing what the call needs');
+    err('panic: this browser is missing what a call needs');
     if (!window.isSecureContext) {
       err('hint: a microphone needs https, or localhost');
     }
@@ -2511,38 +2280,33 @@ async function boot() {
       err('hint: from 130, and Firefox on Android has trailed the desktop here');
     }
     log('agent: ' + navigator.userAgent);
-    stateError = 'browser not supported';
-    setState('error');
+    bootError = 'this browser cannot make calls';
+    render();
     return;
   }
+  booted = true;
 
   // Notifications settle themselves alongside everything else: nothing about
   // making a call waits on them, and a browser that has none still works.
   initPush().catch((e) => err('push: ' + e.message));
 
-  showRingGate();
+  // The opening screen: what every account is doing, and the one click a
+  // browser insists on before a page may make a sound.
+  openGate();
   await armRinger();
 
   try {
-    if (!await dial()) {
-      err('panic: this call already has two parties, open a new url');
-      stateError = 'the call is full';
-      setState('error');
-      return;
-    }
+    await connect();
   } catch (e) {
     err('panic: could not reach the server: ' + e.message);
-    stateError = 'no connection to the server';
-    setState('error');
-    return;
+    scheduleReconnect();
   }
-
-  setState('idle');
-  log('call: press the green key to pick up');
+  render();
 }
 
 boot().catch((e) => {
   err('panic: ' + (e && e.message ? e.message : e));
-  stateError = 'startup failed';
-  setState('error');
+  bootError = 'startup failed';
+  booted = false;
+  render();
 });

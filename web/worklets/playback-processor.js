@@ -35,6 +35,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     this.primed = false;
     this.underruns = 0;
     this.shed = 0;
+    this.dropped = 0;
     this.quanta = 0;
     this.cooldown = 0;
     this.last = 0;    // last sample emitted, where a concealed tail starts
@@ -58,6 +59,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
       this.queue.push(frame);
       if (this.queue.length > this.max) {
         // Far too late to be useful: drop the oldest rather than grow further.
+        this.dropped += this.queue.length - this.max;
         this.queue.splice(0, this.queue.length - this.max);
         this.join(this.current, this.queue[0]);
       }
@@ -153,6 +155,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
       queued: this.queue.length,
       underruns: this.underruns,
       shed: this.shed,
+      dropped: this.dropped,
     });
   }
 

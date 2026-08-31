@@ -1,7 +1,7 @@
 {
-  "name": "websocket-audio-server",
-  "short_name": "belfabriek",
-  "description": "Two party opus calls over a websocket",
+  "name": "telephone",
+  "short_name": "telephone",
+  "description": "A SIP telephone in a browser, over one websocket",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
