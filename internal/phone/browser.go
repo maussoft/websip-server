@@ -8,19 +8,62 @@ import (
 	"time"
 
 	"github.com/mevdschee/websocket-audio-server/internal/audio"
-	"github.com/mevdschee/websocket-audio-server/internal/ws"
 )
 
-// Conn is the transport to the page. It is an interface so that a test can
-// drive a phone without a socket, and for no other reason: there is exactly
-// one implementation in the program, and it is a WebSocket.
+// Conn is the transport to the page: two channels that do not wait for each
+// other, and the connection they share.
+//
+// The split is the whole of the interface's shape. What the page says and what
+// it hears are two different kinds of traffic with two different needs: a
+// control message has to arrive, and audio has to arrive now or not at all. A
+// WebSocket gives both of them the first promise and charges the second one
+// for it, which is a bargain worth taking when there is one socket and no
+// choice. There is a transport that does not make it, and this interface is
+// what lets one be written without the telephone above it noticing.
 type Conn interface {
-	ReadMessage() (byte, []byte, error)
-	WriteMessage(opcode byte, payload []byte) error
+	// Read returns the next thing the page said, and which of the two it was.
+	Read() (Kind, []byte, error)
+	// SendControl and SendAudio are separate so that neither can be made to
+	// wait behind the other.
+	SendControl(payload []byte) error
+	SendAudio(payload []byte) error
+	// Ping is whatever this transport does to keep itself open and to notice
+	// a peer that has gone away.
 	Ping() error
-	Close(code uint16, reason string) error
+	Close(code CloseCode, reason string) error
 	RemoteAddr() net.Addr
 }
+
+// Kind is what a message is.
+type Kind byte
+
+const (
+	// KindControl is JSON: the accounts, the call, the trace, the notes.
+	KindControl Kind = iota
+	// KindAudio is a frame of the call, laid out by the audio package.
+	KindAudio
+)
+
+// CloseCode is why a phone was hung up on. These are the reasons this program
+// has, rather than a transport's numbering of them: each transport says them
+// in its own words, and the page reads them back the same way whichever it is
+// connected over.
+type CloseCode int
+
+const (
+	// CloseDone is the ordinary end of a connection.
+	CloseDone CloseCode = iota
+	// CloseGone is the connection failing rather than ending.
+	CloseGone
+	// CloseTaken is this phone being opened somewhere else, which is the one
+	// the page has to tell apart from a network that dropped: two tabs
+	// fighting over one set of registrations is worse than one tab that stops.
+	CloseTaken
+	// CloseFull is a server that will not hold any more phones.
+	CloseFull
+	// CloseStalled is a page that has stopped reading what it is sent.
+	CloseStalled
+)
 
 // AudioConfig is the encoding the server asks the browser to use. There is
 // nothing to negotiate: the browser is told, and a telephone call changes it
@@ -110,17 +153,13 @@ type noteMsg struct {
 
 // ------------------------------------------------------------ the browser --
 
-type outMsg struct {
-	op   byte
-	data []byte
-}
-
-// browser is one page: a socket, a queue out to it, and the counters the
-// stats endpoint reports.
+// browser is one page: a connection, a queue out to it for each kind of
+// traffic, and the counters the stats endpoint reports.
 type browser struct {
-	dev  *Device
-	conn Conn
-	out  chan outMsg
+	dev   *Device
+	conn  Conn
+	audio chan []byte
+	ctrl  chan []byte
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -140,7 +179,8 @@ func newBrowser(dev *Device, conn Conn) *browser {
 		conn: conn,
 		// About a second of audio. A queue deeper than that is delay nobody
 		// asked for, and the far end of a telephone call cannot be paused.
-		out:    make(chan outMsg, 64),
+		audio:  make(chan []byte, 64),
+		ctrl:   make(chan []byte, 64),
 		closed: make(chan struct{}),
 	}
 }
@@ -149,7 +189,7 @@ func newBrowser(dev *Device, conn Conn) *browser {
 // right answer for audio: a late packet is worth less than a stalled call.
 func (b *browser) sendAudio(data []byte) {
 	select {
-	case b.out <- outMsg{op: ws.OpBinary, data: data}:
+	case b.audio <- data:
 		b.txPackets.Add(1)
 		b.txBytes.Add(uint64(len(data)))
 	case <-b.closed:
@@ -166,33 +206,56 @@ func (b *browser) send(v any) {
 		return
 	}
 	select {
-	case b.out <- outMsg{op: ws.OpText, data: data}:
+	case b.ctrl <- data:
 	case <-b.closed:
 	default:
-		b.close(ws.CloseInternal, "not keeping up")
+		b.close(CloseStalled, "not keeping up")
 	}
 }
 
-func (b *browser) close(code uint16, reason string) {
+func (b *browser) close(code CloseCode, reason string) {
 	b.closeOnce.Do(func() {
 		close(b.closed)
 		b.conn.Close(code, reason)
 	})
 }
 
-func (b *browser) writeLoop(ping time.Duration) {
+// writeControl carries what the page is told, and keeps the connection open
+// while there is nothing to tell it.
+//
+// It is a goroutine of its own rather than one arm of a select with the audio,
+// because on a transport where these are two separate things a control message
+// waiting its turn must not be able to hold a frame of a telephone call
+// behind it. On a WebSocket they end up in the same socket anyway; the point
+// is that this layer no longer requires it.
+func (b *browser) writeControl(ping time.Duration) {
 	t := time.NewTicker(ping)
 	defer t.Stop()
 	for {
 		select {
-		case m := <-b.out:
-			if err := b.conn.WriteMessage(m.op, m.data); err != nil {
-				b.close(ws.CloseAbnormal, "write failed")
+		case data := <-b.ctrl:
+			if err := b.conn.SendControl(data); err != nil {
+				b.close(CloseGone, "write failed")
 				return
 			}
 		case <-t.C:
 			if err := b.conn.Ping(); err != nil {
-				b.close(ws.CloseAbnormal, "ping failed")
+				b.close(CloseGone, "ping failed")
+				return
+			}
+		case <-b.closed:
+			return
+		}
+	}
+}
+
+// writeAudio carries the call.
+func (b *browser) writeAudio() {
+	for {
+		select {
+		case data := <-b.audio:
+			if err := b.conn.SendAudio(data); err != nil {
+				b.close(CloseGone, "write failed")
 				return
 			}
 		case <-b.closed:
@@ -204,15 +267,15 @@ func (b *browser) writeLoop(ping time.Duration) {
 // readLoop runs until the page goes away.
 func (b *browser) readLoop() {
 	for {
-		op, data, err := b.conn.ReadMessage()
+		kind, data, err := b.conn.Read()
 		if err != nil {
-			b.close(ws.CloseNormal, "")
+			b.close(CloseDone, "")
 			return
 		}
-		switch op {
-		case ws.OpBinary:
+		switch kind {
+		case KindAudio:
 			b.onAudio(data)
-		case ws.OpText:
+		case KindControl:
 			b.onControl(data)
 		}
 	}

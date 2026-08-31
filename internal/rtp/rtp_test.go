@@ -222,3 +222,62 @@ func receive(t *testing.T, c *net.UDPConn) Packet {
 	}
 	return p
 }
+
+// Audio that never arrived is still time that passed. The stream clock has to
+// step over it, or the call is shorter than the conversation it carries and
+// the far end hears the talker running ahead of themselves.
+func TestSkipLeavesAHoleInTheClockAndNotInTheNumbering(t *testing.T) {
+	s, peer := sessionPair(t, 41540)
+	defer s.Close()
+	defer peer.Close()
+
+	payload := make([]byte, 160)
+	if err := s.Send(8, true, 160, payload); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	// Two frames of the browser's went missing between these two.
+	s.Skip(2 * 160)
+	if err := s.Send(8, false, 160, payload); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	first, second := receive(t, peer), receive(t, peer)
+	if got := second.Timestamp - first.Timestamp; got != 3*160 {
+		t.Errorf("the clock moved %d samples over a gap of two frames, want %d", got, 3*160)
+	}
+	// The far end lost nothing: what went missing never reached the wire, and
+	// numbering a hole would have them counting a loss that never happened.
+	if got := second.Sequence - first.Sequence; got != 1 {
+		t.Errorf("the sequence jumped by %d, want 1", got)
+	}
+}
+
+// A keypad tone owns the clock while it plays and hands it back with the tone
+// measured exactly, so a gap in the audio underneath it is not the audio's to
+// account for.
+func TestSkipDuringAToneLeavesTheToneAlone(t *testing.T) {
+	s, peer := sessionPair(t, 41560)
+	defer s.Close()
+	defer peer.Close()
+
+	s.SetDTMFPayload(101)
+	payload := make([]byte, 160)
+	if err := s.Send(8, true, 160, payload); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	receive(t, peer)
+
+	s.DTMF("1")
+	// One tone packet, so the event is now running.
+	if err := s.Send(8, false, 160, payload); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	tone := receive(t, peer)
+	s.Skip(10 * 160)
+	if err := s.Send(8, false, 160, payload); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if next := receive(t, peer); next.Timestamp != tone.Timestamp {
+		t.Errorf("the tone's timestamp moved from %d to %d", tone.Timestamp, next.Timestamp)
+	}
+}

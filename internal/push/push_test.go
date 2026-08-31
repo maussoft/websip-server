@@ -616,6 +616,33 @@ func TestStore(t *testing.T) {
 	s.Remove("nowhere", "https://push.example.net/9")
 }
 
+// The last subscription for a phone going is what takes its registrations
+// down, so the store says so, once, and only when there is nothing left.
+func TestStoreSaysWhenAPhoneRunsOut(t *testing.T) {
+	s := NewStore(4, 4)
+	var empty []string
+	s.WhenEmpty(func(phone string) { empty = append(empty, phone) })
+
+	s.Add("phone-a", vectorSub("https://push.example.net/1"))
+	s.Add("phone-a", vectorSub("https://push.example.net/2"))
+
+	s.Remove("phone-a", "https://push.example.net/1")
+	if len(empty) != 0 {
+		t.Errorf("a phone with one subscription left was called empty: %v", empty)
+	}
+	s.Remove("phone-a", "https://push.example.net/2")
+	if len(empty) != 1 || empty[0] != "phone-a" {
+		t.Errorf("the last one going said %v", empty)
+	}
+
+	// A goodbye from a browser that was already forgotten is not another one.
+	s.Remove("phone-a", "https://push.example.net/2")
+	s.Remove("nowhere", "https://push.example.net/9")
+	if len(empty) != 1 {
+		t.Errorf("it was said again: %v", empty)
+	}
+}
+
 func TestStoreIsConcurrent(t *testing.T) {
 	s := NewStore(8, 4)
 	var wg sync.WaitGroup

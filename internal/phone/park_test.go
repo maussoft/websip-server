@@ -118,6 +118,65 @@ func TestParkedAccountsAreGivenUpInTheEnd(t *testing.T) {
 	waitFor(t, 5*time.Second, func() bool { return !bn.m.holds(testPhoneID) })
 }
 
+// A parked phone is held only because a notification can bring it back, so the
+// last subscription going away ends it there and then, rather than at the end
+// of a park now measured in months.
+func TestLosingTheLastSubscriptionGivesTheAccountsUp(t *testing.T) {
+	pusher := newFakePusher(true)
+	bn := newBenchWith(t, testPhoneID, 41520, func(c *Config) {
+		c.Park = time.Hour
+		c.Pusher = pusher
+	})
+
+	bn.b.Close(0, "")
+	waitFor(t, 3*time.Second, func() bool { return bn.m.parked(testPhoneID) })
+
+	// The notifications are switched off, or the push service says the browser
+	// behind them is gone. Either way there is nothing left to wake.
+	pusher.stop()
+	bn.m.Unsubscribed(testPhoneID)
+
+	waitFor(t, 3*time.Second, func() bool { return !bn.m.holds(testPhoneID) })
+	if got := bn.m.registrations(); got != 0 {
+		t.Errorf("the registration is still standing: %d", got)
+	}
+}
+
+// One that resubscribed in the meantime keeps everything. From here a handset
+// that has just come back looks exactly like one that has stopped answering,
+// and the store is what tells them apart.
+func TestAResubscribedPhoneKeepsItsAccounts(t *testing.T) {
+	pusher := newFakePusher(true)
+	bn := newBenchWith(t, testPhoneID, 41540, func(c *Config) {
+		c.Park = time.Hour
+		c.Pusher = pusher
+	})
+
+	bn.b.Close(0, "")
+	waitFor(t, 3*time.Second, func() bool { return bn.m.parked(testPhoneID) })
+
+	bn.m.Unsubscribed(testPhoneID)
+	if !bn.m.parked(testPhoneID) {
+		t.Error("a phone that is still subscribed lost its accounts")
+	}
+}
+
+// And a page that is open is left alone whatever the notifications are doing:
+// there is a socket to ring on the other end of it.
+func TestLosingASubscriptionLeavesAnOpenPageAlone(t *testing.T) {
+	pusher := newFakePusher(true)
+	bn := newBenchWith(t, testPhoneID, 41560, func(c *Config) {
+		c.Park = time.Hour
+		c.Pusher = pusher
+	})
+
+	pusher.stop()
+	bn.m.Unsubscribed(testPhoneID)
+	if !bn.m.holds(testPhoneID) || bn.m.parked(testPhoneID) {
+		t.Error("an open page lost its accounts")
+	}
+}
+
 // Opening the same phone in a second tab takes it over rather than running two
 // of them, because there is one set of registrations behind it.
 func TestOpeningThePhoneTwiceTakesItOver(t *testing.T) {

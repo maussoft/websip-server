@@ -1502,9 +1502,20 @@ function onAudioMessage(buf) {
 
   let gapped = false;
   if (lastSeq !== null) {
-    const gap = (seq - lastSeq - 1) >>> 0;
-    // A large value means reordering rather than loss, so only count small
-    // forward gaps.
+    // How far forward this packet is, read as an unsigned step so the counter
+    // wrapping at four billion is a step of one rather than a step backwards.
+    const step = (seq - lastSeq) >>> 0;
+    // Zero is the same packet twice; anything past halfway round is a packet
+    // that has arrived after its successor. There is nowhere to put either.
+    // The audio after it has already gone to the buffer, the decoder cannot
+    // take a packet out of order, and the hole it left was counted as lost
+    // when the packet after it turned up, so counting it again here would be
+    // counting it twice. A reliable transport never delivers one of these; a
+    // datagram does.
+    if (step === 0 || step > 0x7fffffff) return;
+    const gap = step - 1;
+    // A large value means the numbering restarted rather than that a second
+    // of speech went missing, so only count small forward gaps.
     if (gap > 0 && gap < 1000) {
       rxLost += gap;
       gapped = true;

@@ -67,6 +67,10 @@ type call struct {
 	lastSeq uint16
 	seenSeq bool
 
+	// And the browser's numbering of what it sends, which decides where in
+	// the outgoing stream each frame belongs.
+	in inbound
+
 	sentFirst  bool
 	closeOnce  sync.Once
 	finishOnce sync.Once
@@ -761,11 +765,72 @@ func (c *call) fromBrowser(pkt audio.Packet) {
 	if pkt.Type != audio.Type(codec.name) {
 		return
 	}
+	// Where this frame belongs is decided by the number the browser put on it,
+	// not by the order it turned up in.
+	samples := c.samples(codec, pkt)
+	skip, ok := c.in.step(pkt.Sequence, samples)
+	if !ok {
+		return
+	}
+	if skip > 0 {
+		c.rtp.Skip(skip)
+	}
 	marker := !c.sentFirst
 	c.sentFirst = true
-	if err := c.rtp.Send(codec.pt, marker, c.samples(codec, pkt), pkt.Payload); err != nil {
+	if err := c.rtp.Send(codec.pt, marker, samples, pkt.Payload); err != nil {
 		c.ln.log.Debug("sip: could not send audio", "err", err)
 	}
+}
+
+// inbound is the browser's own numbering of the audio it sends.
+//
+// Nothing reads it while a WebSocket carries the audio: a WebSocket delivers
+// every frame, in the order they were sent, or it delivers nothing ever again.
+// A datagram transport promises neither, and the RTP stream going out to the
+// telephone network is built from these frames, one for one. A frame that
+// never arrived is still time that passed, and a frame that arrives after its
+// successor is worth less than one that never arrives at all: there is nowhere
+// left to put it, and putting it in anyway means the far end hears two pieces
+// of speech in the wrong order.
+type inbound struct {
+	mu   sync.Mutex
+	seen bool
+	seq  uint32
+	// dur is how long the last frame was, which is the only estimate there is
+	// of how long the ones that did not arrive were.
+	dur uint32
+}
+
+// resync is the gap past which a jump is read as a browser that has started
+// counting again rather than as missing audio. It is the figure the page uses
+// for the same judgement on the way back, and it is what keeps a sequence
+// number that makes no sense from becoming twenty seconds of silence in the
+// middle of a call.
+const resync = 1000
+
+// step reports how far the stream clock has to move before this frame, and
+// whether the frame is worth sending at all.
+func (in *inbound) step(seq, samples uint32) (skip uint32, ok bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if !in.seen {
+		in.seen, in.seq, in.dur = true, seq, samples
+		return 0, true
+	}
+	// Unsigned subtraction and a signed read of it, so that the wrap at four
+	// billion is a step of one rather than a step backwards.
+	gap := int32(seq - in.seq)
+	if gap <= 0 {
+		return 0, false
+	}
+	if gap > 1 && gap < resync {
+		// The frames that did not arrive were as long as the last one that
+		// did. Both ends run one frame size for the length of a call, so this
+		// is exact everywhere except a line that is already in trouble.
+		skip = uint32(gap-1) * in.dur
+	}
+	in.seq, in.dur = seq, samples
+	return skip, true
 }
 
 // samples is how far one payload advances the RTP clock.

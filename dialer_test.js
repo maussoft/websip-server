@@ -92,7 +92,17 @@ function makeAudio(opts) {
     }
     close() { this.state = 'closed'; }
   };
-  global.AudioWorkletNode = class { constructor() { Object.assign(this, node()); } };
+  // The playback worklet is a real one in the browser; here it is a place to
+  // catch what the page decided to play, in the order it decided to play it.
+  const played = [];
+  global.AudioWorkletNode = class {
+    constructor(ctx, name) {
+      Object.assign(this, node());
+      if (name === 'playback-processor') {
+        this.port = { postMessage: (m) => { played.push(m); }, onmessage: null };
+      }
+    }
+  };
   const codec = () => class {
     constructor(opts) { this.state = 'unconfigured'; this._o = opts; }
     static async isConfigSupported(cfg) { return { supported: true, config: cfg }; }
@@ -106,6 +116,7 @@ function makeAudio(opts) {
   global.AudioDecoder = codec();
   global.AudioData = class { constructor(o) { Object.assign(this, o); } close() {} };
   global.EncodedAudioChunk = class { constructor(o) { Object.assign(this, o); } };
+  return { played };
 }
 
 function makeEnv(opts) {
@@ -261,15 +272,27 @@ function deliver(msg) {
   global.WebSocket.last.onmessage({ data: JSON.stringify(msg) });
 }
 
+// deliverAudio hands the page one audio frame: the codec byte, the sequence
+// number, and a payload. A-law silence is 0xd5, and twenty milliseconds of it
+// is 160 bytes.
+function deliverAudio(seq, kind = 0x03, payload = new Uint8Array(160).fill(0xd5)) {
+  const buf = new ArrayBuffer(5 + payload.byteLength);
+  const view = new DataView(buf);
+  view.setUint8(0, kind);
+  view.setUint32(1, seq >>> 0);
+  new Uint8Array(buf, 5).set(payload);
+  global.WebSocket.last.onmessage({ data: buf });
+}
+
 // load boots a copy of the page.
 function load(opts) {
   const els = makeDom();
-  makeAudio(opts);
+  const heard = makeAudio(opts);
   const env = makeEnv(opts);
   for (const f of ['/telephony.js', '/app.js']) delete require.cache[require.resolve(WEB + f)];
   require(WEB + '/telephony.js');
   require(WEB + '/app.js');
-  return { els, ...env };
+  return { els, ...env, ...heard };
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -798,6 +821,57 @@ function check(name, ok, detail) {
         logged(rekeyed.els, 'the server has a new key'), 'noticed');
   check('and says which push service is carrying it',
         logged(rekeyed.els, 'subscribed through'), 'logged');
+
+  // ---- audio that does not arrive in the order it was sent ----------------
+  //
+  // A WebSocket cannot produce any of this: it delivers every frame, in order,
+  // or it delivers nothing ever again. A datagram transport promises neither,
+  // and the page has to be right about it before anything is carried on one.
+  const wire = load();
+  await sleep(120);
+  deliver(HELLO);
+  await sleep(60);
+  deliver({ type: 'accounts', list: [account('0', 'Front desk', 'registered')] });
+  deliver({ type: 'call', state: 'incoming', account: '0', label: 'Front desk',
+            number: '0612345678', codec: 'pcma' });
+  await sleep(40);
+  await wire.els['call'].onclick(); // answering is what opens the microphone
+  await sleep(60);
+  deliver({ type: 'call', state: 'up', account: '0', label: 'Front desk',
+            number: '0612345678', codec: 'pcma' });
+  await sleep(60);
+
+  const frames = () => wire.played.filter((m) => m && m.pcm);
+  deliverAudio(1);
+  deliverAudio(2);
+  await sleep(20);
+  check('audio that arrives in order is played', frames().length === 2,
+        frames().length + ' frames');
+  check('and nothing is missing in front of it', frames().every((f) => !f.gap), 'no seams');
+
+  // Frame 3 goes missing and 4 arrives in its place.
+  deliverAudio(4);
+  await sleep(20);
+  check('a frame that never arrived leaves a seam for the buffer to ramp',
+        frames().length === 3 && frames()[2].gap === true, 'seam marked');
+
+  // And now the missing one turns up, after the audio that came after it.
+  const before = frames().length;
+  deliverAudio(3);
+  await sleep(20);
+  check('a frame that arrives after its successor is not played',
+        frames().length === before, frames().length + ' frames');
+
+  deliverAudio(4);
+  await sleep(20);
+  check('and neither is the same frame twice', frames().length === before,
+        frames().length + ' frames');
+
+  deliverAudio(5);
+  await sleep(20);
+  check('the stream carries on from the newest frame, not the late one',
+        frames().length === before + 1 && frames()[before].gap !== true,
+        'no second seam');
 
   console.log(failures ? '\n' + failures + ' failure(s)' : '\nall checks passed');
   process.exit(failures ? 1 : 0);

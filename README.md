@@ -40,9 +40,20 @@ unauthenticated POST, which nothing does.
 For the telephone: `-sip-rtp` sets the UDP port range call audio runs on
 (`40000-40200` by default) and `-sip-host` overrides the address advertised to
 the SIP server, for the cases where it cannot be worked out. `-sip-park` is how
-long the accounts stay registered after their page has closed (24h), and
+long the accounts stay registered after their page has closed (180 days), and
 `-sip-ring` how long a call is held ringing while the handset it was pushed at
 wakes up (30s).
+
+Half a year is a long time to hold a registration, and it is deliberate: a
+telephone that stops taking calls because nobody opened its page for a fortnight
+is not a telephone. What keeps the list short is the subscription rather than
+the clock. An account with nothing subscribed to wake it is given up the moment
+its page closes, and one whose last subscription goes afterwards, because the
+notifications were switched off or because the push service says the browser
+behind them is gone, is given up then and there rather than waiting out the rest
+of the six months. Holding a registration for a telephone that cannot be made to
+ring only means callers hearing that it is unavailable, instead of going
+wherever the account would otherwise have sent them.
 
 For the notifications: `-push=false` turns them off, `-push-key` says where the
 signing keypair lives (`$STATE_DIRECTORY/vapid.key` under systemd, `vapid.key`
@@ -345,6 +356,17 @@ The codec is in the message rather than agreed in advance, so either side can
 change what it sends without a handshake to get out of step with. It changes
 when a call is set up, because the network at the far end chooses.
 
+The sequence number is what places a frame, and both ends read it rather than
+trusting the order things turned up in. The page counts the gaps to know a
+frame is missing, so the buffer can ramp the seam down to zero and back rather
+than click through it. The server steps the outgoing RTP clock across the same
+gaps, because audio that never arrived is still time that passed, and a call
+that quietly leaves it out is one the far end hears running ahead of the
+talker. Either end drops a frame that arrives after its successor, there being
+nowhere left to put one. None of this happens over a WebSocket, which delivers
+every frame in order or nothing ever again. It is here because the frame layout
+has always left room for a transport that does not.
+
 The browser sends `accounts` (the whole configuration text, as typed), `dial`,
 `answer`, `hangup`, `digits` and `mute`. Switching an account off is an edit to
 the configuration rather than a message of its own, because the configuration
@@ -565,7 +587,10 @@ be picked up.
 
 A telephone nobody has subscribed to gives its accounts up the moment the page
 closes. Holding a registration open in order to ring a page that will never
-open is worse than useless, because the caller waits on it.
+open is worse than useless, because the caller waits on it. The same goes for
+one whose subscriptions run out after it has been parked, which is what
+switching the notifications off does, and what a push service saying the
+browser is gone does the next time a call tries to reach it.
 
 The push goes out even when the page is open, and the worker always shows it.
 On a handset a page that is not the thing on screen is asleep within seconds

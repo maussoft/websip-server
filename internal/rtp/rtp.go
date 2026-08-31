@@ -271,6 +271,30 @@ func (s *Session) Send(pt uint8, marker bool, samples uint32, payload []byte) er
 	return err
 }
 
+// Skip advances the stream clock past audio that never arrived.
+//
+// Nothing is sent, because there is nothing to send: the point is that the
+// next packet carries a timestamp saying when it was spoken rather than one
+// that pretends it followed on from the last. Without it a call that loses
+// frames is a stream shorter than the conversation it carries, with a
+// sequence number space that shows no loss at all, so the far end conceals
+// nothing and hears the talker slowly running ahead of themselves.
+//
+// The sequence numbers stay contiguous. What did not arrive here was never on
+// the wire to the far end, and numbering a hole would have them counting a
+// loss on a path where nothing was lost.
+//
+// A keypad tone owns the clock while it plays and hands it back at the end, so
+// a gap during one is left alone.
+func (s *Session) Skip(samples uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.eventActive || len(s.pending) > 0 {
+		return
+	}
+	s.ts += samples
+}
+
 // nextToneLocked builds the next packet of a keypad tone. Every packet of one
 // event carries the timestamp the event started at; the duration field grows
 // until the tone ends, and only then does the stream clock jump past it.

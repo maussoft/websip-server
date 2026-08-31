@@ -22,6 +22,20 @@ type Store struct {
 	phones    map[string]*phoneSubs
 	maxPhones int
 	perPhone  int
+	empty     func(phone string)
+}
+
+// WhenEmpty says what to do when a phone loses its last subscription, which is
+// the moment it stops being reachable at all: it turned its notifications off,
+// or the push service answered that the browser behind them is gone.
+//
+// The store does not know what that costs, and should not. What it costs is a
+// registration standing for a telephone that can no longer be made to ring,
+// and the thing that holds registrations is the one that gets told.
+func (s *Store) WhenEmpty(f func(phone string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.empty = f
 }
 
 // All is every subscription this server is holding, by phone. It is what goes
@@ -89,9 +103,9 @@ func (s *Store) Add(phone string, sub Subscription) {
 // Remove forgets one endpoint, and the phone with it once it is the last.
 func (s *Store) Remove(phone, endpoint string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	r := s.phones[phone]
 	if r == nil {
+		s.mu.Unlock()
 		return
 	}
 	kept := r.subs[:0]
@@ -101,8 +115,18 @@ func (s *Store) Remove(phone, endpoint string) {
 		}
 	}
 	r.subs = kept
-	if len(r.subs) == 0 {
+	last := len(r.subs) == 0
+	if last {
 		delete(s.phones, phone)
+	}
+	empty := s.empty
+	s.mu.Unlock()
+
+	// Outside the lock. What this ends up doing is taking a telephone's
+	// registrations down, which is a good deal more than a subscription store
+	// should be doing while holding its own lock.
+	if last && empty != nil {
+		empty(phone)
 	}
 }
 

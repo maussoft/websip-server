@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/mevdschee/websocket-audio-server/internal/audio"
-	"github.com/mevdschee/websocket-audio-server/internal/ws"
 )
 
 // fakeBrowser stands in for the page: it speaks the connection interface and
@@ -33,7 +32,7 @@ type fakeBrowser struct {
 }
 
 type wsMsg struct {
-	op   byte
+	kind Kind
 	data []byte
 }
 
@@ -49,49 +48,59 @@ func newFakeBrowser() *fakeBrowser {
 func (b *fakeBrowser) say(v any) {
 	raw, _ := json.Marshal(v)
 	select {
-	case b.out <- wsMsg{ws.OpText, raw}:
+	case b.out <- wsMsg{KindControl, raw}:
 	case <-b.closed:
 	}
 }
 
 func (b *fakeBrowser) sendAudio(kind byte, seq uint32, payload []byte) {
 	select {
-	case b.out <- wsMsg{ws.OpBinary, audio.Frame(kind, seq, payload)}:
+	case b.out <- wsMsg{KindAudio, audio.Frame(kind, seq, payload)}:
 	default:
 	}
 }
 
-func (b *fakeBrowser) ReadMessage() (byte, []byte, error) {
+func (b *fakeBrowser) Read() (Kind, []byte, error) {
 	select {
 	case m := <-b.out:
-		return m.op, m.data, nil
+		return m.kind, m.data, nil
 	case <-b.closed:
 		return 0, nil, io.EOF
 	}
 }
 
-func (b *fakeBrowser) WriteMessage(op byte, payload []byte) error {
+func (b *fakeBrowser) SendControl(payload []byte) error {
 	b.mu.Lock()
-	if op == ws.OpText {
-		var m map[string]any
-		if json.Unmarshal(payload, &m) == nil {
-			b.control = append(b.control, m)
-		}
-	} else if len(payload) > audio.HeaderLen {
+	var m map[string]any
+	if json.Unmarshal(payload, &m) == nil {
+		b.control = append(b.control, m)
+	}
+	b.mu.Unlock()
+	b.woke()
+	return nil
+}
+
+func (b *fakeBrowser) SendAudio(payload []byte) error {
+	b.mu.Lock()
+	if len(payload) > audio.HeaderLen {
 		b.audio++
 		b.bytes += len(payload)
 		b.kinds[payload[0]]++
 	}
 	b.mu.Unlock()
+	b.woke()
+	return nil
+}
+
+func (b *fakeBrowser) woke() {
 	select {
 	case b.wake <- struct{}{}:
 	default:
 	}
-	return nil
 }
 
 func (b *fakeBrowser) Ping() error { return nil }
-func (b *fakeBrowser) Close(uint16, string) error {
+func (b *fakeBrowser) Close(CloseCode, string) error {
 	b.closeOnce.Do(func() { close(b.closed) })
 	return nil
 }
@@ -215,6 +224,14 @@ func (p *fakePusher) await(t *testing.T, d time.Duration) ring {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.rings[len(p.rings)-1]
+}
+
+// stop is the notifications going out from under a phone: the browser was
+// uninstalled, or somebody switched them off.
+func (p *fakePusher) stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.on = false
 }
 
 func (p *fakePusher) count() int {

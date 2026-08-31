@@ -31,7 +31,6 @@ import (
 
 	"github.com/mevdschee/websocket-audio-server/internal/audio"
 	"github.com/mevdschee/websocket-audio-server/internal/baresip"
-	"github.com/mevdschee/websocket-audio-server/internal/ws"
 )
 
 // Config is how the operator, rather than the browser, sets the server up.
@@ -138,7 +137,7 @@ func (m *Manager) Serve(id string, conn Conn) {
 	if dev == nil {
 		if m.cfg.MaxPhones > 0 && len(m.devices) >= m.cfg.MaxPhones {
 			m.mu.Unlock()
-			conn.Close(ws.ClosePolicy, "this server is full")
+			conn.Close(CloseFull, "this server is full")
 			return
 		}
 		dev = newDevice(m, id)
@@ -148,7 +147,8 @@ func (m *Manager) Serve(id string, conn Conn) {
 
 	b := newBrowser(dev, conn)
 	dev.attach(b)
-	go b.writeLoop(m.cfg.PingInterval)
+	go b.writeControl(m.cfg.PingInterval)
+	go b.writeAudio()
 	b.readLoop()
 	dev.detach(b)
 }
@@ -178,6 +178,40 @@ func (m *Manager) Shutdown() {
 		go func(l *line) { defer wg.Done(); l.stop() }(l)
 	}
 	wg.Wait()
+}
+
+// Unsubscribed is the last way of waking a browser going away: it turned its
+// notifications off, or the push service answered that the browser behind the
+// subscription is gone.
+//
+// A closed page is only worth holding accounts for because a call can still
+// wake it, so this is the same moment as a page closing on a phone that never
+// subscribed, and it ends the same way rather than waiting out the rest of
+// Park. Half a year of a registration standing for a telephone that cannot be
+// made to ring is half a year of callers hearing that it is unavailable
+// instead of going wherever the account would otherwise have sent them.
+//
+// A phone with a page open keeps everything: there is a person on the other
+// end of it, and notifications are not the only way to reach them.
+func (m *Manager) Unsubscribed(id string) {
+	m.mu.Lock()
+	d := m.devices[id]
+	m.mu.Unlock()
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	parked := d.conn == nil && d.park != nil
+	d.mu.Unlock()
+	// The store is asked again rather than taken at its word, because a
+	// handset that has just resubscribed looks from here exactly like one that
+	// has stopped, and only one of them should lose its telephone.
+	if !parked || d.pushable() {
+		return
+	}
+	d.log.Info("this phone can no longer be woken, giving up its accounts")
+	d.forget()
+	m.drop(d)
 }
 
 // drop forgets a browser that has nothing left to keep it.
@@ -275,7 +309,7 @@ func (d *Device) attach(b *browser) {
 	d.mu.Unlock()
 
 	if old != nil {
-		old.close(ws.CloseTaken, "this phone was opened somewhere else")
+		old.close(CloseTaken, "this phone was opened somewhere else")
 	}
 	d.log.Info("a browser opened this phone", "addr", b.conn.RemoteAddr())
 

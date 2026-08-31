@@ -80,7 +80,7 @@ func main() {
 	frameMs := flag.Int("frame-ms", 20, "Opus frame duration in milliseconds")
 	sipPorts := flag.String("sip-rtp", "40000-40200", "UDP port range for call audio")
 	sipHost := flag.String("sip-host", "", "public address to advertise to the SIP server, when it cannot be worked out")
-	sipPark := flag.Duration("sip-park", 24*time.Hour, "how long to keep the accounts registered after their page closes, so a call can still wake it")
+	sipPark := flag.Duration("sip-park", 180*24*time.Hour, "how long to keep the accounts registered after their page closes, so a call can still wake it")
 	sipRing := flag.Duration("sip-ring", 30*time.Second, "how long to hold an incoming call ringing while a notified phone wakes up")
 	pushEnabled := flag.Bool("push", true, "let a browser subscribe to be notified when its telephone rings")
 	pushKey := flag.String("push-key", defaultKeyPath(), "file holding the VAPID keypair, generated on first use")
@@ -155,6 +155,13 @@ func main() {
 		Logger:       log,
 	})
 	log.Info("sip ready", "rtp_ports", *sipPorts, "park", *sipPark, "max_accounts", *maxAccounts)
+
+	// The way back out of a parked registration. Accounts are held after the
+	// page closes only because a notification can bring it back, so when the
+	// last subscription for a phone goes the reason to hold them goes with it.
+	if ringer != nil {
+		ringer.Store().WhenEmpty(phones.Unsubscribed)
+	}
 
 	restore(stateFile, phones, ringer, log)
 	// Write once now rather than leaving the first attempt five minutes away:
@@ -655,7 +662,7 @@ func routes(d serverDeps) *http.ServeMux {
 			}
 			return
 		}
-		d.phones.Serve(id, conn)
+		d.phones.Serve(id, phone.OverWebSocket(conn))
 	})
 
 	// What is actually running here. One curl, and no more guessing at whether
