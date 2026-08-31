@@ -499,6 +499,16 @@ func routes(d serverDeps) *http.ServeMux {
 		conn, err := d.upgrader.Upgrade(w, r)
 		if err != nil {
 			d.log.Info("handshake failed", "err", err, "addr", r.RemoteAddr)
+			// Upgrade and Connection are hop by hop headers, so a proxy that
+			// forwarded this as ordinary HTTP took them off on the way. From
+			// the page that looks exactly like the server being down, and the
+			// page itself loads perfectly, so say what it actually is.
+			if r.Header.Get("Upgrade") == "" {
+				d.log.Error("the upgrade headers did not arrive, which is a proxy " +
+					"forwarding this as plain http: the socket is /ws, so a vhost " +
+					"with ProxyPass /ws/ matches nothing and falls through to the " +
+					"catch-all")
+			}
 			return
 		}
 		d.phones.Serve(id, conn)

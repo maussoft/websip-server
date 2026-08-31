@@ -60,7 +60,7 @@ function makeDom() {
   return els;
 }
 
-function makeAudio() {
+function makeAudio(opts) {
   const node = () => ({
     port: { postMessage() {}, onmessage: null },
     connect(x) { return x || node(); }, disconnect() {},
@@ -68,9 +68,14 @@ function makeAudio() {
     frequency: { value: 0 }, type: '', start() {}, stop() {},
     stream: { getTracks: () => [], getAudioTracks: () => [] },
   });
+  // A page nobody has touched gets a suspended context whose resume() never
+  // settles, which is what a browser actually does before the first gesture.
+  const untouched = !!(opts && opts.untouched);
   global.AudioContext = class {
     constructor() {
-      this.sampleRate = 48000; this.state = 'running'; this.currentTime = 0;
+      this.sampleRate = 48000;
+      this.state = untouched ? 'suspended' : 'running';
+      this.currentTime = 0;
       this.baseLatency = 0.01; this.outputLatency = 0.02;
       this.destination = node();
       this.audioWorklet = { addModule: async () => {} };
@@ -79,7 +84,11 @@ function makeAudio() {
     createOscillator() { return node(); }
     createMediaStreamSource() { return node(); }
     createMediaStreamDestination() { return node(); }
-    async resume() { this.state = 'running'; }
+    resume() {
+      if (untouched) return new Promise(() => {}); // waits for a click, for ever
+      this.state = 'running';
+      return Promise.resolve();
+    }
     close() { this.state = 'closed'; }
   };
   global.AudioWorkletNode = class { constructor() { Object.assign(this, node()); } };
@@ -238,7 +247,7 @@ function deliver(msg) {
 // load boots a copy of the page.
 function load(opts) {
   const els = makeDom();
-  makeAudio();
+  makeAudio(opts);
   const env = makeEnv(opts);
   for (const f of ['/telephony.js', '/app.js']) delete require.cache[require.resolve(WEB + f)];
   require(WEB + '/telephony.js');
@@ -642,6 +651,28 @@ function check(name, ok, detail) {
   await sleep(40);
   check('a telephone opened somewhere else stops rather than fighting over it',
         logged(taken.els, 'opened in another window'), 'said so');
+
+  // ---- a page nobody has touched yet --------------------------------------
+  // Arming the ringer waits on a gesture that has not happened, and in some
+  // browsers that wait never ends. Nothing else may be behind it: a telephone
+  // whose lines only appear once you touch the screen looks broken.
+  const cold = load({ untouched: true, storage: { 'websocket-audio-server.accounts': DESK } });
+  await sleep(200);
+  check('a page nobody has touched still opens its socket',
+        !!global.WebSocket.last, 'connected');
+  deliver(HELLO);
+  await sleep(40);
+  check('and hands its accounts over without waiting for a click',
+        (lastSentOf(cold.sent, 'accounts') || {}).config === DESK,
+        JSON.stringify(lastSentOf(cold.sent, 'accounts')));
+  deliver({ type: 'accounts', list: [account('0', 'Front desk', 'registered')] });
+  await sleep(40);
+  check('so the accounts are on the opening screen before anybody touches it',
+        cold.els['account-list'].children.length === 1 &&
+        cold.els['account-empty'].hidden === true,
+        String(cold.els['account-list'].children.length));
+  check('and the ringer says it is still waiting for the click it needs',
+        logged(cold.els, 'will not let an untouched page make a sound'), 'said so');
 
   // ---- a server that lost its key -----------------------------------------
   const rekeyed = load({ subscribed: true });

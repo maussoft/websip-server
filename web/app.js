@@ -272,11 +272,24 @@ function startTone(c, kind) {
 
 // ensureRingCtx prepares the ringer. A browser will not make noise on a page
 // nobody has touched, so this can legitimately fail before the first click.
+//
+// It fails by hanging, which is the part worth knowing. resume() on a page
+// that has had no gesture does not reject and does not resolve: it returns a
+// promise that simply waits, in some browsers for ever, until somebody
+// interacts with the page. Anything that awaited it would be waiting for a
+// click too, so this waits a moment and then answers honestly. The context
+// still comes up on its own the moment the gesture arrives, and primeRinger
+// is what starts the tone when it does.
+const RESUME_WAIT = 250;
+
 async function ensureRingCtx() {
   if (!ringCtx) ringCtx = new AudioContext();
   if (ringCtx.state === 'suspended') {
     try {
-      await ringCtx.resume();
+      await Promise.race([
+        ringCtx.resume(),
+        new Promise((done) => setTimeout(done, RESUME_WAIT)),
+      ]);
     } catch (e) { /* still held */ }
   }
   return ringCtx.state === 'running';
@@ -2297,7 +2310,11 @@ async function boot() {
   // The opening screen: what every account is doing, and the one click a
   // browser insists on before a page may make a sound.
   openGate();
-  await armRinger();
+  // Not awaited. Arming the ringer can wait for a gesture that has not
+  // happened yet, and the accounts have nothing to do with the ringer: a
+  // telephone whose lines only appear once you touch the screen is a
+  // telephone that looks broken.
+  armRinger().catch(() => { /* the ringer reports itself in the log */ });
 
   try {
     await connect();
