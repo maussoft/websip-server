@@ -8,7 +8,7 @@
 # HTTP. Nothing outside the machine can reach it directly.
 
 [Unit]
-Description=websocket-audio-server, two party opus calls over a websocket
+Description=websocket-audio-server, a SIP telephone in a browser
 Documentation=https://github.com/mevdschee/websocket-audio-server
 After=network-online.target
 Wants=network-online.target

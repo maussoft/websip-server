@@ -1614,7 +1614,11 @@ function onCall(msg) {
       }
       break;
     case 'idle':
-      if (was !== 'idle') {
+      // audioUp with no call was a dial that had gone out: a switch that
+      // refuses a number answers before the page has been told anything else,
+      // so the call never reaches a state of its own and this is the only
+      // notice of it. Either way the microphone goes back.
+      if (was !== 'idle' || audioUp) {
         log('call: ended' + (msg.detail ? ': ' + msg.detail : ''));
         stopAudio();
         // A call that ended at the far end gets the tone that says so. One
