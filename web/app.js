@@ -1903,7 +1903,7 @@ function startStats() {
     if (!moved) return;
     const p = latencyParts();
     const share = discardedShare();
-    log('lat: mouth to ear about ' + Math.round(p.total) + 'ms = jitter ' +
+    log('lat: about ' + Math.round(p.total) + 'ms mouth to ear = jitter ' +
         Math.round(p.buffer) + ' + frame ' + Math.round(p.frame) +
         ' + output ' + Math.round(p.output));
     log('stat: tx ' + txPackets + 'p ' + txKbps.toFixed(1) + 'kbit/s | ' +

@@ -322,8 +322,11 @@ place.
 
 ### The three figures
 
-Mouth to ear, the jitter buffer depth, and the share of the far end's audio
-that never reached the ear.
+Latency, the jitter buffer depth, and the share of the far end's audio that
+never reached the ear.
+
+The latency is mouth to ear: everything between somebody speaking and somebody
+hearing it that this program has a hand in.
 
 There is no round trip. A telephone call has no second browser to bounce a
 timestamp off, and the network on the far side of the SIP server is not this
