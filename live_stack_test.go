@@ -8,8 +8,8 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/phone"
-	"github.com/mevdschee/websocket-audio-server/internal/ws"
+	"github.com/mevdschee/websip-server/internal/phone"
+	"github.com/mevdschee/websip-server/internal/ws"
 )
 
 // TestLiveThroughTheWholeStack does what the browser does: open the socket,

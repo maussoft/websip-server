@@ -1,3 +1,3 @@
-module github.com/mevdschee/websocket-audio-server
+module github.com/mevdschee/websip-server
 
 go 1.22

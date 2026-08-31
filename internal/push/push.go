@@ -182,7 +182,7 @@ func writeKey(path string, k *Key) error {
 		return err
 	}
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "# VAPID key for websocket-audio-server.\n")
+	fmt.Fprintf(&buf, "# VAPID key for websip-server.\n")
 	fmt.Fprintf(&buf, "#\n")
 	fmt.Fprintf(&buf, "# Every push subscription a browser makes is bound to the public half of\n")
 	fmt.Fprintf(&buf, "# this key. Keep the file: losing it does not leak anything, but it does\n")

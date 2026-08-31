@@ -1,20 +1,20 @@
-# systemd unit for websocket-audio-server.
+# systemd unit for websip-server.
 #
-#   install -m 0755 websocket-audio-server /usr/local/bin/
-#   install -m 0644 deploy/websocket-audio-server.service /etc/systemd/system/
-#   systemctl daemon-reload && systemctl enable --now websocket-audio-server
+#   install -m 0755 websip-server /usr/local/bin/
+#   install -m 0644 deploy/websip-server.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now websip-server
 #
 # Apache terminates TLS, so this listens on the loopback only and speaks plain
 # HTTP. Nothing outside the machine can reach it directly.
 
 [Unit]
-Description=websocket-audio-server, a SIP telephone in a browser
-Documentation=https://github.com/mevdschee/websocket-audio-server
+Description=websip-server, a SIP telephone in a browser
+Documentation=https://github.com/mevdschee/websip-server
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/websocket-audio-server -addr 127.0.0.1:8080
+ExecStart=/usr/local/bin/websip-server -addr 127.0.0.1:8080
 Restart=on-failure
 RestartSec=2
 
@@ -39,7 +39,7 @@ RestartSec=2
 # losing everything on each restart.
 #
 # Everything else is embedded in the binary or held in memory.
-StateDirectory=websocket-audio-server
+StateDirectory=websip-server
 StateDirectoryMode=0700
 
 DynamicUser=yes

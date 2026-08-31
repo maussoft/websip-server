@@ -8,10 +8,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/audio"
-	"github.com/mevdschee/websocket-audio-server/internal/rtp"
-	"github.com/mevdschee/websocket-audio-server/internal/sdp"
-	"github.com/mevdschee/websocket-audio-server/internal/sip"
+	"github.com/mevdschee/websip-server/internal/audio"
+	"github.com/mevdschee/websip-server/internal/rtp"
+	"github.com/mevdschee/websip-server/internal/sdp"
+	"github.com/mevdschee/websip-server/internal/sip"
 )
 
 // The payload numbers offered. The static ones are fixed by RFC 3551; the two

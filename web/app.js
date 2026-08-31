@@ -28,7 +28,7 @@ function randomHex(chars) {
 // nothing in it, so there is nothing to share, bookmark, or read over
 // somebody's shoulder. The server takes it as the name of a phone and as the
 // only credential for one, which is why it is 128 bits rather than a counter.
-const PHONE_KEY = 'websocket-audio-server.phone';
+const PHONE_KEY = 'websip-server.phone';
 const PHONE = (() => {
   try {
     const stored = localStorage.getItem(PHONE_KEY);
@@ -1994,7 +1994,7 @@ function startStats() {
 // sitting here rather than to the server: the server is handed them over the
 // socket, holds them in memory for as long as it is keeping the registrations
 // standing, and never writes them anywhere.
-const CONFIG_KEY = 'websocket-audio-server.accounts';
+const CONFIG_KEY = 'websip-server.accounts';
 
 function loadConfig() {
   try {

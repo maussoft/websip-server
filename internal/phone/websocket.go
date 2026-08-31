@@ -3,7 +3,7 @@ package phone
 import (
 	"net"
 
-	"github.com/mevdschee/websocket-audio-server/internal/ws"
+	"github.com/mevdschee/websip-server/internal/ws"
 )
 
 // OverWebSocket carries a phone on a WebSocket, which is the transport this

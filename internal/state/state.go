@@ -50,7 +50,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/push"
+	"github.com/mevdschee/websip-server/internal/push"
 )
 
 // version is the shape of what is inside. A file from a future build is left

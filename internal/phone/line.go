@@ -5,9 +5,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/baresip"
-	"github.com/mevdschee/websocket-audio-server/internal/sdp"
-	"github.com/mevdschee/websocket-audio-server/internal/sip"
+	"github.com/mevdschee/websip-server/internal/baresip"
+	"github.com/mevdschee/websip-server/internal/sdp"
+	"github.com/mevdschee/websip-server/internal/sip"
 )
 
 // line is one registration, shared by every browser that has the account

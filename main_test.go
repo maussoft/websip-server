@@ -20,10 +20,10 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/phone"
-	"github.com/mevdschee/websocket-audio-server/internal/push"
-	"github.com/mevdschee/websocket-audio-server/internal/state"
-	"github.com/mevdschee/websocket-audio-server/internal/ws"
+	"github.com/mevdschee/websip-server/internal/phone"
+	"github.com/mevdschee/websip-server/internal/push"
+	"github.com/mevdschee/websip-server/internal/state"
+	"github.com/mevdschee/websip-server/internal/ws"
 )
 
 // client is a minimal WebSocket client, written here rather than imported so

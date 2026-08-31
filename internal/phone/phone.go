@@ -29,8 +29,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/audio"
-	"github.com/mevdschee/websocket-audio-server/internal/baresip"
+	"github.com/mevdschee/websip-server/internal/audio"
+	"github.com/mevdschee/websip-server/internal/baresip"
 )
 
 // Config is how the operator, rather than the browser, sets the server up.

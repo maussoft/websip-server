@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/audio"
+	"github.com/mevdschee/websip-server/internal/audio"
 )
 
 // Conn is the transport to the page: two channels that do not wait for each

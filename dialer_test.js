@@ -348,7 +348,7 @@ function check(name, ok, detail) {
         'all disabled');
 
   // Nothing about which telephone this is belongs on the screen.
-  const phoneId = storage['websocket-audio-server.phone'];
+  const phoneId = storage['websip-server.phone'];
   check('this telephone has an id of its own', /^[0-9a-f]{32}$/.test(phoneId || ''),
         String(phoneId));
   check('and it is nowhere on the screen',
@@ -368,8 +368,8 @@ function check(name, ok, detail) {
   els['config-save'].onclick();
   await sleep(20);
   check('saving keeps the accounts in this browser',
-        storage['websocket-audio-server.accounts'] === DESK,
-        JSON.stringify(storage['websocket-audio-server.accounts']));
+        storage['websip-server.accounts'] === DESK,
+        JSON.stringify(storage['websip-server.accounts']));
   check('and hands them to the server, which is the only thing that can register',
         lastSent('accounts').config === DESK, JSON.stringify(lastSent('accounts')));
   check('the editor closes on save', els['editor'].hidden === true, 'closed');
@@ -524,8 +524,8 @@ function check(name, ok, detail) {
   rowSwitch(els, 0).onclick();
   await sleep(20);
   check('switching it off comments the line out, and keeps the text',
-        storage['websocket-audio-server.accounts'] === '# ' + DESK,
-        JSON.stringify(storage['websocket-audio-server.accounts']));
+        storage['websip-server.accounts'] === '# ' + DESK,
+        JSON.stringify(storage['websip-server.accounts']));
   check('and the server is told at once',
         lastSent('accounts').config === '# ' + DESK,
         JSON.stringify(lastSent('accounts')));
@@ -547,8 +547,8 @@ function check(name, ok, detail) {
   rowSwitch(els, 0).onclick();
   await sleep(20);
   check('switching it back on uncomments it',
-        storage['websocket-audio-server.accounts'] === DESK,
-        JSON.stringify(storage['websocket-audio-server.accounts']));
+        storage['websip-server.accounts'] === DESK,
+        JSON.stringify(storage['websip-server.accounts']));
   deliver({ type: 'accounts', list: [account('0', 'Front desk', 'registered')] });
   await sleep(20);
 
@@ -658,7 +658,7 @@ function check(name, ok, detail) {
   await sleep(120);
   deliver(HELLO);
   await sleep(60);
-  const id = notify.storage['websocket-audio-server.phone'];
+  const id = notify.storage['websip-server.phone'];
   const subscribed = notify.push.calls.find((c) => c.url === '/api/push/subscribe');
   check('a page that may notify does so without being asked to',
         !!subscribed && subscribed.body.phone === id &&
@@ -723,7 +723,7 @@ function check(name, ok, detail) {
         JSON.stringify(blocked.push.calls.map((c) => c.url)));
 
   // ---- the accounts survive the page ---------------------------------------
-  const kept = load({ storage: { 'websocket-audio-server.accounts': DESK } });
+  const kept = load({ storage: { 'websip-server.accounts': DESK } });
   await sleep(120);
   deliver(HELLO);
   await sleep(60);
@@ -734,7 +734,7 @@ function check(name, ok, detail) {
   // ---- which speaker a handset uses ---------------------------------------
   // The page gets one say in it, and only one: that this is a call rather than
   // something playing. A system told so puts it on the earpiece.
-  const handset = load({ storage: { 'websocket-audio-server.accounts': DESK } });
+  const handset = load({ storage: { 'websip-server.accounts': DESK } });
   await sleep(120);
   deliver(HELLO);
   deliver({ type: 'accounts', list: [account('0', 'Front desk', 'registered')] });
@@ -768,7 +768,7 @@ function check(name, ok, detail) {
   // Arming the ringer waits on a gesture that has not happened, and in some
   // browsers that wait never ends. Nothing else may be behind it: a telephone
   // whose lines only appear once you touch the screen looks broken.
-  const cold = load({ untouched: true, storage: { 'websocket-audio-server.accounts': DESK } });
+  const cold = load({ untouched: true, storage: { 'websip-server.accounts': DESK } });
   await sleep(200);
   check('a page nobody has touched still opens its socket',
         !!global.WebSocket.last, 'connected');

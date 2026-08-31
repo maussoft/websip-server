@@ -1,4 +1,4 @@
-// Command websocket-audio-server is a telephone in a browser.
+// Command websip-server is a telephone in a browser.
 //
 // A page opens one WebSocket to this process, hands it the SIP accounts it was
 // configured with, and this server registers them. Calls that arrive ring the
@@ -36,10 +36,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/phone"
-	"github.com/mevdschee/websocket-audio-server/internal/push"
-	"github.com/mevdschee/websocket-audio-server/internal/state"
-	"github.com/mevdschee/websocket-audio-server/internal/ws"
+	"github.com/mevdschee/websip-server/internal/phone"
+	"github.com/mevdschee/websip-server/internal/push"
+	"github.com/mevdschee/websip-server/internal/state"
+	"github.com/mevdschee/websip-server/internal/ws"
 )
 
 //go:embed web
@@ -381,7 +381,7 @@ func selfSignedCert(hosts []string) (tls.Certificate, string, error) {
 	}
 	tmpl := x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{Organization: []string{"websocket-audio-server"}},
+		Subject:               pkix.Name{Organization: []string{"websip-server"}},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().AddDate(1, 0, 0),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,

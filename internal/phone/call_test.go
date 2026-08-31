@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/audio"
+	"github.com/mevdschee/websip-server/internal/audio"
 )
 
 // A call arriving on an account rings the page, and it arrives knowing which

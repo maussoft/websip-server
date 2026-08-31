@@ -1,6 +1,6 @@
 # Local development certificates and keys are generated, never committed.
 deploy/certs/
-websocket-audio-server
+websip-server
 
 # The push signing key, generated on first run.
 vapid.key

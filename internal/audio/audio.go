@@ -12,7 +12,7 @@ import (
 	"encoding/binary"
 	"errors"
 
-	"github.com/mevdschee/websocket-audio-server/internal/opus"
+	"github.com/mevdschee/websip-server/internal/opus"
 )
 
 // Binary message layout, identical in both directions:

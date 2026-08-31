@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/sip"
+	"github.com/mevdschee/websip-server/internal/sip"
 )
 
 // traceKeep is how much of the SIP log is held for a page that is not open.

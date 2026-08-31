@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/audio"
+	"github.com/mevdschee/websip-server/internal/audio"
 )
 
 // stallingConn is a transport whose control channel takes a message and never

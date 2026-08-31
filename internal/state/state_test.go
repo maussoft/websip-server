@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/push"
+	"github.com/mevdschee/websip-server/internal/push"
 )
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }

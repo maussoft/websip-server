@@ -545,7 +545,7 @@ func newTag() string    { return randomHex(6) }
 func newCallID() string { return randomHex(12) }
 
 // userAgent names this phone in every message it sends.
-const userAgent = "websocket-audio-server"
+const userAgent = "websip-server"
 
 // allowed is the set of methods this phone will actually act on. Anything else
 // gets a 405 quoting this list.

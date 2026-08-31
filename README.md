@@ -1,4 +1,4 @@
-# websocket-audio-server
+# websip-server
 
 A telephone in a browser. You give it SIP accounts, written the way baresip
 writes them, and this server registers them for you. Calls that arrive ring the
@@ -236,18 +236,18 @@ listens on the loopback.
 Build for the server's architecture, from this directory:
 
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
-        -o websocket-audio-server .
+        -o websip-server .
 
 Copy it and the two files in `deploy/` to the machine:
 
-    scp websocket-audio-server root@ws.belfabriek.app:/usr/local/bin/
-    scp deploy/websocket-audio-server.service root@ws.belfabriek.app:/etc/systemd/system/
+    scp websip-server root@ws.belfabriek.app:/usr/local/bin/
+    scp deploy/websip-server.service root@ws.belfabriek.app:/etc/systemd/system/
     scp deploy/ws.belfabriek.app.conf root@ws.belfabriek.app:/etc/apache2/sites-available/
 
 Then, on the machine:
 
     systemctl daemon-reload
-    systemctl enable --now websocket-audio-server
+    systemctl enable --now websip-server
 
     a2enmod headers proxy proxy_http proxy_wstunnel rewrite ssl
     a2ensite ws.belfabriek.app
@@ -256,7 +256,7 @@ Then, on the machine:
     certbot --apache -d ws.belfabriek.app
 
 Redeploying later is `scp` the new binary and `systemctl restart
-websocket-audio-server`. Calls in progress drop, because a call is two live
+websip-server`. Calls in progress drop, because a call is two live
 sockets and cannot be written down. The registrations come back by themselves,
 out of the state file in the unit's `StateDirectory`, which is also where the
 signing key lives: replace that key and every browser that had subscribed goes
@@ -284,12 +284,12 @@ nothing and the page never gets past "connecting".
 
 ### Checking it works
 
-    systemctl status websocket-audio-server
+    systemctl status websip-server
     curl -sI https://ws.belfabriek.app/ | head -1        # expect 200
     curl -s https://ws.belfabriek.app/api/version        # which build is answering
     curl -s https://ws.belfabriek.app/api/stats          # expect {"phones":[]}
     curl -s https://ws.belfabriek.app/api/push/key       # expect a base64url key
-    ls -l /var/lib/private/websocket-audio-server/       # state.json, state.key, vapid.key, all 0600
+    ls -l /var/lib/private/websip-server/       # state.json, state.key, vapid.key, all 0600
 
 `/api/version` is there because "the deploy did not take" is the first thing
 anybody says when a change does not show up, and until there is something to
@@ -306,7 +306,7 @@ machine, it never leaves it, and the push services learn the public half from
 the signature on each message. The only thing it needs is somewhere to be
 written.
 
-    journalctl -u websocket-audio-server -f              # registrations, calls, packet counts
+    journalctl -u websip-server -f              # registrations, calls, packet counts
 
 ## How it fits together
 
@@ -638,7 +638,7 @@ differently from each other and none of them can be told apart by waiting for
 somebody to call. It shows
 its notification whatever is on screen at the time, because whether one appears
 at all is the question being asked. The server logs the same thing, so
-`journalctl -u websocket-audio-server` says it too.
+`journalctl -u websip-server` says it too.
 
 The test lives on the warning rather than on a screen of its own because it is
 only worth reaching for when something is already wrong, and the warning is

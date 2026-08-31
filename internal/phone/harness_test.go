@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/audio"
+	"github.com/mevdschee/websip-server/internal/audio"
 )
 
 // fakeBrowser stands in for the page: it speaks the connection interface and
