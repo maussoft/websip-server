@@ -50,6 +50,11 @@ type testPBX struct {
 	stonewall atomic.Bool
 	nonces    atomic.Int32
 
+	// contacts is every distinct binding this switch was asked to hold. A
+	// registrar that keeps only the newest is what makes a second device steal
+	// the first one's calls, so a test needs to see how many there are.
+	contacts map[string]bool
+
 	mu         sync.Mutex
 	contact    string       // where the phone said it can be reached
 	contactUDP *net.UDPAddr // and where its packets actually came from
@@ -80,6 +85,7 @@ func newTestPBX(t *testing.T, user, pass string) *testPBX {
 		answered:   make(chan string, 4),
 		byes:       make(chan struct{}, 4),
 		statuses:   make(chan int, 16),
+		contacts:   map[string]bool{},
 		rtpFrom:    make(chan int, 4096),
 	}
 	go p.serve()
@@ -279,6 +285,7 @@ func (p *testPBX) onRegister(m sipMsg, from *net.UDPAddr) {
 	}
 	p.mu.Lock()
 	p.contact = uriIn(m.header["contact"])
+	p.contacts[p.contact] = true
 	p.contactUDP = from
 	p.mu.Unlock()
 

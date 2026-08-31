@@ -1,11 +1,17 @@
-// Package phone is the telephone: a browser, the SIP accounts registered on
-// its behalf, and the one call it can be on.
+// Package phone is the telephone: browsers, the SIP accounts registered on
+// their behalf, and the calls those accounts carry.
 //
 // A page opens a single WebSocket and everything travels on it. The accounts
 // go up it as the baresip lines the person typed; the registrations, the SIP
 // log and the caller id come back down it; and while a call is up the same
 // socket carries the audio. There is no second browser anywhere in this
-// program: a call is always between the page and a telephone network.
+// program: a call is always between a page and a telephone network.
+//
+// An account is registered once, not once per browser. Two devices given the
+// same credentials share one registration and both ring, because the
+// alternative is what a registrar does with two bindings it will not both
+// keep: the second one to arrive takes the binding, the first goes stale, and
+// nothing anywhere says so. One registration cannot be stolen from itself.
 //
 // No audio is decoded here. When the far end speaks Opus its packets are the
 // same packets the browser already sends, so they are handed straight across.
@@ -39,16 +45,16 @@ type Config struct {
 	PingInterval time.Duration
 	Logger       *slog.Logger
 
-	// Park is how long the accounts stay registered after the page has
-	// closed. It is what lets a call reach a telephone that is not open: the
-	// registration is still standing, so the call still arrives, and Pusher is
-	// what wakes the handset to take it. A phone with nobody subscribed to
-	// wake is given up at once whatever this says, because holding it would
-	// only mean ringing a page that is never going to open.
+	// Park is how long an account stays registered after the last browser
+	// using it has closed. It is what lets a call reach a telephone that is
+	// not open: the registration is still standing, so the call still arrives,
+	// and Pusher is what wakes the handset to take it. An account with nobody
+	// subscribed to wake is given up at once whatever this says, because
+	// holding it would only mean ringing pages that never open.
 	Park time.Duration
 
-	// RingWait is how long an incoming call is held ringing while the browser
-	// that was pushed comes back to answer it.
+	// RingWait is how long an incoming call is held ringing while the browsers
+	// that were pushed come back to answer it.
 	RingWait time.Duration
 
 	// Pusher wakes a browser that is not on the other end of a socket, or is
@@ -58,8 +64,8 @@ type Config struct {
 
 // Pusher is the notification service seen from here.
 type Pusher interface {
-	// Subscribed reports whether this browser has asked to be told. A phone
-	// with nobody to wake is not worth keeping registered.
+	// Subscribed reports whether this browser has asked to be told. An
+	// account with nobody to wake is not worth keeping registered.
 	Subscribed(phone string) bool
 	// Ring notifies them all, and reports how many it went to. Zero means
 	// there is nothing out there listening.
@@ -70,13 +76,17 @@ type Pusher interface {
 	Ring(phone, name, number, to string) int
 }
 
-// Manager owns every phone.
+// Manager owns every browser and every registration.
 type Manager struct {
 	cfg Config
 	log *slog.Logger
 
+	// One lock over both maps. A registration is shared between browsers, so
+	// the two are never independent: everything that adds or removes a member
+	// touches both, and a call arriving reads across them.
 	mu      sync.Mutex
 	devices map[string]*Device
+	lines   map[string]*line
 }
 
 // New creates a manager. Nothing registers anywhere until a browser asks.
@@ -99,7 +109,11 @@ func New(cfg Config) *Manager {
 	if cfg.RingWait <= 0 {
 		cfg.RingWait = 30 * time.Second
 	}
-	return &Manager{cfg: cfg, log: cfg.Logger, devices: map[string]*Device{}}
+	return &Manager{
+		cfg: cfg, log: cfg.Logger,
+		devices: map[string]*Device{},
+		lines:   map[string]*line{},
+	}
 }
 
 // Audio reports the encoding the browser is told to use.
@@ -113,7 +127,7 @@ func (m *Manager) MaxAccounts() int { return m.cfg.MaxAccounts }
 // The id identifies the browser rather than the connection. A handset that
 // moves from wifi to mobile data reconnects long before the server has
 // noticed the old connection is dead, and with the id it takes its own phone
-// back, registrations and all, instead of arriving as a stranger.
+// back, accounts and all, instead of arriving as a stranger.
 func (m *Manager) Serve(id string, conn Conn) {
 	m.mu.Lock()
 	dev := m.devices[id]
@@ -143,18 +157,26 @@ func (m *Manager) Shutdown() {
 	for _, d := range m.devices {
 		devices = append(devices, d)
 	}
+	lines := make([]*line, 0, len(m.lines))
+	for _, l := range m.lines {
+		lines = append(lines, l)
+	}
 	m.devices = map[string]*Device{}
+	m.lines = map[string]*line{}
 	m.mu.Unlock()
 
-	var wg sync.WaitGroup
 	for _, d := range devices {
+		d.forget()
+	}
+	var wg sync.WaitGroup
+	for _, l := range lines {
 		wg.Add(1)
-		go func(d *Device) { defer wg.Done(); d.shutdown() }(d)
+		go func(l *line) { defer wg.Done(); l.stop() }(l)
 	}
 	wg.Wait()
 }
 
-// drop forgets a phone whose accounts have all been given up.
+// drop forgets a browser that has nothing left to keep it.
 func (m *Manager) drop(dev *Device) {
 	m.mu.Lock()
 	if m.devices[dev.id] == dev {
@@ -178,11 +200,32 @@ type Device struct {
 
 	mu       sync.Mutex
 	conn     *browser // nil while the page is closed
-	accounts []*account
-	config   string // the accounts text exactly as the browser last sent it
-	call     *call
-	pending  *pending
+	accounts []*acct  // this browser's own list, in the order it was typed
+	config   string   // the accounts text exactly as the browser last sent it
+	call     *call    // the one call this browser can be on
 	park     *time.Timer
+}
+
+// acct is one line of one browser's configuration: what that browser calls the
+// account, and the registration behind it when there is one.
+type acct struct {
+	id      string // the index in this browser's list, which it dials with
+	num     int    // which line of the config text it came from
+	config  string // the line as typed, without any comment marker
+	parsed  baresip.Account
+	err     error // the line did not read, so nothing was started
+	enabled bool  // a line commented out is an account switched off
+	ln      *line // the shared registration, while this account is up
+}
+
+// label is what this browser calls the account. It is the display name, or
+// the address when there is none, and it is per browser: two devices sharing
+// one registration may each call it something else.
+func (a *acct) label() string {
+	if a.err != nil {
+		return "line " + itoa(a.num)
+	}
+	return a.parsed.Label()
 }
 
 func newDevice(m *Manager, id string) *Device {
@@ -202,6 +245,12 @@ func short(id string) string {
 	return id
 }
 
+// pushable reports whether there is anywhere to wake this browser.
+func (d *Device) pushable() bool {
+	p := d.m.cfg.Pusher
+	return p != nil && d.m.cfg.Park > 0 && p.Subscribed(d.id)
+}
+
 // attach takes the new connection, displacing whatever was there.
 func (d *Device) attach(b *browser) {
 	d.mu.Lock()
@@ -211,7 +260,7 @@ func (d *Device) attach(b *browser) {
 		d.park.Stop()
 		d.park = nil
 	}
-	accounts := append([]*account(nil), d.accounts...)
+	accounts := append([]*acct(nil), d.accounts...)
 	call := d.call
 	d.mu.Unlock()
 
@@ -226,8 +275,8 @@ func (d *Device) attach(b *browser) {
 		MaxAccounts: d.m.cfg.MaxAccounts,
 		Push:        d.m.cfg.Pusher != nil,
 	})
-	// What was already going on. A phone that was parked has registrations
-	// standing, and may have a call ringing on one of them.
+	// What was already going on. A phone whose accounts were held has
+	// registrations standing, and may have a call ringing on one of them.
 	if len(accounts) > 0 {
 		b.send(d.accountsMessage())
 	}
@@ -235,11 +284,15 @@ func (d *Device) attach(b *browser) {
 		b.send(traceMsg{Type: "sip", Lines: lines})
 	}
 	if call != nil {
-		b.send(call.message())
+		b.send(call.message(d))
 	}
-	// A call held ringing while the handset was woken is why the handset came
+	// A call held ringing while the handsets were woken is why this one came
 	// back at all, so it is put in front of the page as soon as there is one.
-	d.resume()
+	for _, a := range accounts {
+		if a.ln != nil {
+			a.ln.resume()
+		}
+	}
 }
 
 // detach is the page closing. The registrations outlive it, for a while.
@@ -254,8 +307,8 @@ func (d *Device) detach(b *browser) {
 	empty := len(d.accounts) == 0
 	d.mu.Unlock()
 
-	// A call the page was on ends with it. There is nothing left to carry the
-	// audio, and a far end left holding an open call hears silence.
+	// A call this browser was on ends with it. There is nothing left to carry
+	// the audio, and a far end holding an open call hears silence.
 	if call != nil {
 		call.hangup("the browser closed")
 	}
@@ -263,11 +316,9 @@ func (d *Device) detach(b *browser) {
 		d.m.drop(d)
 		return
 	}
-
-	hold := d.m.cfg.Park > 0 && d.m.cfg.Pusher != nil && d.m.cfg.Pusher.Subscribed(d.id)
-	if !hold {
+	if !d.pushable() {
 		d.log.Info("the browser closed, giving up its accounts")
-		d.shutdown()
+		d.forget()
 		d.m.drop(d)
 		return
 	}
@@ -277,7 +328,7 @@ func (d *Device) detach(b *browser) {
 	d.log.Info("the browser closed, holding its accounts", "for", d.m.cfg.Park)
 }
 
-// expire gives up a parked phone nobody came back to.
+// expire gives up a parked browser nobody came back to.
 func (d *Device) expire() {
 	d.mu.Lock()
 	if d.conn != nil {
@@ -287,35 +338,31 @@ func (d *Device) expire() {
 	d.park = nil
 	d.mu.Unlock()
 	d.log.Info("nobody came back for this phone, giving up its accounts")
-	d.shutdown()
+	d.forget()
 	d.m.drop(d)
 }
 
-// shutdown unregisters everything and ends anything in progress.
-func (d *Device) shutdown() {
+// forget takes this browser off every account it was a member of, and takes
+// down the ones nobody else is using.
+func (d *Device) forget() {
 	d.mu.Lock()
 	accounts := d.accounts
-	call, held := d.call, d.pending
-	d.accounts, d.config, d.call, d.pending = nil, "", nil, nil
+	call := d.call
+	d.accounts, d.config, d.call = nil, "", nil
 	if d.park != nil {
 		d.park.Stop()
 		d.park = nil
 	}
 	d.mu.Unlock()
 
-	if held != nil {
-		held.stop()
-		held.call.Reject(480, "")
-	}
 	if call != nil {
 		call.hangup("the phone is going away")
 	}
-	var wg sync.WaitGroup
 	for _, a := range accounts {
-		wg.Add(1)
-		go func(a *account) { defer wg.Done(); a.stop() }(a)
+		if a.ln != nil {
+			a.ln.leave(d)
+		}
 	}
-	wg.Wait()
 }
 
 // ------------------------------------------------------------- the config --
@@ -323,11 +370,11 @@ func (d *Device) shutdown() {
 // configure is the browser handing over its accounts, which it does on every
 // visit and on every save.
 //
-// Accounts are matched to the ones already running by the exact text of their
-// line. One that has not changed is left alone rather than being dropped and
-// registered again, because a reconnect happens every time a phone changes
-// network and a registration that comes and goes with it is a phone that rings
-// for nobody in between.
+// An account that has not changed keeps the registration it is already on,
+// because a reconnect happens every time a phone changes network and a
+// registration that comes and goes with it is a phone that rings for nobody in
+// between. An account that is new joins the registration for its identity, or
+// starts one if this is the first browser to ask for it.
 func (d *Device) configure(text string) {
 	parsed := baresip.ParseAll(text)
 	over := 0
@@ -343,62 +390,47 @@ func (d *Device) configure(text string) {
 		d.report()
 		return
 	}
-	keep := map[string]*account{}
+	// What this browser was on, by identity, so an unchanged account keeps its
+	// registration rather than dropping and remaking it.
+	held := map[string]*acct{}
 	for _, a := range d.accounts {
-		if _, taken := keep[a.config]; !taken {
-			keep[a.config] = a
+		if a.ln != nil {
+			held[a.ln.key] = a
 		}
 	}
-	var next []*account
-	var started, stopped []*account
+	var next []*acct
 	for i, r := range parsed {
-		if a, ok := keep[r.Config]; ok && r.Err == nil {
-			delete(keep, r.Config)
-			a.id = itoa(i)
-			a.line = r.Line
-			next = append(next, a)
-			continue
+		a := &acct{
+			id: itoa(i), num: r.Line, config: r.Config,
+			parsed: r.Account, err: r.Err, enabled: r.Enabled,
 		}
-		a := newAccount(d, itoa(i), r)
+		if r.Err == nil && r.Enabled {
+			if was, ok := held[r.Account.Identity()]; ok {
+				a.ln = was.ln
+				delete(held, r.Account.Identity())
+			}
+		}
 		next = append(next, a)
-		if r.Err == nil {
-			started = append(started, a)
-		}
-	}
-	for _, a := range keep {
-		stopped = append(stopped, a)
-	}
-	// An account being taken away takes its call with it. Stopping the phone
-	// ends the dialog too, but the news of that comes back through a goroutine
-	// that is being shut down at the same time, and a call left attached to an
-	// account that has gone is a telephone that is busy for ever.
-	var ending *call
-	var held *pending
-	for _, a := range stopped {
-		if d.call != nil && d.call.acct == a {
-			ending, d.call = d.call, nil
-		}
-		if d.pending != nil && d.pending.acct == a {
-			held, d.pending = d.pending, nil
-		}
 	}
 	d.accounts, d.config = next, text
 	d.mu.Unlock()
 
-	if held != nil {
-		held.stop()
-		held.call.Reject(480, "")
+	// Anything this browser is no longer on. Done before the joins, so that
+	// switching an account off and on again in one save does not leave the
+	// registration briefly with nobody on it.
+	for _, a := range held {
+		d.trace.event(a.label(), "this phone is no longer on this account")
+		a.ln.leave(d)
 	}
-	if ending != nil {
-		ending.hangup("its account was taken away")
-		d.send(callMsg{Type: "call", State: "idle", Detail: "the account it was on was removed"})
-	}
-	for _, a := range stopped {
-		d.trace.event(a.label(), "the account was removed")
-		go a.stop()
-	}
-	for _, a := range started {
-		a.start()
+	for _, a := range next {
+		switch {
+		case a.err != nil:
+			d.trace.event(a.label(), "this line could not be read: "+a.err.Error())
+		case !a.enabled:
+			d.trace.event(a.label(), "switched off on this phone")
+		case a.ln == nil:
+			a.ln = d.m.join(d, a.parsed)
+		}
 	}
 	if over > 0 {
 		d.note("this phone takes " + itoa(d.m.cfg.MaxAccounts) + " accounts; the last " +
@@ -407,10 +439,44 @@ func (d *Device) configure(text string) {
 	d.report()
 }
 
+// join puts a browser on the registration for an account, starting one if this
+// is the first browser to ask for it.
+func (m *Manager) join(d *Device, acct baresip.Account) *line {
+	key := acct.Identity()
+
+	m.mu.Lock()
+	l := m.lines[key]
+	fresh := l == nil
+	if fresh {
+		l = newLine(m, key, acct)
+		m.lines[key] = l
+	}
+	m.mu.Unlock()
+
+	l.add(d)
+	if fresh {
+		l.start()
+	} else {
+		d.trace.event(acct.Label(), "joined a registration this server already holds")
+		l.report()
+	}
+	return l
+}
+
+// release drops a registration nobody is on any more.
+func (m *Manager) release(l *line) {
+	m.mu.Lock()
+	if m.lines[l.key] == l {
+		delete(m.lines, l.key)
+	}
+	m.mu.Unlock()
+	go l.stop()
+}
+
 // accountsMessage is the whole list, which is what the page renders from.
 func (d *Device) accountsMessage() accountsMsg {
 	d.mu.Lock()
-	accounts := append([]*account(nil), d.accounts...)
+	accounts := append([]*acct(nil), d.accounts...)
 	d.mu.Unlock()
 	list := make([]AccountInfo, 0, len(accounts))
 	for _, a := range accounts {
@@ -452,19 +518,39 @@ func (d *Device) open() bool {
 	return d.conn != nil
 }
 
+// free reports whether this browser could take a call: there is a page on the
+// other end of it and it is not already on one.
+func (d *Device) free() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.conn != nil && d.call == nil
+}
+
 // account finds one by the id the page was given.
-func (d *Device) account(id string) *account {
+func (d *Device) account(id string) *acct {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, a := range d.accounts {
-		if a.id == id {
+		if a.id == id && a.ln != nil {
 			return a
 		}
 	}
 	// A page that has not been told the list yet, or an id that has gone: the
 	// first account that can place a call is a better answer than none.
 	for _, a := range d.accounts {
-		if a.err == nil {
+		if a.ln != nil {
+			return a
+		}
+	}
+	return nil
+}
+
+// acctFor finds this browser's handle on a registration.
+func (d *Device) acctFor(l *line) *acct {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, a := range d.accounts {
+		if a.ln == l {
 			return a
 		}
 	}
@@ -478,6 +564,7 @@ type AccountStats struct {
 	Name    string `json:"name"`
 	Address string `json:"address"`
 	State   string `json:"state"`
+	Shared  int    `json:"shared,omitempty"`
 }
 
 // PhoneStats is one browser's phone, as /api/stats reports it.
@@ -513,14 +600,14 @@ func (m *Manager) Snapshot() []PhoneStats {
 
 func (d *Device) stats() PhoneStats {
 	d.mu.Lock()
-	b, accounts, call := d.conn, append([]*account(nil), d.accounts...), d.call
+	b, accounts, call := d.conn, append([]*acct(nil), d.accounts...), d.call
 	d.mu.Unlock()
 
 	s := PhoneStats{ID: short(d.id), Open: b != nil}
 	for _, a := range accounts {
 		info := a.info()
 		s.Accounts = append(s.Accounts, AccountStats{
-			Name: info.Name, Address: info.Address, State: info.State,
+			Name: info.Name, Address: info.Address, State: info.State, Shared: info.Shared,
 		})
 	}
 	if call != nil {

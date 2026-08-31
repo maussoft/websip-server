@@ -182,3 +182,64 @@ func TestParseIPv6Literal(t *testing.T) {
 		t.Errorf("host = %q, port = %d", a.Host, a.Port)
 	}
 }
+
+// Two devices with the same credentials are the same account however each of
+// them chose to name it, which is what lets one registration ring both.
+func TestIdentityIgnoresTheLabel(t *testing.T) {
+	laptop, err := Parse(`"Laptop" <sip:1001:secret@pbx.example.com>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mobile, err := Parse(`"Mobile" <sip:1001:secret@pbx.example.com>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if laptop.Identity() != mobile.Identity() {
+		t.Error("a different name made it a different account")
+	}
+	// Anything that changes who you are to the registrar does make it another
+	// account, because it is another registration.
+	for _, other := range []string{
+		`<sip:1002:secret@pbx.example.com>`,
+		`<sip:1001:different@pbx.example.com>`,
+		`<sip:1001:secret@other.example.com>`,
+		`<sip:1001:secret@pbx.example.com;transport=tcp>`,
+		`<sip:1001:secret@pbx.example.com>;auth_user=someone`,
+		`<sip:1001:secret@pbx.example.com>;regint=600`,
+		`<sip:1001:secret@pbx.example.com>;outbound="sip:proxy.example.net"`,
+		// Not a label: it changes what a call on the account negotiates.
+		`<sip:1001:secret@pbx.example.com>;audio_codecs=pcmu`,
+	} {
+		a, err := Parse(other)
+		if err != nil {
+			t.Fatalf("%s: %v", other, err)
+		}
+		if a.Identity() == laptop.Identity() {
+			t.Errorf("%s shares an identity with the laptop's account", other)
+		}
+	}
+}
+
+// A line with a # in front of it is an account switched off, which is how it
+// is done in baresip's own accounts file. A comment that is not an account is
+// still just a comment.
+func TestACommentedLineIsADisabledAccount(t *testing.T) {
+	text := "# the desk phone, for mornings\n" +
+		`"Desk" <sip:1001:s@pbx.example.com>` + "\n" +
+		`# "Mobile" <sip:1002:s@pbx.example.com>` + "\n"
+	got := ParseAll(text)
+	if len(got) != 2 {
+		t.Fatalf("got %d accounts, want 2: %+v", len(got), got)
+	}
+	if got[0].Account.Name != "Desk" || !got[0].Enabled {
+		t.Errorf("the desk phone came back as %+v", got[0])
+	}
+	if got[1].Account.Name != "Mobile" || got[1].Enabled {
+		t.Errorf("the mobile came back as %+v", got[1])
+	}
+	// And it kept the text without the comment marker, so it can be started
+	// again without being retyped.
+	if got[1].Config != `"Mobile" <sip:1002:s@pbx.example.com>` {
+		t.Errorf("the disabled line reads %q", got[1].Config)
+	}
+}

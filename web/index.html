@@ -484,6 +484,51 @@
   .line.work i { background: var(--amber); animation: pulse 1.1s ease-in-out infinite; }
   .line.bad  i { background: var(--red); }
   .line div { flex: 1; min-width: 0; }
+  /* The switch. Off means this phone is not on the account at all: it does not
+     ring here, and any other phone that has it on carries on unaffected. */
+  .line .sw {
+    flex: none;
+    align-self: center;
+    width: 34px;
+    height: 20px;
+    border-radius: 999px;
+    border: 1px solid var(--edge);
+    background: #0b0e12;
+    padding: 0;
+    cursor: pointer;
+    position: relative;
+    transition: background .15s, border-color .15s;
+  }
+  .line .sw::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--dim);
+    transition: transform .15s, background .15s;
+  }
+  .line .sw[aria-checked="true"] { background: #14311f; border-color: #26603f; }
+  .line .sw[aria-checked="true"]::after { transform: translateX(14px); background: var(--green); }
+  .line .sw:hover { border-color: #3a4653; }
+  .line.off { opacity: .62; }
+  .line.off b { font-weight: 500; }
+  /* How many phones are on this one registration, which is worth seeing when
+     you did not expect to be sharing. */
+  .line .shared {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--edge);
+    font-size: 9px;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: var(--dim);
+    vertical-align: 1px;
+  }
   .line b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .line small { display: block; color: var(--dim); font-size: 11px; word-break: break-word; }
   .line em { font-style: normal; color: var(--amber); }

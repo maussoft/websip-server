@@ -819,6 +819,7 @@ function releaseScreen() {
 // stateOf maps an account's state to the three colours a person reads without
 // having to know any of the words behind them.
 function stateOf(a) {
+  if (a.enabled === false) return '';
   switch (a.state) {
     case 'registered':
     case 'outbound':
@@ -835,7 +836,7 @@ function stateOf(a) {
 
 // usable reports whether an account can carry a call out.
 function usable(a) {
-  return a.state === 'registered' || a.state === 'outbound';
+  return a.enabled !== false && (a.state === 'registered' || a.state === 'outbound');
 }
 
 function dialable() {
@@ -877,19 +878,32 @@ function renderAccounts() {
   const list = $('account-list');
   list.textContent = '';
   for (const a of accounts) {
-    const row = document.createElement('button');
-    row.className = 'line ' + stateOf(a);
+    const off = a.enabled === false;
+    const row = document.createElement('div');
+    row.className = 'line ' + stateOf(a) + (off ? ' off' : '');
+
     const dot = document.createElement('i');
+
+    // The body opens the line it was read from; the switch beside it is a
+    // control of its own and must not open anything.
     const body = document.createElement('div');
     const name = document.createElement('b');
     name.textContent = a.name || ('line ' + a.line);
+    if (a.shared) {
+      // Somebody who did not expect to be sharing a line should be able to
+      // see that they are.
+      const badge = document.createElement('span');
+      badge.className = 'shared';
+      badge.textContent = 'on ' + a.shared + ' phones';
+      name.append(badge);
+    }
     const under = document.createElement('small');
-    under.textContent = a.address ? a.address + ' — ' + a.server : a.config;
+    under.textContent = a.address ? a.address + ' \u2014 ' + a.server : a.config;
     body.append(name, under);
     if (a.detail) {
       const why = document.createElement('small');
       const em = document.createElement('em');
-      em.textContent = a.state + ': ' + a.detail;
+      em.textContent = off ? a.detail : a.state + ': ' + a.detail;
       why.append(em);
       body.append(why);
     }
@@ -898,8 +912,20 @@ function renderAccounts() {
       ignored.textContent = 'ignored: ' + a.warnings.join(', ');
       body.append(ignored);
     }
+    body.onclick = () => openEditor(a);
+
     row.append(dot, body);
-    row.onclick = () => openEditor(a);
+    // A line that could not be read has nothing to switch on.
+    if (a.state !== 'unreadable') {
+      const sw = document.createElement('button');
+      sw.className = 'sw';
+      sw.setAttribute('role', 'switch');
+      sw.setAttribute('aria-checked', String(!off));
+      sw.title = off ? 'use this account on this phone' : 'stop using it on this phone';
+      sw.setAttribute('aria-label', sw.title);
+      sw.onclick = () => switchAccount(a, off);
+      row.append(sw);
+    }
     list.append(row);
   }
   $('account-empty').hidden = accounts.length > 0;
@@ -1965,6 +1991,29 @@ function addSipLines(lines) {
     }
     log('sip ' + arrow + ' ' + line.account, line.dir, line.text);
   }
+}
+
+// switchAccount takes this phone on or off an account without deleting it.
+//
+// The configuration is the one place that says what this telephone has on it,
+// so the switch edits the configuration: a line with a # in front of it is an
+// account switched off, which is how it is said in baresip's own accounts
+// file. Any other phone on the same account is unaffected, and the server only
+// gives the registration up once nobody is left on it.
+function switchAccount(account, on) {
+  const lines = configText.split('\n');
+  const i = account.line - 1;
+  if (i < 0 || i >= lines.length) return;
+  const bare = lines[i].trim().replace(/^#+\s*/, '');
+  lines[i] = on ? bare : '# ' + bare;
+  saveConfig(lines.join('\n'));
+  log('accounts: ' + (on ? 'using ' : 'no longer using ') + (account.name || 'a line') +
+      ' on this phone');
+  if (!connected) {
+    err('accounts: not connected, the change will go over on the next connection');
+    return;
+  }
+  sendAccounts();
 }
 
 // ------------------------------------------------------------ the screens ---

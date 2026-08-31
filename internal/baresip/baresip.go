@@ -76,6 +76,29 @@ func (a Account) Label() string {
 // Registers reports whether this account expects calls to arrive.
 func (a Account) Registers() bool { return a.RegInterval > 0 }
 
+// Identity is what makes two configurations the same account: the credentials
+// and where they are used, and nothing about how a particular telephone
+// chooses to label them.
+//
+// It is what lets one registration stand for several devices. Two people, or
+// one person with a laptop and a handset, can put the same account on both and
+// name it whatever suits each; the server registers it once and rings both.
+// Without that, the second device to register takes the binding from the first
+// and the first goes quietly stale, which is the failure this exists to
+// prevent.
+//
+// The display name is left out because it is only a label. The codec
+// preference is in, because it changes what a call on the account actually
+// does: two configurations that would negotiate differently are not the same
+// account, and editing one has to take effect rather than being quietly
+// ignored in favour of whichever browser got there first.
+func (a Account) Identity() string {
+	return strings.Join(append([]string{
+		a.User, a.Password, a.AuthUser, a.Domain,
+		a.Host, strconv.Itoa(a.Port), a.Transport, strconv.Itoa(a.RegInterval),
+	}, a.Codecs...), "\x00")
+}
+
 // ParseAll reads a whole configuration: one account per line, with blank lines
 // and # comments allowed, the way baresip's own accounts file is written.
 //
@@ -86,13 +109,33 @@ func ParseAll(text string) []Result {
 	var out []Result
 	for i, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" {
 			continue
 		}
+		enabled := true
+		if rest, ok := commented(line); ok {
+			// A comment that reads as an account is an account switched off.
+			// A comment that reads as anything else is a comment, and stays
+			// out of the list where somebody put it.
+			if _, err := Parse(rest); err != nil {
+				continue
+			}
+			line, enabled = rest, false
+		}
 		acct, err := Parse(line)
-		out = append(out, Result{Line: i + 1, Config: line, Account: acct, Err: err})
+		out = append(out, Result{
+			Line: i + 1, Config: line, Account: acct, Err: err, Enabled: enabled,
+		})
 	}
 	return out
+}
+
+// commented strips a leading # and reports whether there was one.
+func commented(line string) (string, bool) {
+	if !strings.HasPrefix(line, "#") {
+		return line, false
+	}
+	return strings.TrimSpace(strings.TrimLeft(line, "#")), true
 }
 
 // Result is one line of a configuration and what became of it.
@@ -101,6 +144,11 @@ type Result struct {
 	Config  string
 	Account Account
 	Err     error
+	// Enabled is false for an account that was commented out. Switching a
+	// line off by putting a # in front of it is how it is done in baresip's
+	// own accounts file, and it means the configuration is still the one
+	// thing that says what this telephone has on it.
+	Enabled bool
 }
 
 // Parse reads one account line.

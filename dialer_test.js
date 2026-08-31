@@ -34,12 +34,13 @@ function makeDom() {
       focus() {}, setSelectionRange() {},
     };
     // Writing textContent replaces everything inside, which is how the page
-    // empties a list before filling it again.
+    // empties a list before filling it again. Reading it gives that text plus
+    // whatever was appended afterwards, the way a real node does: setting it
+    // leaves a text node behind, and appending adds after that one.
     let text = '';
     Object.defineProperty(el, 'textContent', {
       get() {
-        if (text) return text;
-        return el.children.map((c) => c.textContent).join('');
+        return text + el.children.map((c) => c.textContent).join('');
       },
       set(v) {
         text = String(v);
@@ -229,6 +230,17 @@ function codecInUse(els) {
   return 'none';
 }
 
+// openRow taps the body of an account row, which is what opens its line. The
+// switch beside it is a control of its own and must not open anything.
+function openRow(els, i) {
+  els['account-list'].children[i].children[1].onclick();
+}
+
+// rowSwitch is the switch on an account row, or undefined where there is none.
+function rowSwitch(els, i) {
+  return els['account-list'].children[i].children[2];
+}
+
 function logged(els, text) {
   return [...els['debug'].children].some((line) => line.textContent.includes(text));
 }
@@ -391,7 +403,7 @@ function check(name, ok, detail) {
         [...els['debug'].children].map((l) => l.textContent).join('|').indexOf('200 OK'),
         'ordered');
 
-  els['account-list'].children[0].onclick();
+  openRow(els, 0);
   await sleep(20);
   check('tapping an account opens the line it was read from',
         els['editor'].hidden === false && els['config'].value === DESK,
@@ -477,8 +489,46 @@ function check(name, ok, detail) {
   check('and it ends when the far end hangs up', status().includes('ended') ||
         status().includes('idle'), status());
 
+  // ---- switching an account off on this phone ----------------------------
+  // The configuration is the one place that says what this phone has on it,
+  // so the switch edits the configuration: a # in front of a line is baresip's
+  // own way of saying an account is off.
+  check('a registered account has a switch, and it is on',
+        !!rowSwitch(els, 0) && rowSwitch(els, 0).className === 'sw' &&
+        !!rowSwitch(els, 0).onclick, 'present');
+  rowSwitch(els, 0).onclick();
+  await sleep(20);
+  check('switching it off comments the line out, and keeps the text',
+        storage['websocket-audio-server.accounts'] === '# ' + DESK,
+        JSON.stringify(storage['websocket-audio-server.accounts']));
+  check('and the server is told at once',
+        lastSent('accounts').config === '# ' + DESK,
+        JSON.stringify(lastSent('accounts')));
+
+  deliver({ type: 'accounts', list: [{
+    id: '0', line: 1, name: 'Front desk', address: 'sip:1001@pbx.test',
+    server: 'pbx.test:5060 UDP', state: 'off', config: DESK, enabled: false,
+    detail: 'switched off on this phone',
+  }] });
+  await sleep(20);
+  check('a switched off account is grey, not green or red',
+        els['account-list'].children[0].className.includes('off') &&
+        !els['account-list'].children[0].className.includes('on') &&
+        !els['account-list'].children[0].className.includes('bad'),
+        els['account-list'].children[0].className);
+  check('and it cannot be dialled from',
+        els['pad'].children.every((b) => b.disabled), 'all disabled');
+
+  rowSwitch(els, 0).onclick();
+  await sleep(20);
+  check('switching it back on uncomments it',
+        storage['websocket-audio-server.accounts'] === DESK,
+        JSON.stringify(storage['websocket-audio-server.accounts']));
+  deliver({ type: 'accounts', list: [account('0', 'Front desk', 'registered')] });
+  await sleep(20);
+
   // ---- more than one account ---------------------------------------------
-  els['account-list'].children[0].onclick();
+  openRow(els, 0);
   els['config'].value = DESK + '\n' + MOBILE;
   els['config-save'].onclick();
   await sleep(20);
@@ -500,6 +550,17 @@ function check(name, ok, detail) {
         els['account-list'].children[1].className);
   check('the badge counts the lines rather than naming one of them',
         els['lines-chip-text'].textContent === '2 lines', els['lines-chip-text'].textContent);
+
+  // A line shared with another phone says so, because somebody who did not
+  // expect to be sharing one should be able to see that they are.
+  deliver({ type: 'accounts', list: [
+    { ...account('0', 'Front desk', 'registered'), shared: 2 },
+    { ...account('1', 'Mobile', 'outbound') },
+  ] });
+  await sleep(20);
+  check('a shared registration says how many phones are on it',
+        els['account-list'].children[0].textContent.includes('on 2 phones'),
+        els['account-list'].children[0].textContent.slice(0, 50));
 
   els['account-pick'].value = '1';
   els['account-pick'].onchange();
@@ -557,6 +618,8 @@ function check(name, ok, detail) {
         els['account-list'].children[0].className.includes('bad') &&
         els['account-list'].children[0].textContent.includes('not a sip address'),
         els['account-list'].children[0].textContent.slice(0, 60));
+  check('and a line that could not be read has no switch to turn on',
+        rowSwitch(els, 0) === undefined, 'none');
   check('and the keypad goes dead with it',
         els['pad'].children.every((b) => b.disabled) && els['number'].value === '',
         'all disabled');

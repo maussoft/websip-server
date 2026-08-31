@@ -91,6 +91,44 @@ to log in. It holds them in memory, never writes them anywhere and never logs
 them. It gives them up when the page closes, unless notifications are arranged,
 in which case the registrations are held so a call can still be pushed at you.
 
+A line with a `#` in front of it is an account switched off, the same as in
+baresip's own accounts file, and the switch on each row of the opening screen
+is what puts it there. Off means this telephone is not on that account at all:
+it does not ring here and cannot be dialled from here. It is a logout rather
+than a mute, and it is per telephone.
+
+### One account, several telephones
+
+An account is registered once, not once per browser. Put the same credentials
+on a laptop and a handset and they share one registration, and a call rings
+both.
+
+That is not a convenience. Two browsers registering the same account is two
+bindings on one address, and plenty of registrars keep only the newest: the
+second telephone to start takes the first one's calls, the first goes on
+showing a green light, and nothing anywhere says so. The way to be sure that
+cannot happen is for there to be one registration to begin with, so the server
+holds it and rings everybody on it.
+
+What makes two configurations the same account is the credentials, where they
+are used, and the codec preference. The display name is left out, so the laptop
+can call it "Laptop" and the handset "Mobile" and they still share; each screen
+shows its own name for it, and so does the notification. The codec preference is
+in, because it changes what a call actually negotiates, and editing it has to
+take effect rather than being ignored in favour of whichever browser got there
+first.
+
+The first telephone to answer gets the call. The others stop ringing and are
+told why. A registration still carries one call at a time, so a second call
+arriving while one is up gets 486 Busy Here however many telephones are on the
+account, and a telephone already on a call is passed over rather than rung. The
+opening screen says when an account is shared, because somebody who did not
+expect to be sharing a line should be able to see that they are.
+
+The registration is given up when the last telephone on it stops using it,
+whether by switching it off, deleting the line, or closing and not coming
+back.
+
 `-max-accounts` is how many one browser may configure. Ten is the default;
 lines past the limit are left out and the page says how many.
 
@@ -193,12 +231,14 @@ written.
     web/telephony.js     G.711 and the resampling either side of it
     web/worklets/        capture framing and the jitter buffer
 
-`internal/phone` is where the shape of the program lives. A Manager owns one
-Device per browser; a Device owns its accounts and, at most, one call. Four
-lines and one handset, which is what a desk phone is: a second call arriving
-while you are on one gets 486 Busy Here rather than being silently taken, since
-a call answered by nobody is worse than a caller who hears the tone and rings
-back.
+`internal/phone` is where the shape of the program lives. A Manager owns a
+Device per browser and a line per account, and the two are separate on purpose:
+a line is one registration and may have several Devices on it, which is what
+makes a call ring everywhere. A Device carries at most one call, and so does a
+line. Several lines and one handset, which is what a desk phone is: a second
+call arriving while you are on one gets 486 Busy Here rather than being
+silently taken, since a call answered by nobody is worse than a caller who
+hears the tone and rings back.
 
 ## The wire
 
@@ -218,7 +258,9 @@ change what it sends without a handshake to get out of step with. It changes
 when a call is set up, because the network at the far end chooses.
 
 The browser sends `accounts` (the whole configuration text, as typed), `dial`,
-`answer`, `hangup`, `digits` and `mute`. The server sends `hello`, then
+`answer`, `hangup`, `digits` and `mute`. Switching an account off is an edit to
+the configuration rather than a message of its own, because the configuration
+is the one place that says what this telephone has on it. The server sends `hello`, then
 `accounts` whenever any of them changes state, `call` whenever the call does,
 `sip` for each line of the SIP log, and `note` for a sentence that belongs on
 the screen. There is no state in the page that the server does not own: the
@@ -240,8 +282,10 @@ behind it, and the tab that loses is told why.
 Opening the app puts the accounts in front of you, with a light on each: green
 for registered, or for an outbound only line whose transport is up; amber while
 it is registering; red for one the registrar refused and for a line that could
-not be read at all. Under the name is the address and the server it is talking
-to, and under that, when there is one, the reason.
+not be read at all; grey for one switched off here. Under the name is the
+address and the server it is talking to, and under that, when there is one, the
+reason. Beside it is the switch that takes this telephone on and off the
+account.
 
 That screen is also the click a browser insists on before a page may make a
 sound, which is what the one button at the bottom of it is for. Ignoring it
@@ -571,6 +615,10 @@ system written from the RFC inside the test, rather than against `internal/sip`,
 because a stack tested against itself agrees with itself and proves nothing.
 That is not a hypothetical; it is what caught the phone matching the ACK to a
 2xx by its branch, which is the one ACK that carries a new one.
+
+It also counts the bindings it was asked to hold, which is how the tests show
+that two browsers on one account are one registration rather than two racing
+ones.
 
 That switch can also be told to stonewall: to answer every REGISTER with a 401
 carrying a nonce it has never used before, which is what a registrar does to a

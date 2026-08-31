@@ -50,12 +50,21 @@ type AccountInfo struct {
 	Name    string `json:"name"`
 	Address string `json:"address"`
 	Server  string `json:"server"`
-	// State is registering, registered, outbound, failed or unreadable, which
-	// the page paints as yellow, green, green, red and red.
+	// State is registering, registered, outbound, off, failed or unreadable,
+	// which the page paints as yellow, green, green, grey, red and red.
 	State    string   `json:"state"`
 	Detail   string   `json:"detail,omitempty"`
 	Config   string   `json:"config"`
 	Warnings []string `json:"warnings,omitempty"`
+	// Enabled is the switch on the account. Off means this browser is not on
+	// the account at all: it does not ring here and cannot be dialled from
+	// here, while any other browser that has it on carries on unaffected.
+	Enabled bool `json:"enabled"`
+	// Shared is how many browsers are on this one registration, and is left
+	// out when the answer is the uninteresting one. It is worth showing:
+	// somebody who did not expect to be sharing a line should be able to see
+	// that they are.
+	Shared int `json:"shared,omitempty"`
 }
 
 type accountsMsg struct {

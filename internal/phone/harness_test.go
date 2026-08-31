@@ -311,6 +311,50 @@ func (bn *bench) reopen() *fakeBrowser {
 	return b
 }
 
+// bindings is how many distinct contacts the switch was asked to hold. One
+// registration shared between browsers is one binding; one each is two, and
+// two is what a single-binding registrar turns into a stolen line.
+func (p *testPBX) bindings() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.contacts)
+}
+
+// registrations is how many the manager is actually holding.
+func (m *Manager) registrations() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.lines)
+}
+
+// join puts a second browser on this bench, with its own phone id.
+func (bn *bench) join(id, name string) *fakeBrowser {
+	bn.t.Helper()
+	b := newFakeBrowser()
+	go bn.m.Serve(id, b)
+	b.await(bn.t, "hello", nil, 3*time.Second)
+	// The same credentials, named differently, which is the case that has to
+	// share a registration rather than split it.
+	b.say(map[string]any{"type": "accounts", "config": accountLine(bn.pbx, name)})
+	b.account(bn.t, "0", func(a map[string]any) bool {
+		return a["state"] == "registered" || a["state"] == "failed"
+	}, 10*time.Second)
+	return b
+}
+
+// lineFor is the one registration this bench has, for a test that wants to
+// look at it directly.
+func (m *Manager) lineFor(t *testing.T) *line {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, l := range m.lines {
+		return l
+	}
+	t.Fatal("there is no registration")
+	return nil
+}
+
 // holds reports whether the manager still knows about a phone.
 func (m *Manager) holds(id string) bool {
 	m.mu.Lock()
