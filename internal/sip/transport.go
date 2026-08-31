@@ -186,9 +186,18 @@ type tcpTransport struct {
 	closed    chan struct{}
 }
 
+// tcp4 rather than tcp, because everything else about a call here is IPv4:
+// the UDP transport resolves udp4, the RTP sockets bind udp4, and the session
+// description says "c=IN IP4". A name with a AAAA record would otherwise put
+// the signalling on IPv6 and leave the audio with a local address it cannot
+// bind and cannot advertise, so every call would fail at the media port with
+// nothing on screen to connect it to the address family. Falling back to IPv4
+// also happens sooner than the dual stack dial's own timer does.
+const sipTCP = "tcp4"
+
 func dialTCP(addr string, ev Events, log *slog.Logger) (Transport, error) {
 	t := &tcpTransport{addr: addr, log: log, ev: ev, closed: make(chan struct{})}
-	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	conn, err := net.DialTimeout(sipTCP, addr, 10*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("sip: connecting to %s: %w", addr, err)
 	}
@@ -221,7 +230,7 @@ func (t *tcpTransport) run() {
 			case <-time.After(backoff):
 			}
 			backoff = min(backoff*2, 30*time.Second)
-			next, err := net.DialTimeout("tcp", t.addr, 10*time.Second)
+			next, err := net.DialTimeout(sipTCP, t.addr, 10*time.Second)
 			if err != nil {
 				t.log.Info("sip: reconnect failed", "addr", t.addr, "err", err)
 				continue
