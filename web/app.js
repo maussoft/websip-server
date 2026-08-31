@@ -1505,20 +1505,24 @@ function onAudioMessage(buf) {
     // How far forward this packet is, read as an unsigned step so the counter
     // wrapping at four billion is a step of one rather than a step backwards.
     const step = (seq - lastSeq) >>> 0;
-    // Zero is the same packet twice; anything past halfway round is a packet
-    // that has arrived after its successor. There is nowhere to put either.
-    // The audio after it has already gone to the buffer, the decoder cannot
-    // take a packet out of order, and the hole it left was counted as lost
-    // when the packet after it turned up, so counting it again here would be
-    // counting it twice. A reliable transport never delivers one of these; a
-    // datagram does.
-    if (step === 0 || step > 0x7fffffff) return;
-    const gap = step - 1;
-    // A large value means the numbering restarted rather than that a second
-    // of speech went missing, so only count small forward gaps.
-    if (gap > 0 && gap < 1000) {
-      rxLost += gap;
-      gapped = true;
+    if (step === 0) return; // the same packet twice
+    if (step > 0x7fffffff) {
+      // It has arrived after its successor, and there is nowhere to put it:
+      // the audio after it has already gone to the buffer, the decoder cannot
+      // take a packet out of order, and the hole it left was counted as lost
+      // when the packet after it turned up, so counting it again here would be
+      // counting it twice. Unless it is a long way behind, in which case it is
+      // not a late packet at all but the numbering starting again, and
+      // refusing that is a call that never makes another sound.
+      if (((lastSeq - seq) >>> 0) < 1000) return;
+    } else {
+      const gap = step - 1;
+      // A large value means the numbering restarted rather than that a second
+      // of speech went missing, so only count small forward gaps.
+      if (gap > 0 && gap < 1000) {
+        rxLost += gap;
+        gapped = true;
+      }
     }
   }
   lastSeq = seq;
@@ -1627,6 +1631,14 @@ function onCall(msg) {
     hungUpHere = false;
   }
   if (msg.codec) setCodec(msg.codec);
+
+  // A call that is carrying audio, on a page that is not carrying any: the
+  // socket dropped, this page put the microphone and the graph down because
+  // from here a dead socket is a dead call, and the server was still holding
+  // the call when the page came back. It hands it over on the way in, and
+  // nothing else is going to start the audio, because the click that normally
+  // does is minutes in the past.
+  if ((msg.state === 'up' || msg.state === 'early') && !audioUp) resumeAudio();
 
   switch (msg.state) {
     case 'incoming':
@@ -1846,6 +1858,29 @@ function stopAudio() {
   outputs = [];
   queued = 0;
   setCodec('opus');
+}
+
+// resumeAudio picks a call back up that never stopped, which is what a page
+// finds after the socket under it dropped and came back.
+//
+// It is the one path to the microphone that no click asked for. That is
+// allowed here because the person did click, to answer or to dial, and this is
+// the same call they are still on; what changed underneath is a network. It is
+// also the one path that can be refused, on a page that was reloaded rather
+// than reconnected and so has no gesture behind it, and the call being visibly
+// live with a line in the log saying the microphone would not open is a better
+// place to be stuck than a call that is silent for no stated reason.
+let resuming = false;
+async function resumeAudio() {
+  if (resuming || audioUp) return;
+  resuming = true;
+  log('call: this call is still up, opening the audio again');
+  try {
+    if (await bringUpAudio()) ok('call: audio is back');
+  } finally {
+    resuming = false;
+  }
+  render();
 }
 
 // bringUpAudio starts the microphone inside the click that asked for a call,

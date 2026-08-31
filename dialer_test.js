@@ -316,6 +316,8 @@ const HELLO = {
   audio: { sampleRate: 48000, channels: 1, frameMs: 20, bitrate: 24000 },
 };
 
+const status2 = (p) => p.els['status'].className + ' | ' + p.els['status-text'].textContent;
+
 let failures = 0;
 function check(name, ok, detail) {
   console.log((ok ? 'ok   ' : 'FAIL ') + name + (detail ? '  (' + detail + ')' : ''));
@@ -872,6 +874,61 @@ function check(name, ok, detail) {
   check('the stream carries on from the newest frame, not the late one',
         frames().length === before + 1 && frames()[before].gap !== true,
         'no second seam');
+
+  // ---- a network that drops in the middle of a call -----------------------
+  //
+  // The socket goes and the page puts everything down, because from here that
+  // is what a dead socket means. The server has not noticed yet: it holds the
+  // call for as long as it takes to find out, which is the whole reason a
+  // handset that changes network gets its telephone back rather than a
+  // stranger's. So the page reconnects into a call that is still going, and
+  // has to pick the audio back up rather than sit in front of a live call
+  // with the microphone shut.
+  const cut = load();
+  await sleep(120);
+  deliver(HELLO);
+  await sleep(60);
+  deliver({ type: 'accounts', list: [account('0', 'Front desk', 'registered')] });
+  deliver({ type: 'call', state: 'incoming', account: '0', label: 'Front desk',
+            number: '0612345678', codec: 'pcma' });
+  await sleep(40);
+  await cut.els['call'].onclick();
+  await sleep(60);
+  deliver({ type: 'call', state: 'up', account: '0', label: 'Front desk',
+            number: '0612345678', codec: 'pcma' });
+  await sleep(60);
+
+  const heard = () => cut.played.filter((m) => m && m.pcm).length;
+  deliverAudio(1);
+  await sleep(20);
+  check('a call is carrying audio before the network goes', heard() === 1,
+        heard() + ' frames');
+
+  // The network goes. A browser closes the socket as soon as its own stack
+  // says the interface has gone, which is long before the server finds out.
+  global.WebSocket.last.close(1006);
+  await sleep(60);
+  check('the page puts the call down when the socket dies',
+        !status2(cut).includes('connected'), status2(cut));
+
+  // It comes back, and the server hands back the call it was still holding.
+  await sleep(1300);
+  deliver(HELLO);
+  await sleep(60);
+  deliver({ type: 'call', state: 'up', account: '0', label: 'Front desk',
+            number: '0612345678', codec: 'pcma' });
+  await sleep(120);
+  check('and the page is on the call again', status2(cut).includes('connected'),
+        status2(cut));
+
+  const heardBefore = heard();
+  deliverAudio(2);
+  await sleep(40);
+  check('the audio comes back with it', heard() > heardBefore,
+        heard() + ' frames, was ' + heardBefore);
+  check('and the microphone with it, so the far end is not talking to silence',
+        !!lastSentOf(cut.sent, 'mute') === false && cut.els['mute'].disabled === false,
+        'mic live');
 
   console.log(failures ? '\n' + failures + ' failure(s)' : '\nall checks passed');
   process.exit(failures ? 1 : 0);

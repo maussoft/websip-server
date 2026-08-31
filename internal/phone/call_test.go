@@ -78,6 +78,66 @@ func TestPickingUpCarriesAudioBothWays(t *testing.T) {
 	}
 }
 
+// A handset that changes network reconnects long before the server has
+// noticed the old socket is dead, and it takes its call back with it. The page
+// on the other end has built its audio again from nothing and is numbering it
+// from the start, which is not something to be told apart from a frame that
+// turned up late, so the new socket is what says so.
+func TestACallSurvivesTheSocketUnderItAndKeepsCarryingAudio(t *testing.T) {
+	bn := newBench(t, testPhoneID, 41060)
+
+	bn.pbx.ring("incoming-reconnect", "0612345678")
+	bn.b.await(t, "call", isCall("incoming"), 5*time.Second)
+	bn.b.say(map[string]any{"type": "answer"})
+	bn.b.await(t, "call", isCall("up"), 5*time.Second)
+	select {
+	case <-bn.pbx.answered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the switch never got an answer")
+	}
+
+	for i := 0; i < 10; i++ {
+		bn.b.sendAudio(audio.TypePCMA, uint32(i), alaw(20))
+	}
+	select {
+	case <-bn.pbx.rtpFrom:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no audio reached the switch before the reconnect")
+	}
+	// Everything that first burst put on the wire, so that what is waited for
+	// after the reconnect can only have come from the socket that replaced it.
+	time.Sleep(200 * time.Millisecond)
+	for draining := true; draining; {
+		select {
+		case <-bn.pbx.rtpFrom:
+		default:
+			draining = false
+		}
+	}
+
+	// The page comes back on a new socket. The old one is displaced rather
+	// than detached, so the call is still here.
+	b := bn.reopen()
+	call := b.await(t, "call", isCall("up"), 5*time.Second)
+	if call["number"] != "0612345678" {
+		t.Errorf("the call came back as %v", call["number"])
+	}
+
+	// And it is numbering from the start, the way a page that has just opened
+	// its microphone again does.
+	for i := 0; i < 10; i++ {
+		b.sendAudio(audio.TypePCMA, uint32(i), alaw(20))
+	}
+	select {
+	case n := <-bn.pbx.rtpFrom:
+		if n != 160 {
+			t.Errorf("the switch got a %d byte payload, want 160", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call came back but its audio did not")
+	}
+}
+
 // Four lines, one handset. A second call while the first is up is refused
 // rather than silently taken, because a call answered by nobody is worse than
 // a caller who hears the tone and rings back.

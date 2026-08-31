@@ -820,10 +820,20 @@ func (in *inbound) step(seq, samples uint32) (skip uint32, ok bool) {
 	// Unsigned subtraction and a signed read of it, so that the wrap at four
 	// billion is a step of one rather than a step backwards.
 	gap := int32(seq - in.seq)
-	if gap <= 0 {
-		return 0, false
-	}
-	if gap > 1 && gap < resync {
+	switch {
+	case gap == 0:
+		return 0, false // the same frame twice
+	case gap < 0:
+		// It has arrived after its successor. Close behind is a frame that is
+		// merely late, and the stream has already moved past where it would
+		// have gone. Far behind is not a late frame at all: it is the page
+		// numbering from the start again, which is what a call picked back up
+		// on a new socket looks like from here, and refusing that one is a
+		// call that never speaks again.
+		if in.seq-seq < resync {
+			return 0, false
+		}
+	case gap > 1 && gap < resync:
 		// The frames that did not arrive were as long as the last one that
 		// did. Both ends run one frame size for the length of a call, so this
 		// is exact everywhere except a line that is already in trouble.
@@ -831,6 +841,17 @@ func (in *inbound) step(seq, samples uint32) (skip uint32, ok bool) {
 	}
 	in.seq, in.dur = seq, samples
 	return skip, true
+}
+
+// restart forgets where the page had got to, because it is not the same page
+// any more. A browser that reconnects builds its audio again from nothing and
+// numbers it from the start, and measuring that against what the last socket
+// was sending would silence the call for as long as it took the new numbering
+// to climb past the old.
+func (in *inbound) restart() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.seen = false
 }
 
 // samples is how far one payload advances the RTP clock.

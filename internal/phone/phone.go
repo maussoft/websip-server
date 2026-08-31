@@ -329,6 +329,10 @@ func (d *Device) attach(b *browser) {
 	}
 	if call != nil {
 		b.send(call.message(d))
+		// And whatever this page sends is a new stream of audio, numbered from
+		// the start, whether it is the handset coming back to a call it was
+		// already on or another one taking the telephone over.
+		call.in.restart()
 	}
 	// A call held ringing while the handsets were woken is why this one came
 	// back at all, so it is put in front of the page as soon as there is one.

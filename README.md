@@ -385,6 +385,18 @@ that telephone ring. Opening the same telephone in a second tab takes it over
 rather than running two of them, because there is one set of registrations
 behind it, and the tab that loses is told why.
 
+A socket that drops does not end the call. The page puts everything down when
+one dies, because from where it sits a dead socket and a dead call look the
+same, but the server does not: it goes on holding the call until it finds out
+for itself, which takes a write deadline or a read timeout. A handset that
+changes network usually reconnects well inside that, and is handed its
+telephone and the call it was on as it comes in. It opens the microphone again
+and carries on, which is the difference between walking out of the door and
+having to ring back. What it sends after that is numbered from the start, and
+the new socket is what says so: ten seconds into a call, a stream that begins
+again is indistinguishable from a frame that arrived late, and only one of them
+should be thrown away.
+
 ## The screens
 
 ### Where it starts
