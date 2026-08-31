@@ -839,19 +839,20 @@ func TestStateSurvivesARestart(t *testing.T) {
 	c.say(map[string]any{"type": "accounts", "config": config})
 	c.expect("accounts")
 
-	f := state.Open(path, quiet)
+	f := openStateAt(t, path)
 	if err := f.Save(collect(phones, ringer)); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 
-	// What was written is the account, password and all. That is the cost of
-	// the feature, and it is worth a test so nobody is surprised by it.
+	// The account is in it, password and all, and none of it is in plain
+	// sight. That is the whole arrangement, and worth a test at this level
+	// rather than only inside the package that does it.
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "secret") {
-		t.Error("the state file does not hold what this test says it does")
+	if strings.Contains(string(raw), "secret") || strings.Contains(string(raw), "sip:") {
+		t.Error("the state file has the account in it in plain sight")
 	}
 
 	// A second server, with nothing but the file.
@@ -887,7 +888,7 @@ func TestAPhoneWithNoSubscriptionIsNotBroughtBack(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	f := state.Open(path, quiet)
+	f := openStateAt(t, path)
 	if err := f.Save([]state.Phone{{
 		ID:       testPhone,
 		Accounts: `"Front desk" <sip:1001:secret@127.0.0.1:9>`,
@@ -906,6 +907,21 @@ func TestAPhoneWithNoSubscriptionIsNotBroughtBack(t *testing.T) {
 	if got := next.Snapshot(); len(got) != 0 {
 		t.Errorf("it came back anyway: %+v", got)
 	}
+}
+
+// openStateAt is a state file under a key of the test's own, so nothing here
+// depends on what the environment happens to be holding.
+func openStateAt(t *testing.T, path string) *state.File {
+	t.Helper()
+	key := make([]byte, state.KeySize)
+	for i := range key {
+		key[i] = byte(i)
+	}
+	f, err := state.Open(path, key, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("open state: %v", err)
+	}
+	return f
 }
 
 // newRingerFor is a ringer with a key of its own, for tests that need one.
@@ -933,7 +949,7 @@ func TestAnUnreadableStateFileIsMovedAsideNotOverwritten(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f := state.Open(path, quiet)
+	f := openStateAt(t, path)
 	next := phone.New(phone.Config{RTPLow: 42480, RTPHigh: 42500, Logger: quiet})
 	t.Cleanup(next.Shutdown)
 	restore(f, next, nil, quiet)

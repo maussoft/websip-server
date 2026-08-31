@@ -130,7 +130,11 @@ func main() {
 	// a telephone that stops working when the machine reboots is not a
 	// telephone, and there is no interesting answer to whether that should be
 	// true on one server and not another.
-	stateFile := state.Open(defaultStatePath(), log)
+	stateFile, err := openState(log)
+	if err != nil {
+		log.Error("cannot keep state, so a restart will silence every phone", "err", err)
+		os.Exit(1)
+	}
 
 	phones := phone.New(phone.Config{
 		Audio: phone.AudioConfig{
@@ -166,7 +170,6 @@ func main() {
 		return collect(phones, ringer)
 	}, state.Every, log)
 	log.Info("keeping state", "path", stateFile.Path(), "every", state.Every)
-	log.Info("the state file holds the SIP accounts, passwords and all; it is written 0600")
 
 	upgrader := &ws.Upgrader{
 		// An Opus packet at these settings is well under 200 bytes, and the
@@ -502,6 +505,36 @@ func newRinger(cfg pushConfig, log *slog.Logger) *push.Ringer {
 // the key lands in the working directory.
 func defaultKeyPath() string {
 	return filepath.Join(stateDir(), "vapid.key")
+}
+
+// openState finds the key the state is sealed under and opens the file with
+// it. The key lives beside the state unless the environment supplied one, in
+// which case it is not written down at all.
+func openState(log *slog.Logger) (*state.File, error) {
+	key, created, err := state.LoadKey(defaultKeyStatePath())
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case os.Getenv(state.KeyEnv) != "":
+		log.Info("the state is encrypted with the key from the environment", "env", state.KeyEnv)
+	case created:
+		log.Info("generated a key to encrypt the state with", "path", defaultKeyStatePath())
+		fallthrough
+	default:
+		// Worth saying once at startup rather than leaving somebody to work it
+		// out from a hexdump: what is protected, and what is not.
+		log.Info("the state holds the SIP accounts and is encrypted beside its own key, "+
+			"which protects it in a backup and not from anyone who can read the directory; "+
+			"set "+state.KeyEnv+" to keep the key off this disk", "key", defaultKeyStatePath())
+	}
+	return state.Open(defaultStatePath(), key, log)
+}
+
+// defaultKeyStatePath is where the key to the state file lives when nothing
+// else supplies one.
+func defaultKeyStatePath() string {
+	return filepath.Join(stateDir(), "state.key")
 }
 
 // defaultStatePath is where the accounts and subscriptions are kept, and it

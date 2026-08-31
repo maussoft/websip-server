@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -16,6 +17,27 @@ import (
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
+// testKey is a key of the right size, so a test says what it means rather than
+// generating one and hoping.
+func testKey(fill byte) []byte {
+	k := make([]byte, KeySize)
+	for i := range k {
+		k[i] = fill + byte(i)
+	}
+	return k
+}
+
+// open is Open with the errors turned into a failure, since every test here
+// needs a working one.
+func open(t *testing.T, path string, key []byte) *File {
+	t.Helper()
+	f, err := Open(path, key, quiet())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	return f
+}
+
 func sample() []Phone {
 	var sub push.Subscription
 	sub.Endpoint = "https://push.example.net/push/abc"
@@ -30,7 +52,7 @@ func sample() []Phone {
 }
 
 func TestItComesBackTheWayItWentIn(t *testing.T) {
-	f := Open(filepath.Join(t.TempDir(), "state.json"), quiet())
+	f := open(t, filepath.Join(t.TempDir(), "state.json"), testKey(1))
 	want := sample()
 	if err := f.Save(want); err != nil {
 		t.Fatalf("save: %v", err)
@@ -53,11 +75,11 @@ func TestItComesBackTheWayItWentIn(t *testing.T) {
 	}
 }
 
-// The accounts are in it, so it is never readable by anybody else, and never
-// briefly readable on the way to not being.
-func TestTheFileIsNotReadableByAnybodyElse(t *testing.T) {
+// The accounts are in it, so it is never readable by anybody else, and the
+// password never appears in it at all.
+func TestTheFileGivesNothingAway(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
-	f := Open(path, quiet())
+	f := open(t, path, testKey(1))
 	if err := f.Save(sample()); err != nil {
 		t.Fatal(err)
 	}
@@ -68,16 +90,116 @@ func TestTheFileIsNotReadableByAnybodyElse(t *testing.T) {
 	if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Errorf("the state file is mode %o", perm)
 	}
-	// And the password really is in there, which is what the mode is for.
+
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Not the password, and not the address it belongs to either.
+	for _, giveaway := range []string{"secret", "pbx.example.com", "Front desk", "sip:"} {
+		if strings.Contains(string(b), giveaway) {
+			t.Errorf("%q is in the file in plain sight", giveaway)
+		}
+	}
+	if !bytes.HasPrefix(b, magic) {
+		t.Errorf("the file does not say what it is: %q", b[:min(len(b), 16)])
+	}
+}
+
+// The key is what makes any of that worth anything, so the wrong one has to
+// fail rather than produce something.
+func TestTheWrongKeyWillNotOpenIt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := open(t, path, testKey(1)).Save(sample()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := open(t, path, testKey(9)).Load(); err == nil {
+		t.Fatal("another key opened it")
+	}
+	got, err := open(t, path, testKey(1)).Load()
+	if err != nil || len(got) != 1 {
+		t.Fatalf("the right key gave %v, %v", got, err)
+	}
+}
+
+// Being an AEAD, a file somebody edited is refused rather than half believed,
+// which a plain file could not tell you.
+func TestAnAlteredFileIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	f := open(t, path, testKey(1))
+	if err := f.Save(sample()); err != nil {
+		t.Fatal(err)
+	}
 	b, _ := os.ReadFile(path)
-	if !strings.Contains(string(b), "secret") {
-		t.Error("the test is not testing what it thinks it is")
+
+	// One bit, anywhere in it: in the marker, in the nonce, in the ciphertext.
+	for _, at := range []int{2, len(magic) + 3, len(b) - 5} {
+		altered := append([]byte(nil), b...)
+		altered[at] ^= 0x01
+		if err := os.WriteFile(path, altered, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Load(); err == nil {
+			t.Errorf("a file altered at byte %d was accepted", at)
+		}
+	}
+}
+
+// Every write draws a fresh nonce, so the same state twice is not the same
+// bytes twice. Anybody watching the file would otherwise learn when it had
+// actually changed.
+func TestEveryWriteLooksDifferent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	f := open(t, path, testKey(1))
+	if err := f.Save(sample()); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := os.ReadFile(path)
+	if err := f.Save(sample()); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := os.ReadFile(path)
+	if bytes.Equal(first, second) {
+		t.Error("two writes of the same state produced the same bytes")
+	}
+}
+
+// A file from before this was encrypted is read once and sealed on the next
+// write, so an upgrade costs nothing and the plaintext stops existing.
+func TestAPlaintextFileIsReadAndThenSealed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	plain, err := json.Marshal(contents{Version: version, Phones: sample()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, plain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f := open(t, path, testKey(1))
+	got, err := f.Load()
+	if err != nil {
+		t.Fatalf("an older file was not readable: %v", err)
+	}
+	if len(got) != 1 || got[0].Accounts != sample()[0].Accounts {
+		t.Fatalf("it read %+v", got)
+	}
+	if err := f.Save(got); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	if !bytes.HasPrefix(b, magic) {
+		t.Error("the next write did not seal it")
+	}
+	if strings.Contains(string(b), "secret") {
+		t.Error("the password is still in the file")
 	}
 }
 
 // A file that is not there is a first run, not a failure.
+// A file that is not there is a first run, not a failure.
 func TestAMissingFileIsAFirstRun(t *testing.T) {
-	f := Open(filepath.Join(t.TempDir(), "nothing.json"), quiet())
+	f := open(t, filepath.Join(t.TempDir(), "nothing.json"), testKey(1))
 	got, err := f.Load()
 	if err != nil || got != nil {
 		t.Errorf("load gave %v, %v", got, err)
@@ -89,7 +211,7 @@ func TestAMissingFileIsAFirstRun(t *testing.T) {
 func TestSaveReplacesOrLeavesAlone(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
-	f := Open(path, quiet())
+	f := open(t, path, testKey(1))
 	if err := f.Save(sample()); err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +252,7 @@ func TestAFileFromAnotherVersionIsRefused(t *testing.T) {
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(path, quiet()).Load(); err == nil {
+	if _, err := open(t, path, testKey(1)).Load(); err == nil {
 		t.Error("a file from another version was read anyway")
 	}
 }
@@ -138,7 +260,7 @@ func TestAFileFromAnotherVersionIsRefused(t *testing.T) {
 func TestNonsenseIsRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	os.WriteFile(path, []byte("{not json"), 0o600)
-	if _, err := Open(path, quiet()).Load(); err == nil {
+	if _, err := open(t, path, testKey(1)).Load(); err == nil {
 		t.Error("a file that is not json was read anyway")
 	}
 }
@@ -148,7 +270,7 @@ func TestNonsenseIsRefused(t *testing.T) {
 // is in memory then is the newest there is.
 func TestTheKeeperWritesOnATimerAndOnceAtTheEnd(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
-	f := Open(path, quiet())
+	f := open(t, path, testKey(1))
 
 	// Counted from the keeper's own goroutine and read from this one.
 	var asked atomic.Int32

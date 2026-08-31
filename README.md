@@ -151,28 +151,53 @@ to, that is the difference between a telephone and one that works until the
 next deploy.
 
 So it is written down, to `state.json` beside the signing key: in the unit's
-`StateDirectory` under systemd, in the working directory otherwise. One file,
-JSON, replaced atomically, mode 0600, read once at startup, rewritten every
-five minutes and once more on the way out. Five minutes is the compromise with
-a crash: what is lost is whatever arrived since the last write, and that is a
-handful of browsers having to visit again rather than all of them.
+`StateDirectory` under systemd, in the working directory otherwise. Replaced
+atomically, mode 0600, read once at startup, rewritten every five minutes and
+once more on the way out. Five minutes is the compromise with a crash: what is
+lost is whatever arrived since the last write, and that is a handful of
+browsers having to visit again rather than all of them.
 
 It is not a setting. A telephone that stops working when the machine reboots is
 not a telephone, and there is no interesting answer to whether that should be
 true on one server and not another.
 
-**It has the SIP passwords in it.** There is no way around that and it is
-better said plainly than dressed up: sending a REGISTER means answering a
-digest challenge, answering a digest challenge means having the password, and a
-server that has to register after a restart with nobody there to tell it
-anything has to have kept one. Encrypting the file would only move the question
-to where the key lives, and a key kept beside the thing it encrypts is
-decoration. So it is 0600, it goes where the signing key already goes, and the
-honest summary is that this machine holds the credentials.
+### What is in it, and what protects it
 
-A file this build cannot read is moved aside rather than written over. It is
-nearly always one a later build wrote, and going back to an older binary for an
-afternoon should not destroy what the newer one was holding.
+The accounts, which means the SIP passwords. There is no way around that part:
+sending a REGISTER means answering a digest challenge, answering one means
+having the password, and a server that has to register after a restart with
+nobody there to tell it anything has to have kept one.
+
+So the contents are encrypted, AES-256-GCM, with a fresh nonce on every write.
+The file on disk begins with a marker and is opaque after it; the account, the
+address and the password are nowhere in it in plain sight, and two writes of
+the same state do not produce the same bytes.
+
+What that is worth depends entirely on where the key is, and it is worth being
+exact about which is which:
+
+    state.key beside it     an opaque blob in a backup, a snapshot, an rsync
+                            or a support bundle. Nothing at all against
+                            somebody who can read the directory.
+
+    STATE_KEY in the        also covers that, because the key is never on
+    environment             this disk. systemd can supply one from a TPM
+                            sealed credential.
+
+The first is what happens with no arrangement at all: a key is generated on
+first run and written to `state.key`, mode 0600. Set `STATE_KEY` to a base64
+32 byte key and that file is neither read nor written.
+
+Being an AEAD it also means a state file somebody has edited is refused rather
+than half believed, which a plain file could not tell you.
+
+Lose the key and the state goes with it. That is the point of a key, and the
+cost is one visit from each browser rather than anything permanent.
+
+A file this build cannot read, whether because the key changed or because a
+later build wrote it, is moved aside to `state.json.unreadable` rather than
+written over. Going back to an older binary for an afternoon should not destroy
+what the newer one was holding.
 
 What comes back is what would have been there anyway. A phone is restored into
 exactly the state a parked one is in: registered, with no page attached, and
@@ -253,7 +278,7 @@ nothing and the page never gets past "connecting".
     curl -s https://ws.belfabriek.app/api/version        # which build is answering
     curl -s https://ws.belfabriek.app/api/stats          # expect {"phones":[]}
     curl -s https://ws.belfabriek.app/api/push/key       # expect a base64url key
-    ls -l /var/lib/private/websocket-audio-server/       # state.json and vapid.key, both 0600
+    ls -l /var/lib/private/websocket-audio-server/       # state.json, state.key, vapid.key, all 0600
 
 `/api/version` is there because "the deploy did not take" is the first thing
 anybody says when a change does not show up, and until there is something to
@@ -705,11 +730,13 @@ boundary would smooth a call into mush and every seam check would still pass.
 So would ramps that simply faded the audio away, which is why the level is
 measured alongside.
 
-`internal/state` is tested against the two things that actually go wrong with a
-file: half a write, and a file written by a different build. Saving into a
-directory it cannot write to has to leave the old file exactly as it was and
-nothing lying around beside it, because half a state file is every telephone
-silent rather than the last few minutes lost.
+`internal/state` is tested against what actually goes wrong with a file: half a
+write, a file written by a different build, a key that has changed, and a file
+somebody edited. Saving into a directory it cannot write to has to leave the
+old file exactly as it was and nothing lying around beside it, because half a
+state file is every telephone silent rather than the last few minutes lost. The
+test that earns its keep most is the one that reads the file back as bytes and
+fails if the password, the address or the account name appears anywhere in it.
 
 `node dialer_test.js` runs the page itself against a stub browser, driving it
 through an account typed in and registered, one refused, one that does not

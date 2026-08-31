@@ -12,14 +12,23 @@
 // arrived since the last write rather than everything.
 //
 // The accounts are in it, which means the SIP passwords are in it. There is no
-// way around that and it is worth being plain about rather than dressing up:
-// sending a REGISTER means answering a digest challenge, answering a digest
-// challenge means having the password, and a server that has to register after
-// a restart with nobody there to tell it anything has to have kept one.
-// Encrypting the file would only move the question to where the key lives, and
-// a key kept beside the thing it encrypts is decoration. So the file is 0600,
-// it goes in the same place the signing key already does, and the honest
-// summary is that this machine now holds the credentials.
+// way around that part: sending a REGISTER means answering a digest challenge,
+// answering a digest challenge means having the password, and a server that
+// has to register after a restart with nobody there to tell it anything has to
+// have kept one.
+//
+// So the contents are encrypted, AES-256-GCM under a key of their own, with a
+// fresh nonce on every write. What that is worth depends entirely on where the
+// key is, and it is worth saying which is which. Against somebody who can read
+// the directory, a key in the file next to it is decoration and this buys
+// nothing. Against the state file turning up somewhere the key did not, which
+// is a backup, a snapshot, an rsync or a support bundle, it is the difference
+// between a credential leak and an opaque blob. Hand the key over through the
+// environment instead, as systemd can from a TPM sealed credential, and the
+// first case is covered too.
+//
+// Being an AEAD, it also means a state file that has been altered is refused
+// rather than half believed, which a plain file could not tell you.
 //
 // There is no database here on purpose. This is a few kilobytes with no
 // queries in it, read once at startup and rewritten on a timer, by one
@@ -28,7 +37,12 @@
 package state
 
 import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -39,10 +53,19 @@ import (
 	"github.com/mevdschee/websocket-audio-server/internal/push"
 )
 
-// version is the shape of the file. A file from a future build is left alone
-// rather than half read: coming back to an older binary should cost the
+// version is the shape of what is inside. A file from a future build is left
+// alone rather than half read: coming back to an older binary should cost the
 // notifications until everybody visits again, not the file.
 const version = 1
+
+// magic marks an encrypted file and says which format it is, so that one
+// written by a later build is refused rather than decrypted into nonsense. It
+// is also the additional data the seal is bound to, which is what stops a file
+// being passed off as a different format by rewriting its first ten bytes.
+var magic = []byte("WSASSTATE1")
+
+// nonceSize is what GCM wants, and a fresh one is drawn for every write.
+const nonceSize = 12
 
 // Phone is one browser as it survives a restart: which telephone it is, what
 // it configured, when it was last seen, and where to notify it.
@@ -59,20 +82,30 @@ type contents struct {
 	Phones  []Phone `json:"phones"`
 }
 
-// File is the state on disk.
+// File is the state on disk, encrypted under key.
 type File struct {
 	path string
+	aead cipher.AEAD
 	log  *slog.Logger
 	mu   sync.Mutex
 }
 
-// Open names the file. It is not read or created here; a server with nowhere
-// to write should still start, and say so.
-func Open(path string, log *slog.Logger) *File {
+// Open names the file and the key its contents are sealed under. It is not
+// read or created here; a server with nowhere to write should still start, and
+// say so.
+func Open(path string, key []byte, log *slog.Logger) (*File, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &File{path: path, log: log}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("state: %w", err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("state: %w", err)
+	}
+	return &File{path: path, aead: aead, log: log}, nil
 }
 
 // Path is where the state is kept.
@@ -91,8 +124,12 @@ func (f *File) Load() ([]Phone, error) {
 	if err != nil {
 		return nil, err
 	}
+	plain, err := f.open(b)
+	if err != nil {
+		return nil, err
+	}
 	var c contents
-	if err := json.Unmarshal(b, &c); err != nil {
+	if err := json.Unmarshal(plain, &c); err != nil {
 		return nil, fmt.Errorf("state: %s is not readable: %w", f.path, err)
 	}
 	if c.Version != version {
@@ -120,7 +157,10 @@ func (f *File) Save(phones []Phone) error {
 	if err != nil {
 		return err
 	}
-	b = append(b, '\n')
+	sealed, err := f.seal(b)
+	if err != nil {
+		return err
+	}
 
 	dir := filepath.Dir(f.path)
 	tmp, err := os.CreateTemp(dir, ".state-*")
@@ -135,7 +175,7 @@ func (f *File) Save(phones []Phone) error {
 		tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(b); err != nil {
+	if _, err := tmp.Write(sealed); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -148,6 +188,47 @@ func (f *File) Save(phones []Phone) error {
 		return err
 	}
 	return os.Rename(name, f.path)
+}
+
+// seal encrypts one whole file: the marker, a fresh nonce, and the sealed
+// contents. The marker is bound in as additional data, so it cannot be swapped
+// for another format's without the seal failing.
+func (f *File) seal(plain []byte) ([]byte, error) {
+	nonce := make([]byte, nonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, len(magic)+nonceSize+len(plain)+f.aead.Overhead())
+	out = append(out, magic...)
+	out = append(out, nonce...)
+	return f.aead.Seal(out, nonce, plain, magic), nil
+}
+
+// open is seal backwards, and says which of the several ways it can fail this
+// was, because they mean different things: a key that has changed, a file from
+// a later build, and a file somebody edited are three different conversations.
+func (f *File) open(b []byte) ([]byte, error) {
+	if !bytes.HasPrefix(b, magic) {
+		if len(b) > 0 && b[0] == '{' {
+			// Written before this was encrypted. It is read once and the next
+			// write seals it, so an upgrade costs nothing and the plaintext
+			// stops existing at the next tick.
+			f.log.Warn("the state file is not encrypted; it will be on the next write",
+				"path", f.path)
+			return b, nil
+		}
+		return nil, fmt.Errorf("state: %s is not a state file this build wrote", f.path)
+	}
+	rest := b[len(magic):]
+	if len(rest) < nonceSize+f.aead.Overhead() {
+		return nil, fmt.Errorf("state: %s is too short to be one", f.path)
+	}
+	plain, err := f.aead.Open(nil, rest[:nonceSize], rest[nonceSize:], magic)
+	if err != nil {
+		return nil, fmt.Errorf("state: %s will not decrypt, so either the key has "+
+			"changed or the file has: %w", f.path, errors.Unwrap(err))
+	}
+	return plain, nil
 }
 
 // ------------------------------------------------------------- the keeper --
