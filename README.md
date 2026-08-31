@@ -26,9 +26,8 @@ a real hostname needs https:
 a test you are willing to click the warning through. With a certificate of your
 own, point `-cert` and `-key` at it instead and there is no warning to click.
 
-Useful flags: `-addr`, `-bitrate`, `-frame-ms`, `-max-accounts` (10), `-dev` to
-serve the web assets from disk instead of the copy embedded in the binary, and
-`-state` to keep what a restart would otherwise cost.
+Useful flags: `-addr`, `-bitrate`, `-frame-ms`, `-max-accounts` (10), and `-dev`
+to serve the web assets from disk instead of the copy embedded in the binary.
 
 `-max-phones` is 0, which is no limit. An idle telephone is a socket, a few
 hundred bytes and a registration refreshed every few minutes, so the honest
@@ -95,10 +94,11 @@ looking fine and then not work: `transport=tls`, a `sips:` address,
 
 The accounts are kept in this browser's local storage and sent to the server
 over the same socket the call runs on, because the server is the thing that has
-to log in. It holds them in memory and never logs them, and writes them nowhere
-unless it was given a `-state` file, which is a trade described below. It gives
-them up when the page closes, unless notifications are arranged, in which case
-the registrations are held so a call can still be pushed at you.
+to log in. It never logs them, and it writes them to one file so that a restart
+does not silence every telephone, which is described below and is worth reading
+before putting this anywhere. It gives them up when the page closes, unless
+notifications are arranged, in which case the registrations are held so a call
+can still be pushed at you.
 
 A line with a `#` in front of it is an account switched off, the same as in
 baresip's own accounts file, and the switch on each row of the opening screen
@@ -143,24 +143,36 @@ lines past the limit are left out and the page says how many.
 
 ## Surviving a restart
 
-Everything above is memory: the accounts, the registrations standing on them,
-and the push subscriptions that are the only way to reach a telephone whose
-page is shut. A restart drops all three and every telephone goes quiet until
-somebody opens the page again. On a machine that gets deployed to, that is the
-difference between a telephone and one that works until the next deploy.
+Without help everything above is memory: the accounts, the registrations
+standing on them, and the push subscriptions that are the only way to reach a
+telephone whose page is shut. A restart drops all three and every telephone
+goes quiet until somebody opens the page again. On a machine that gets deployed
+to, that is the difference between a telephone and one that works until the
+next deploy.
 
-    websocket-audio-server -state /var/lib/websocket-audio-server/state.json
+So it is written down, to `state.json` beside the signing key: in the unit's
+`StateDirectory` under systemd, in the working directory otherwise. One file,
+JSON, replaced atomically, mode 0600, read once at startup, rewritten every
+five minutes and once more on the way out. Five minutes is the compromise with
+a crash: what is lost is whatever arrived since the last write, and that is a
+handful of browsers having to visit again rather than all of them.
 
-One file, JSON, replaced atomically, mode 0600. It is read once at startup and
-rewritten a couple of seconds after anything changes, and once more on the way
-out.
+It is not a setting. A telephone that stops working when the machine reboots is
+not a telephone, and there is no interesting answer to whether that should be
+true on one server and not another.
 
-**It has the SIP passwords in it.** That is the whole cost, and it is not a
-small one: without it this server never writes a credential anywhere, and with
-it it does. Nothing in it is encrypted, because a key kept beside the thing it
-encrypts is decoration. It is off unless you ask for it, and the systemd unit
-asks for it, because a service that is restarted by a package upgrade at four
-in the morning should still ring at five.
+**It has the SIP passwords in it.** There is no way around that and it is
+better said plainly than dressed up: sending a REGISTER means answering a
+digest challenge, answering a digest challenge means having the password, and a
+server that has to register after a restart with nobody there to tell it
+anything has to have kept one. Encrypting the file would only move the question
+to where the key lives, and a key kept beside the thing it encrypts is
+decoration. So it is 0600, it goes where the signing key already goes, and the
+honest summary is that this machine holds the credentials.
+
+A file this build cannot read is moved aside rather than written over. It is
+nearly always one a later build wrote, and going back to an older binary for an
+afternoon should not destroy what the newer one was holding.
 
 What comes back is what would have been there anyway. A phone is restored into
 exactly the state a parked one is in: registered, with no page attached, and
@@ -175,7 +187,7 @@ Calls do not survive, and nothing pretends they do. A call is two live sockets
 and an RTP session; there is nothing to write down.
 
 There is no database in this. It is a few kilobytes with no queries in it, read
-once and rewritten when it changes, by one writer. A file is the right size of
+once and rewritten on a timer, by one writer. A file is the right size of
 answer, and it keeps the dependency list empty, which is a stronger promise
 than merely having no cgo.
 
@@ -210,13 +222,12 @@ Then, on the machine:
 Redeploying later is `scp` the new binary and `systemctl restart
 websocket-audio-server`. Calls in progress drop, because a call is two live
 sockets and cannot be written down. The registrations come back by themselves,
-from the state file in the unit's `StateDirectory`, which is also where the
+out of the state file in the unit's `StateDirectory`, which is also where the
 signing key lives: replace that key and every browser that had subscribed goes
 quiet until it visits again.
 
-Without a state file the registrations go with the restart and every browser
-sends its accounts again the next time it opens the page, which on a phone in
-somebody's pocket may be hours.
+Without a writable `StateDirectory` the server says so at startup and runs on,
+losing the accounts on every restart until a browser opens the page again.
 
 Without a writable `StateDirectory` the log says `notifications are off: no
 usable push key` and the telephone runs on without them, which is the point: an
@@ -242,6 +253,7 @@ nothing and the page never gets past "connecting".
     curl -s https://ws.belfabriek.app/api/version        # which build is answering
     curl -s https://ws.belfabriek.app/api/stats          # expect {"phones":[]}
     curl -s https://ws.belfabriek.app/api/push/key       # expect a base64url key
+    ls -l /var/lib/private/websocket-audio-server/       # state.json and vapid.key, both 0600
 
 `/api/version` is there because "the deploy did not take" is the first thing
 anybody says when a change does not show up, and until there is something to

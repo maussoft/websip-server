@@ -143,10 +143,10 @@ func TestNonsenseIsRefused(t *testing.T) {
 	}
 }
 
-// The keeper writes once for a burst rather than once per change, and writes
-// once more on the way out because what is in memory then is the newest there
-// is.
-func TestTheKeeperWritesOnceForABurstAndOnceAtTheEnd(t *testing.T) {
+// The keeper writes on its timer, so a crash costs what arrived since the last
+// one rather than everything, and writes once more on the way out because what
+// is in memory then is the newest there is.
+func TestTheKeeperWritesOnATimerAndOnceAtTheEnd(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	f := Open(path, quiet())
 
@@ -157,24 +157,31 @@ func TestTheKeeperWritesOnceForABurstAndOnceAtTheEnd(t *testing.T) {
 		return sample()
 	}, 30*time.Millisecond, quiet())
 
-	for i := 0; i < 20; i++ {
-		k.Touch()
-	}
 	time.Sleep(200 * time.Millisecond)
-	if asked.Load() == 0 {
-		t.Fatal("twenty changes produced no write at all")
-	}
-	if asked.Load() > 3 {
-		t.Errorf("twenty changes in a burst produced %d writes", asked.Load())
-	}
-	burst := asked.Load()
-
-	k.Stop()
-	if asked.Load() <= burst {
-		t.Error("stopping did not write what was in memory")
+	ticks := asked.Load()
+	if ticks < 2 {
+		t.Fatalf("the timer produced %d writes in seven of its intervals", ticks)
 	}
 	got, err := f.Load()
 	if err != nil || len(got) != 1 {
-		t.Fatalf("after stopping: %v, %v", got, err)
+		t.Fatalf("while running: %v, %v", got, err)
+	}
+
+	k.Stop()
+	if asked.Load() <= ticks {
+		t.Error("stopping did not write what was in memory")
+	}
+	// And nothing is written after it has stopped.
+	settled := asked.Load()
+	time.Sleep(150 * time.Millisecond)
+	if asked.Load() != settled {
+		t.Error("the keeper went on writing after it was stopped")
+	}
+}
+
+// Five minutes is the cadence, and it is not a setting.
+func TestTheCadenceIsFiveMinutes(t *testing.T) {
+	if Every != 5*time.Minute {
+		t.Errorf("the state is written every %v", Every)
 	}
 }

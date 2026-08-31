@@ -7,17 +7,22 @@
 // that gets deployed to, that is the difference between a telephone and a
 // telephone that works on Tuesdays.
 //
-// So it is written down. One file, JSON, replaced atomically, mode 0600.
+// So it is written down. One file, JSON, replaced atomically, mode 0600,
+// rewritten every few minutes and once on the way out, so a crash costs what
+// arrived since the last write rather than everything.
 //
-// It is 0600 because the accounts are in it, and the accounts have SIP
-// passwords in them. That is the whole cost of this feature and it is not a
-// small one: without a state file the server never writes a credential
-// anywhere, and with one it does. Nothing here is encrypted, because a key
-// kept beside the thing it encrypts is decoration. It is off unless the
-// operator asks for it.
+// The accounts are in it, which means the SIP passwords are in it. There is no
+// way around that and it is worth being plain about rather than dressing up:
+// sending a REGISTER means answering a digest challenge, answering a digest
+// challenge means having the password, and a server that has to register after
+// a restart with nobody there to tell it anything has to have kept one.
+// Encrypting the file would only move the question to where the key lives, and
+// a key kept beside the thing it encrypts is decoration. So the file is 0600,
+// it goes in the same place the signing key already does, and the honest
+// summary is that this machine now holds the credentials.
 //
 // There is no database here on purpose. This is a few kilobytes with no
-// queries in it, read once at startup and rewritten when it changes, by one
+// queries in it, read once at startup and rewritten on a timer, by one
 // writer. A file is the right size of answer, and it keeps the dependency list
 // empty, which is a stronger promise than merely having no cgo in it.
 package state
@@ -39,8 +44,8 @@ import (
 // notifications until everybody visits again, not the file.
 const version = 1
 
-// Phone is one browser as it survives a restart: what it is called, what it
-// configured, when it was last seen, and where to notify it.
+// Phone is one browser as it survives a restart: which telephone it is, what
+// it configured, when it was last seen, and where to notify it.
 type Phone struct {
 	ID       string              `json:"id"`
 	Accounts string              `json:"accounts"`
@@ -147,19 +152,22 @@ func (f *File) Save(phones []Phone) error {
 
 // ------------------------------------------------------------- the keeper --
 
-// Keeper writes the file when something has changed, and not more often than
-// that. Every account saved and every subscription arriving would otherwise be
-// a write, and the interesting cases arrive in bursts: a browser opening sends
-// its accounts and its subscription within a few milliseconds of each other.
+// Every is how often the file is rewritten. It is a compromise with a crash:
+// what is lost is whatever arrived since the last write, and five minutes of
+// subscriptions is a handful of browsers having to visit again rather than all
+// of them. It is not a setting, because there is no interesting answer to what
+// it should be on one machine as against another.
+const Every = 5 * time.Minute
+
+// Keeper writes the file on a timer, and once more on the way out.
 type Keeper struct {
 	f       *File
 	collect func() []Phone
 	every   time.Duration
 	log     *slog.Logger
 
-	dirty chan struct{}
-	quit  chan struct{}
-	done  chan struct{}
+	quit chan struct{}
+	done chan struct{}
 }
 
 // NewKeeper starts the writer. collect is asked for everything worth keeping,
@@ -169,40 +177,26 @@ func NewKeeper(f *File, collect func() []Phone, every time.Duration, log *slog.L
 		log = slog.Default()
 	}
 	if every <= 0 {
-		every = 2 * time.Second
+		every = Every
 	}
 	k := &Keeper{
 		f: f, collect: collect, every: every, log: log,
-		dirty: make(chan struct{}, 1),
-		quit:  make(chan struct{}),
-		done:  make(chan struct{}),
+		quit: make(chan struct{}),
+		done: make(chan struct{}),
 	}
 	go k.run()
 	return k
 }
 
-// Touch says something changed. It never blocks: one pending write is as good
-// as ten, because the writer takes a fresh copy of everything when it runs.
-func (k *Keeper) Touch() {
-	select {
-	case k.dirty <- struct{}{}:
-	default:
-	}
-}
-
 func (k *Keeper) run() {
 	defer close(k.done)
+	t := time.NewTicker(k.every)
+	defer t.Stop()
 	for {
 		select {
 		case <-k.quit:
 			return
-		case <-k.dirty:
-			// Let the rest of the burst arrive before writing any of it.
-			select {
-			case <-time.After(k.every):
-			case <-k.quit:
-				return
-			}
+		case <-t.C:
 			k.write()
 		}
 	}

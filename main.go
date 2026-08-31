@@ -86,7 +86,6 @@ func main() {
 	pushKey := flag.String("push-key", defaultKeyPath(), "file holding the VAPID keypair, generated on first use")
 	pushSubject := flag.String("push-subject", "", "contact address for the VAPID token, a mailto: or https: url; empty uses the site the browser subscribed on")
 	pushLocal := flag.Bool("push-local", false, "allow push endpoints on private addresses, for a push service on a test bench")
-	statePath := flag.String("state", "", "file to keep accounts and subscriptions in, so a restart does not silence every phone; empty keeps nothing, and the file has SIP passwords in it")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -127,19 +126,11 @@ func main() {
 		pusher = ringer
 	}
 
-	// Somewhere to keep what a restart would otherwise cost. It is off unless
-	// asked for, because the accounts have SIP passwords in them and a server
-	// that has never been told to keep state should never write one down.
-	var keeper *state.Keeper
-	var stateFile *state.File
-	if *statePath != "" {
-		stateFile = state.Open(*statePath, log)
-	}
-	touch := func() {
-		if keeper != nil {
-			keeper.Touch()
-		}
-	}
+	// Where what a restart would otherwise cost is kept. It is not a setting:
+	// a telephone that stops working when the machine reboots is not a
+	// telephone, and there is no interesting answer to whether that should be
+	// true on one server and not another.
+	stateFile := state.Open(defaultStatePath(), log)
 
 	phones := phone.New(phone.Config{
 		Audio: phone.AudioConfig{
@@ -157,22 +148,25 @@ func main() {
 		Park:         *sipPark,
 		RingWait:     *sipRing,
 		Pusher:       pusher,
-		Changed:      touch,
 		Logger:       log,
 	})
 	log.Info("sip ready", "rtp_ports", *sipPorts, "park", *sipPark, "max_accounts", *maxAccounts)
 
-	if stateFile != nil {
-		if ringer != nil {
-			ringer.Store().Changed = touch
-		}
-		restore(stateFile, phones, ringer, log)
-		keeper = state.NewKeeper(stateFile, func() []state.Phone {
-			return collect(phones, ringer)
-		}, 2*time.Second, log)
-		log.Info("keeping state", "path", *statePath)
-		log.Info("the state file holds the SIP accounts, passwords and all; it is written 0600")
+	restore(stateFile, phones, ringer, log)
+	// Write once now rather than leaving the first attempt five minutes away:
+	// a directory this cannot write to should be a line in the log at startup,
+	// not a surprise after the next reboot.
+	if err := stateFile.Save(collect(phones, ringer)); err != nil {
+		log.Error("cannot write the state file, so a restart will silence every phone",
+			"path", stateFile.Path(), "err", err)
+		log.Error("give the service somewhere to write it, with StateDirectory= in the " +
+			"systemd unit, or run it from a directory it owns")
 	}
+	keeper := state.NewKeeper(stateFile, func() []state.Phone {
+		return collect(phones, ringer)
+	}, state.Every, log)
+	log.Info("keeping state", "path", stateFile.Path(), "every", state.Every)
+	log.Info("the state file holds the SIP accounts, passwords and all; it is written 0600")
 
 	upgrader := &ws.Upgrader{
 		// An Opus packet at these settings is well under 200 bytes, and the
@@ -253,9 +247,7 @@ func main() {
 	log.Info("shutting down")
 	// Write before unregistering, because Shutdown empties the manager and
 	// there would be nothing left to write down afterwards.
-	if keeper != nil {
-		keeper.Stop()
-	}
+	keeper.Stop()
 	// Unregister next. A registrar that is not told keeps sending calls at a
 	// process that has gone, and the caller hears nothing at all.
 	phones.Shutdown()
@@ -301,8 +293,19 @@ func collect(phones *phone.Manager, ringer *push.Ringer) []state.Phone {
 func restore(f *state.File, phones *phone.Manager, ringer *push.Ringer, log *slog.Logger) {
 	saved, err := f.Load()
 	if err != nil {
-		log.Error("could not read the state file, carrying on without it",
-			"path", f.Path(), "err", err)
+		// Do not write over it. A file this build cannot read is nearly always
+		// one a later build wrote, and going back to an older binary for an
+		// afternoon should not destroy what the newer one was holding. It is
+		// moved aside so the next write has somewhere to go and the old one is
+		// still there to go back to.
+		aside := f.Path() + ".unreadable"
+		if err := os.Rename(f.Path(), aside); err != nil {
+			log.Error("could not read the state file and could not move it aside",
+				"path", f.Path(), "err", err)
+		} else {
+			log.Error("could not read the state file, so it was moved aside and this "+
+				"run starts fresh", "path", f.Path(), "moved_to", aside, "err", err)
+		}
 		return
 	}
 	if len(saved) == 0 {
@@ -498,15 +501,27 @@ func newRinger(cfg pushConfig, log *slog.Logger) *push.Ringer {
 // only has to name it with StateDirectory= and this finds it; anywhere else
 // the key lands in the working directory.
 func defaultKeyPath() string {
+	return filepath.Join(stateDir(), "vapid.key")
+}
+
+// defaultStatePath is where the accounts and subscriptions are kept, and it
+// follows the signing key: systemd hands a service a directory of its own and
+// names it in STATE_DIRECTORY, so a unit only has to say StateDirectory= and
+// both land in it. Anywhere else they land in the working directory.
+func defaultStatePath() string {
+	return filepath.Join(stateDir(), "state.json")
+}
+
+func stateDir() string {
 	dir := os.Getenv("STATE_DIRECTORY")
 	if dir == "" {
-		return "vapid.key"
+		return "."
 	}
 	// systemd allows a list of them, and the first is the one that is ours.
 	if i := strings.IndexByte(dir, ':'); i >= 0 {
 		dir = dir[:i]
 	}
-	return filepath.Join(dir, "vapid.key")
+	return dir
 }
 
 // sameOrigin keeps another site from arranging notifications through this one.

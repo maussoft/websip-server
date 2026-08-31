@@ -13,27 +13,15 @@ import (
 
 // Store holds the subscriptions the browsers of a phone have handed over.
 //
-// It is memory. A browser re-sends its subscription every time it opens the
-// page, so losing it costs the notifications between a restart and somebody
-// next opening the page. That is a real cost on a machine that gets deployed
-// to, which is what Changed and All are for: an operator who asked for a state
-// file gets these written down with everything else.
+// A browser re-sends its subscription every time it opens the page, so losing
+// one costs the notifications between now and that visit. On a machine that
+// gets deployed to that is a real cost, so All hands them to the state file
+// with everything else.
 type Store struct {
-	// Changed is called after anything in here has changed, off the lock. It
-	// is nil unless the server was given somewhere to keep state.
-	Changed func()
-
 	mu        sync.Mutex
 	phones    map[string]*phoneSubs
 	maxPhones int
 	perPhone  int
-}
-
-// changed says something moved, without holding the lock while it says it.
-func (s *Store) changed() {
-	if s.Changed != nil {
-		s.Changed()
-	}
 }
 
 // All is every subscription this server is holding, by phone. It is what goes
@@ -74,7 +62,6 @@ func NewStore(maxPhones, perPhone int) *Store {
 // endpoint. A browser sends the same subscription on every page load, so this
 // is nearly always a no-op that only moves the phone up the queue.
 func (s *Store) Add(phone string, sub Subscription) {
-	defer s.changed()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -101,7 +88,6 @@ func (s *Store) Add(phone string, sub Subscription) {
 
 // Remove forgets one endpoint, and the phone with it once it is the last.
 func (s *Store) Remove(phone, endpoint string) {
-	defer s.changed()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.phones[phone]

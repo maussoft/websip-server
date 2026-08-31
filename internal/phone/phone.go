@@ -64,10 +64,6 @@ type Config struct {
 	// Pusher wakes a browser that is not on the other end of a socket, or is
 	// but is asleep. Nil means a call can only ring a page that is open.
 	Pusher Pusher
-
-	// Changed is called after a browser's accounts change, off every lock. It
-	// is nil unless the server was given somewhere to keep state.
-	Changed func()
 }
 
 // Pusher is the notification service seen from here.
@@ -452,15 +448,6 @@ func (d *Device) configure(text string) {
 			itoa(over) + " were left out")
 	}
 	d.report()
-	d.m.changed()
-}
-
-// changed says a browser's accounts moved, so anything keeping state can write
-// them down.
-func (m *Manager) changed() {
-	if m.cfg.Changed != nil {
-		m.cfg.Changed()
-	}
 }
 
 // ------------------------------------------------------- across a restart --
