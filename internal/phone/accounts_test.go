@@ -182,3 +182,28 @@ func TestCodecPreferenceReachesTheOffer(t *testing.T) {
 		t.Errorf("codec: want pcmu, got %v", up["codec"])
 	}
 }
+
+// Taking an account away takes its call with it. A call left attached to an
+// account that has gone is a telephone that is busy for ever.
+func TestRemovingAnAccountEndsItsCall(t *testing.T) {
+	bn := newBench(t, testPhoneID, 41360)
+
+	bn.b.say(map[string]any{"type": "dial", "account": "0", "target": "0201234567"})
+	bn.b.await(t, "call", isCall("up"), 10*time.Second)
+
+	mark := bn.b.mark()
+	bn.b.say(map[string]any{"type": "accounts", "config": ""})
+	bn.b.awaitFrom(t, mark, "call", isCall("idle"), 5*time.Second)
+	select {
+	case <-bn.pbx.byes:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the switch was never told the call was over")
+	}
+
+	// And the phone is free again rather than looking busy for ever.
+	bn.b.say(map[string]any{"type": "accounts", "config": bn.config})
+	bn.b.account(t, "0", func(a map[string]any) bool { return a["state"] == "registered" }, 10*time.Second)
+	mark = bn.b.mark()
+	bn.b.say(map[string]any{"type": "dial", "account": "0", "target": "0201234567"})
+	bn.b.awaitFrom(t, mark, "call", isCall("up"), 10*time.Second)
+}

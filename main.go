@@ -205,7 +205,7 @@ func main() {
 		if useTLS {
 			scheme = "https"
 		}
-		log.Info("listening", "addr", *addr, "url", scheme+"://localhost"+*addr+"/")
+		log.Info("listening", "addr", *addr, "url", scheme+"://"+displayHost(*addr)+"/")
 		var err error
 		if useTLS {
 			// Empty strings make ListenAndServeTLS use TLSConfig.Certificates.
@@ -227,6 +227,16 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+}
+
+// displayHost turns a listen address into one that can be typed into a browser.
+// ":8080" is every interface, which is not an address anybody can open, so it
+// becomes localhost; anything already naming a host is left alone.
+func displayHost(addr string) string {
+	if strings.HasPrefix(addr, ":") {
+		return "localhost" + addr
+	}
+	return addr
 }
 
 // parsePortRange reads a "low-high" pair of UDP ports for call audio.

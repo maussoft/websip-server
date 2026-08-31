@@ -368,9 +368,31 @@ func (d *Device) configure(text string) {
 	for _, a := range keep {
 		stopped = append(stopped, a)
 	}
+	// An account being taken away takes its call with it. Stopping the phone
+	// ends the dialog too, but the news of that comes back through a goroutine
+	// that is being shut down at the same time, and a call left attached to an
+	// account that has gone is a telephone that is busy for ever.
+	var ending *call
+	var held *pending
+	for _, a := range stopped {
+		if d.call != nil && d.call.acct == a {
+			ending, d.call = d.call, nil
+		}
+		if d.pending != nil && d.pending.acct == a {
+			held, d.pending = d.pending, nil
+		}
+	}
 	d.accounts, d.config = next, text
 	d.mu.Unlock()
 
+	if held != nil {
+		held.stop()
+		held.call.Reject(480, "")
+	}
+	if ending != nil {
+		ending.hangup("its account was taken away")
+		d.send(callMsg{Type: "call", State: "idle", Detail: "the account it was on was removed"})
+	}
 	for _, a := range stopped {
 		d.trace.event(a.label(), "the account was removed")
 		go a.stop()
@@ -465,6 +487,7 @@ type PhoneStats struct {
 	Accounts  []AccountStats `json:"accounts"`
 	Call      string         `json:"call,omitempty"`
 	Codec     string         `json:"codec,omitempty"`
+	Muted     bool           `json:"muted,omitempty"`
 	TxPackets uint64         `json:"txPackets"`
 	RxPackets uint64         `json:"rxPackets"`
 	Invalid   uint64         `json:"invalid,omitempty"`
@@ -504,6 +527,7 @@ func (d *Device) stats() PhoneStats {
 		s.Call, s.Codec = call.describe()
 	}
 	if b != nil {
+		s.Muted = b.muted.Load()
 		s.TxPackets = b.txPackets.Load()
 		s.RxPackets = b.rxPackets.Load()
 		s.Invalid = b.invalid.Load()

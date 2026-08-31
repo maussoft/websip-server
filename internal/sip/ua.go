@@ -156,6 +156,12 @@ type Phone struct {
 	// advertised is what we put in Contact: the local address until the
 	// registrar tells us what it actually sees, which is how a phone behind
 	// NAT learns where it is.
+	//
+	// These three are the one part of a phone that is read from outside its
+	// own goroutine: whoever is opening an audio port asks where to tell the
+	// far end to send, and that is the same address the signalling advertises.
+	// Hence the lock, which is the only one below this line.
+	addrMu      sync.Mutex
 	advertised  *net.TCPAddr
 	learnedHost string
 	learnedPort int
@@ -363,7 +369,9 @@ func (p *Phone) run() {
 
 func (p *Phone) transportUp() {
 	p.log.Info("sip: transport up", "server", p.acct.serverAddr(), "transport", p.tp.Protocol())
+	p.addrMu.Lock()
 	p.advertised = p.tp.Local()
+	p.addrMu.Unlock()
 	if p.acct.Register {
 		p.sendRegister(p.acct.Expires)
 	} else {
@@ -411,28 +419,37 @@ func (p *Phone) contactURI() URI {
 	return u
 }
 
+// address reads the three fields at once, so everything below works from one
+// consistent view of where this phone thinks it is.
+func (p *Phone) address() (adv *net.TCPAddr, host string, port int) {
+	p.addrMu.Lock()
+	defer p.addrMu.Unlock()
+	return p.advertised, p.learnedHost, p.learnedPort
+}
+
 func (p *Phone) advertisedHostPort() (string, int) {
+	adv, learnedHost, learnedPort := p.address()
 	if p.acct.PublicHost != "" {
 		host, portText, err := net.SplitHostPort(p.acct.PublicHost)
 		if err != nil {
-			return p.acct.PublicHost, p.localPort()
+			return p.acct.PublicHost, p.localPort(adv)
 		}
 		port, _ := strconv.Atoi(portText)
 		return host, port
 	}
-	if p.learnedHost != "" {
-		port := p.learnedPort
+	if learnedHost != "" {
+		port := learnedPort
 		if port == 0 {
-			port = p.localPort()
+			port = p.localPort(adv)
 		}
-		return p.learnedHost, port
+		return learnedHost, port
 	}
-	return p.localHost(), p.localPort()
+	return p.localHost(adv), p.localPort(adv)
 }
 
-func (p *Phone) localHost() string {
-	if p.advertised != nil && p.advertised.IP != nil && !p.advertised.IP.IsUnspecified() {
-		return p.advertised.IP.String()
+func (p *Phone) localHost(adv *net.TCPAddr) string {
+	if adv != nil && adv.IP != nil && !adv.IP.IsUnspecified() {
+		return adv.IP.String()
 	}
 	// A socket bound to every interface does not know which one it will use,
 	// so ask the routing table which address reaches the server.
@@ -442,9 +459,9 @@ func (p *Phone) localHost() string {
 	return "127.0.0.1"
 }
 
-func (p *Phone) localPort() int {
-	if p.advertised != nil && p.advertised.Port != 0 {
-		return p.advertised.Port
+func (p *Phone) localPort(adv *net.TCPAddr) int {
+	if adv != nil && adv.Port != 0 {
+		return adv.Port
 	}
 	return 5060
 }
@@ -459,8 +476,9 @@ func (p *Phone) MediaHost() string {
 // LocalIP is the address of the interface that reaches the server, which is
 // what the RTP socket should bind to.
 func (p *Phone) LocalIP() net.IP {
-	if p.advertised != nil && p.advertised.IP != nil && !p.advertised.IP.IsUnspecified() {
-		return p.advertised.IP
+	adv, _, _ := p.address()
+	if adv != nil && adv.IP != nil && !adv.IP.IsUnspecified() {
+		return adv.IP
 	}
 	return outboundIP(p.acct.serverAddr())
 }
@@ -492,17 +510,20 @@ func (p *Phone) learnFrom(m *Message) {
 	if host == "" && port == 0 {
 		return
 	}
+	adv, learnedHost, learnedPort := p.address()
 	if host == "" {
-		host = p.localHost()
+		host = p.localHost(adv)
 	}
 	if port == 0 {
-		port = p.localPort()
+		port = p.localPort(adv)
 	}
-	if host == p.learnedHost && port == p.learnedPort {
+	if host == learnedHost && port == learnedPort {
 		return
 	}
 	p.log.Info("sip: learned our public address", "host", host, "port", port)
+	p.addrMu.Lock()
 	p.learnedHost, p.learnedPort = host, port
+	p.addrMu.Unlock()
 }
 
 // ------------------------------------------------------------- messaging ---
@@ -521,10 +542,11 @@ const allowed = "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO, NOTIFY"
 // request builds a request with the headers every one of them carries.
 func (p *Phone) request(method string, ruri URI, from, to Addr, callID string, cseq int) *Message {
 	m := &Message{Method: method, URI: ruri}
+	adv, _, _ := p.address()
 	via := Via{
 		Transport: p.tp.Protocol(),
-		Host:      p.localHost(),
-		Port:      p.localPort(),
+		Host:      p.localHost(adv),
+		Port:      p.localPort(adv),
 	}
 	via.Params.Set("branch", newBranch())
 	// rport asks the far end to report the port it saw, which is the other
