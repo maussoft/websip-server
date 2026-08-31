@@ -34,6 +34,11 @@ type testPBX struct {
 	// set from the test and read on the switch's own goroutine.
 	refuse atomic.Int32
 
+	// regs counts the REGISTERs that got as far as being answered, which is
+	// how a test sees whether a reconnecting page dropped its registration
+	// and made a new one.
+	regs atomic.Int32
+
 	mu         sync.Mutex
 	contact    string       // where the phone said it can be reached
 	contactUDP *net.UDPAddr // and where its packets actually came from
@@ -263,6 +268,7 @@ func (p *testPBX) onRegister(m sipMsg, from *net.UDPAddr) {
 	}
 	p.reply(m, from, "200 OK",
 		"Contact: <"+p.contact+">;expires=300\r\nExpires: 300\r\n", "")
+	p.regs.Add(1)
 	p.regOnce.Do(func() { close(p.registered) })
 }
 

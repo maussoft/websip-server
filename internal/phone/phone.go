@@ -1,1200 +1,543 @@
-// Package phone gives a room a telephone line.
+// Package phone is the telephone: a browser, the SIP accounts registered on
+// its behalf, and the one call it can be on.
 //
-// It registers with a SIP server on a browser's behalf and, when a call
-// arrives, joins the browser's room as the second party. From there the hub
-// relays as it always does: the call is just a peer whose transport is RTP.
+// A page opens a single WebSocket and everything travels on it. The accounts
+// go up it as the baresip lines the person typed; the registrations, the SIP
+// log and the caller id come back down it; and while a call is up the same
+// socket carries the audio. There is no second browser anywhere in this
+// program: a call is always between the page and a telephone network.
 //
-// No audio is decoded anywhere in here. When the far end speaks Opus its
-// packets are the same packets the browser already sends, so they are handed
-// straight across. When it speaks G.711, as most of the telephone network
-// does, the payload is forwarded untouched and the browser does the
-// companding, which is a lookup table and a resampler and needs no library.
+// No audio is decoded here. When the far end speaks Opus its packets are the
+// same packets the browser already sends, so they are handed straight across.
+// When it speaks G.711, as most of the telephone network does, the payload is
+// forwarded untouched and the browser does the companding, which is a lookup
+// table and a resampler and needs no library. The server offers every codec it
+// can carry and forwards whichever the far end picked; it never converts one
+// into another.
 package phone
 
 import (
-	"encoding/json"
-	"fmt"
 	"log/slog"
-	"net"
-	"strconv"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/hub"
-	"github.com/mevdschee/websocket-audio-server/internal/opus"
-	"github.com/mevdschee/websocket-audio-server/internal/rtp"
-	"github.com/mevdschee/websocket-audio-server/internal/sdp"
-	"github.com/mevdschee/websocket-audio-server/internal/sip"
+	"github.com/mevdschee/websocket-audio-server/internal/audio"
+	"github.com/mevdschee/websocket-audio-server/internal/baresip"
 	"github.com/mevdschee/websocket-audio-server/internal/ws"
 )
 
-// Config is how the operator, rather than the browser, sets the line up.
+// Config is how the operator, rather than the browser, sets the server up.
 type Config struct {
-	RTPLow     int    // lowest UDP port to put audio on
-	RTPHigh    int    // highest
-	PublicHost string // override for the address put in SDP and Contact
-	FrameMs    int    // packet length, which becomes the ptime we ask for
-	Bitrate    int    // the Opus rate the browser was told to encode at
-	Logger     *slog.Logger
+	Audio        AudioConfig
+	RTPLow       int    // lowest UDP port to put call audio on
+	RTPHigh      int    // highest
+	PublicHost   string // override for the address put in SDP and Contact
+	MaxAccounts  int    // how many accounts one browser may configure
+	MaxPhones    int    // how many browsers at once, 0 for unlimited
+	PingInterval time.Duration
+	Logger       *slog.Logger
 
-	// Park is how long the line stays registered after the last browser has
-	// left the room. It is what lets a call reach a telephone whose page is
-	// closed: the registration is still standing, so the call still arrives,
-	// and Pusher is what wakes the handset to take it. A line with nobody
-	// subscribed to wake is given up at once whatever this says, because
-	// holding it would only mean ringing an empty room.
+	// Park is how long the accounts stay registered after the page has
+	// closed. It is what lets a call reach a telephone that is not open: the
+	// registration is still standing, so the call still arrives, and Pusher is
+	// what wakes the handset to take it. A phone with nobody subscribed to
+	// wake is given up at once whatever this says, because holding it would
+	// only mean ringing a page that is never going to open.
 	Park time.Duration
 
 	// RingWait is how long an incoming call is held ringing while the browser
 	// that was pushed comes back to answer it.
 	RingWait time.Duration
 
-	// Pusher wakes the browsers that asked to be told. Nil means a call can
-	// only ring a page that is already open and awake.
+	// Pusher wakes a browser that is not on the other end of a socket, or is
+	// but is asleep. Nil means a call can only ring a page that is open.
 	Pusher Pusher
 }
 
-// Pusher is the notification service seen from here: something that can reach
-// a browser which is not on the other end of a WebSocket, or is but is asleep.
+// Pusher is the notification service seen from here.
 type Pusher interface {
-	// Subscribed reports whether any browser has asked to be told about this
-	// room. A line with nobody to wake is not worth keeping registered.
-	Subscribed(room string) bool
+	// Subscribed reports whether this browser has asked to be told. A phone
+	// with nobody to wake is not worth keeping registered.
+	Subscribed(phone string) bool
 	// Ring notifies them all, and reports how many it went to. Zero means
 	// there is nothing out there listening.
-	Ring(room, name, number string) int
+	//
+	// The caller id says who the call is from; the account's name says which
+	// of this telephone's lines it came in on. A person with several of them
+	// needs both before deciding whether to answer.
+	Ring(phone, name, number, to string) int
 }
 
-// Settings are the credentials a browser hands over. They are held in memory
-// for as long as the page is open and are never written anywhere.
-type Settings struct {
-	Enabled     bool   `json:"enabled"`
-	Server      string `json:"server"`
-	Port        int    `json:"port"`
-	Transport   string `json:"transport"`
-	Domain      string `json:"domain"`
-	User        string `json:"user"`
-	AuthUser    string `json:"authUser"`
-	Password    string `json:"password"`
-	DisplayName string `json:"displayName"`
-	Register    bool   `json:"register"`
-	Expires     int    `json:"expires"`
-}
-
-// usable reports whether there is enough here to try.
-func (s Settings) usable() bool {
-	return s.Enabled && strings.TrimSpace(s.Server) != "" && strings.TrimSpace(s.User) != ""
-}
-
-// Manager owns one line per room.
+// Manager owns every phone.
 type Manager struct {
-	h   *hub.Hub
 	cfg Config
 	log *slog.Logger
 
-	mu    sync.Mutex
-	lines map[string]*line
+	mu      sync.Mutex
+	devices map[string]*Device
 }
 
 // New creates a manager. Nothing registers anywhere until a browser asks.
-func New(h *hub.Hub, cfg Config) *Manager {
+func New(cfg Config) *Manager {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	if cfg.FrameMs <= 0 {
-		cfg.FrameMs = 20
+	if cfg.Audio.SampleRate == 0 {
+		cfg.Audio = AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000}
 	}
 	if cfg.RTPLow <= 0 {
 		cfg.RTPLow, cfg.RTPHigh = 40000, 40200
 	}
+	if cfg.MaxAccounts <= 0 {
+		cfg.MaxAccounts = 10
+	}
+	if cfg.PingInterval <= 0 {
+		cfg.PingInterval = 10 * time.Second
+	}
 	if cfg.RingWait <= 0 {
 		cfg.RingWait = 30 * time.Second
 	}
-	return &Manager{h: h, cfg: cfg, log: cfg.Logger, lines: map[string]*line{}}
+	return &Manager{cfg: cfg, log: cfg.Logger, devices: map[string]*Device{}}
 }
 
-// Shutdown unregisters every line, so the servers stop sending calls at a
+// Audio reports the encoding the browser is told to use.
+func (m *Manager) Audio() AudioConfig { return m.cfg.Audio }
+
+// MaxAccounts reports how many accounts one browser may configure.
+func (m *Manager) MaxAccounts() int { return m.cfg.MaxAccounts }
+
+// Serve runs one browser's connection until it disconnects. It blocks.
+//
+// The id identifies the browser rather than the connection. A handset that
+// moves from wifi to mobile data reconnects long before the server has
+// noticed the old connection is dead, and with the id it takes its own phone
+// back, registrations and all, instead of arriving as a stranger.
+func (m *Manager) Serve(id string, conn Conn) {
+	m.mu.Lock()
+	dev := m.devices[id]
+	if dev == nil {
+		if m.cfg.MaxPhones > 0 && len(m.devices) >= m.cfg.MaxPhones {
+			m.mu.Unlock()
+			conn.Close(ws.ClosePolicy, "this server is full")
+			return
+		}
+		dev = newDevice(m, id)
+		m.devices[id] = dev
+	}
+	m.mu.Unlock()
+
+	b := newBrowser(dev, conn)
+	dev.attach(b)
+	go b.writeLoop(m.cfg.PingInterval)
+	b.readLoop()
+	dev.detach(b)
+}
+
+// Shutdown unregisters every account, so the servers stop sending calls at a
 // process that is going away.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
-	lines := make([]*line, 0, len(m.lines))
-	for _, l := range m.lines {
-		l.unparkLocked()
-		lines = append(lines, l)
+	devices := make([]*Device, 0, len(m.devices))
+	for _, d := range m.devices {
+		devices = append(devices, d)
 	}
-	m.lines = map[string]*line{}
+	m.devices = map[string]*Device{}
 	m.mu.Unlock()
+
 	var wg sync.WaitGroup
-	for _, l := range lines {
+	for _, d := range devices {
 		wg.Add(1)
-		go func(l *line) { defer wg.Done(); l.stop() }(l)
+		go func(d *Device) { defer wg.Done(); d.shutdown() }(d)
 	}
 	wg.Wait()
 }
 
-// ------------------------------------------------------ the hub's requests --
-
-// Configure is the browser handing over its account, or taking it away again.
-func (m *Manager) Configure(room, owner string, raw []byte) {
-	var s Settings
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &s); err != nil {
-			m.status(room, statusMsg{Type: "sip-status", State: "failed",
-				Detail: "the settings did not make sense: " + err.Error()})
-			return
-		}
-	}
-
+// drop forgets a phone whose accounts have all been given up.
+func (m *Manager) drop(dev *Device) {
 	m.mu.Lock()
-	existing := m.lines[room]
-	if existing != nil && existing.owner != "" && existing.owner != owner {
-		// The line belongs to the browser that set it up. The other party in
-		// the room is a guest on it and does not get to change it.
-		m.mu.Unlock()
-		return
+	if m.devices[dev.id] == dev {
+		delete(m.devices, dev.id)
 	}
-	if !s.usable() {
-		if existing != nil && existing.owner == "" {
-			// A parked line, and this browser is not the one that parked it:
-			// somebody else has opened the call URL and has no account of
-			// their own. Switching a line off is the owner's to do.
-			m.mu.Unlock()
-			m.status(room, statusMsg{Type: "sip-status", State: "off"})
-			return
-		}
-		delete(m.lines, room)
-		if existing != nil {
-			existing.unparkLocked()
-		}
-		m.mu.Unlock()
-		if existing != nil {
-			go existing.stop()
-		}
-		m.status(room, statusMsg{Type: "sip-status", State: "off"})
-		return
-	}
-	if existing != nil && existing.settings == s {
-		// Nothing changed; the browser has merely said hello again, which it
-		// does on every reconnect. Repeat where we stand and leave the
-		// registration alone rather than dropping and remaking it. When the
-		// line was parked this is the handset coming back to it, which is
-		// also how a call left ringing gets picked up.
-		existing.owner = owner
-		existing.unparkLocked()
-		m.mu.Unlock()
-		existing.report()
-		existing.resume()
-		return
-	}
-	l := &line{m: m, room: room, owner: owner, settings: s, log: m.log.With("room", room)}
-	if existing != nil {
-		existing.unparkLocked()
-	}
-	m.lines[room] = l
 	m.mu.Unlock()
-
-	if existing != nil {
-		go existing.stop()
-	}
-	l.start()
 }
 
-// Dial places a call from the room's line.
-func (m *Manager) Dial(room, owner, target string) {
-	l := m.lineFor(room, owner)
-	if l == nil {
-		m.status(room, statusMsg{Type: "sip-status", State: "failed",
-			Detail: "there is no telephone line configured for this call"})
-		return
-	}
-	l.dial(target)
+// ---------------------------------------------------------------- a phone --
+
+// Device is one browser: the accounts it configured, the call it is on, and
+// the connection to it while there is one.
+type Device struct {
+	m   *Manager
+	id  string
+	log *slog.Logger
+	// trace is the SIP log, shared by every account on this phone. One log
+	// rather than one per account, because what a person is looking for in it
+	// is usually the order things happened in.
+	trace *traceLog
+
+	mu       sync.Mutex
+	conn     *browser // nil while the page is closed
+	accounts []*account
+	config   string // the accounts text exactly as the browser last sent it
+	call     *call
+	pending  *pending
+	park     *time.Timer
 }
 
-// Digits sends keypad tones on a call that is already up.
-func (m *Manager) Digits(room, owner, digits string) {
-	if l := m.lineFor(room, owner); l != nil {
-		l.digits(digits)
-	}
-}
-
-// Release is the room emptying out.
-//
-// A telephone whose owner has closed the page is still a telephone, so the
-// registration is kept standing for a while: a call that arrives now can be
-// pushed at the handset, and the handset can come back and answer it. That is
-// only worth doing if there is something out there to wake, so a room nobody
-// has subscribed to gives its line up at once, as it always did.
-func (m *Manager) Release(room string) {
-	hold := m.cfg.Park > 0 && m.cfg.Pusher != nil && m.cfg.Pusher.Subscribed(room)
-
-	m.mu.Lock()
-	l := m.lines[room]
-	if l == nil {
-		m.mu.Unlock()
-		return
-	}
-	if !hold {
-		delete(m.lines, room)
-		l.unparkLocked()
-		m.mu.Unlock()
-		l.log.Info("sip: the room emptied, giving up the line")
-		go l.stop()
-		return
-	}
-	// Nobody owns it now: whoever opens the call URL next takes it back.
-	l.owner = ""
-	l.unparkLocked()
-	l.park = time.AfterFunc(m.cfg.Park, func() { m.expire(room, l) })
-	m.mu.Unlock()
-	l.log.Info("sip: the room emptied, holding the line", "for", m.cfg.Park)
-}
-
-// expire gives up a parked line nobody came back to.
-func (m *Manager) expire(room string, l *line) {
-	m.mu.Lock()
-	if m.lines[room] != l || l.owner != "" {
-		m.mu.Unlock()
-		return
-	}
-	delete(m.lines, room)
-	l.park = nil
-	m.mu.Unlock()
-	l.log.Info("sip: nobody came back for the line, giving it up")
-	l.stop()
-}
-
-func (m *Manager) lineFor(room, owner string) *line {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	l := m.lines[room]
-	if l == nil || l.owner != owner {
-		return nil
-	}
-	return l
-}
-
-// statusMsg is what the browser's settings screen shows.
-type statusMsg struct {
-	Type      string `json:"type"`
-	State     string `json:"state"`
-	Detail    string `json:"detail,omitempty"`
-	Account   string `json:"account,omitempty"`
-	Server    string `json:"server,omitempty"`
-	Transport string `json:"transport,omitempty"`
-	Call      string `json:"call,omitempty"`
-	Codec     string `json:"codec,omitempty"`
-}
-
-func (m *Manager) status(room string, s statusMsg) { m.h.Notify(room, s) }
-
-// ------------------------------------------------------------- one line ----
-
-type line struct {
-	m        *Manager
-	room     string
-	settings Settings
-	log      *slog.Logger
-
-	// owner and park belong to the Manager and are guarded by its lock. owner
-	// is the browser that set the line up, and is empty while the line is
-	// parked: the room has emptied and the registration is being held for
-	// whoever opens the call URL next. park is the countdown to giving up.
-	owner string
-	park  *time.Timer
-
-	mu        sync.Mutex
-	ph        *sip.Phone
-	reg       sip.RegState
-	regDetail string
-	call      *media
-	stopped   bool
-	// endedEarly is the id of a call that finished before the line had
-	// finished taking hold of it. A far end that refuses the moment it sees an
-	// INVITE gets its answer back before the dial has returned, so the ending
-	// arrives first and finds nothing to end. Without this note the attach
-	// that follows claims the line for a call that is already over, and
-	// nothing can get in afterwards.
-	endedEarly string
-	// pending is a call being held ringing while the handset that was pushed
-	// comes back to answer it.
-	pending *pending
-}
-
-// pending is an incoming call with nobody in the room to take it. The caller
-// has been told we are ringing and the handset has been pushed; what happens
-// next is either a browser arriving to answer, or the timer giving up.
-type pending struct {
-	call  *sip.Call
-	offer []byte
-	timer *time.Timer
-}
-
-// unparkLocked cancels the countdown on a parked line. The caller holds m.mu.
-func (l *line) unparkLocked() {
-	if l.park != nil {
-		l.park.Stop()
-		l.park = nil
-	}
-}
-
-func (l *line) start() {
-	acct := sip.Account{
-		Server:      l.settings.Server,
-		Port:        l.settings.Port,
-		Transport:   l.settings.Transport,
-		Domain:      l.settings.Domain,
-		User:        l.settings.User,
-		AuthUser:    l.settings.AuthUser,
-		Password:    l.settings.Password,
-		DisplayName: l.settings.DisplayName,
-		Expires:     l.settings.Expires,
-		Register:    l.settings.Register,
-		PublicHost:  l.m.cfg.PublicHost,
-	}
-	ph := sip.New(acct, l, l.log)
-	l.mu.Lock()
-	l.ph = ph
-	l.reg = sip.RegOff
-	l.mu.Unlock()
-
-	l.m.status(l.room, statusMsg{
-		Type: "sip-status", State: "connecting",
-		Account: l.accountName(), Server: acct.Server, Transport: strings.ToUpper(acct.Transport),
+func newDevice(m *Manager, id string) *Device {
+	d := &Device{m: m, id: id, log: m.log.With("phone", short(id))}
+	d.trace = newTraceLog(func(l TraceLine) {
+		d.send(traceMsg{Type: "sip", Lines: []TraceLine{l}})
 	})
-	if err := ph.Start(); err != nil {
-		l.log.Info("sip: could not start the line", "err", err)
-		l.mu.Lock()
-		l.reg, l.regDetail = sip.RegFailed, err.Error()
-		l.mu.Unlock()
-		l.report()
-		return
-	}
-	l.log.Info("sip: line up", "server", acct.Server, "user", acct.User,
-		"transport", acct.Transport, "register", acct.Register)
+	return d
 }
 
-func (l *line) stop() {
-	l.mu.Lock()
-	if l.stopped {
-		l.mu.Unlock()
+// short is enough of an id to follow one phone through a log without putting
+// the whole credential in it.
+func short(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+// attach takes the new connection, displacing whatever was there.
+func (d *Device) attach(b *browser) {
+	d.mu.Lock()
+	old := d.conn
+	d.conn = b
+	if d.park != nil {
+		d.park.Stop()
+		d.park = nil
+	}
+	accounts := append([]*account(nil), d.accounts...)
+	call := d.call
+	d.mu.Unlock()
+
+	if old != nil {
+		old.close(ws.CloseTaken, "this phone was opened somewhere else")
+	}
+	d.log.Info("a browser opened this phone", "addr", b.conn.RemoteAddr())
+
+	b.send(hello{
+		Type:        "hello",
+		Audio:       d.m.cfg.Audio,
+		MaxAccounts: d.m.cfg.MaxAccounts,
+		Push:        d.m.cfg.Pusher != nil,
+	})
+	// What was already going on. A phone that was parked has registrations
+	// standing, and may have a call ringing on one of them.
+	if len(accounts) > 0 {
+		b.send(d.accountsMessage())
+	}
+	if lines := d.trace.backlog(); len(lines) > 0 {
+		b.send(traceMsg{Type: "sip", Lines: lines})
+	}
+	if call != nil {
+		b.send(call.message())
+	}
+	// A call held ringing while the handset was woken is why the handset came
+	// back at all, so it is put in front of the page as soon as there is one.
+	d.resume()
+}
+
+// detach is the page closing. The registrations outlive it, for a while.
+func (d *Device) detach(b *browser) {
+	d.mu.Lock()
+	if d.conn != b {
+		d.mu.Unlock()
 		return
 	}
-	l.stopped = true
-	ph, md, held := l.ph, l.call, l.pending
-	l.call, l.pending = nil, nil
-	l.mu.Unlock()
+	d.conn = nil
+	call := d.call
+	empty := len(d.accounts) == 0
+	d.mu.Unlock()
+
+	// A call the page was on ends with it. There is nothing left to carry the
+	// audio, and a far end left holding an open call hears silence.
+	if call != nil {
+		call.hangup("the browser closed")
+	}
+	if empty {
+		d.m.drop(d)
+		return
+	}
+
+	hold := d.m.cfg.Park > 0 && d.m.cfg.Pusher != nil && d.m.cfg.Pusher.Subscribed(d.id)
+	if !hold {
+		d.log.Info("the browser closed, giving up its accounts")
+		d.shutdown()
+		d.m.drop(d)
+		return
+	}
+	d.mu.Lock()
+	d.park = time.AfterFunc(d.m.cfg.Park, func() { d.expire() })
+	d.mu.Unlock()
+	d.log.Info("the browser closed, holding its accounts", "for", d.m.cfg.Park)
+}
+
+// expire gives up a parked phone nobody came back to.
+func (d *Device) expire() {
+	d.mu.Lock()
+	if d.conn != nil {
+		d.mu.Unlock()
+		return
+	}
+	d.park = nil
+	d.mu.Unlock()
+	d.log.Info("nobody came back for this phone, giving up its accounts")
+	d.shutdown()
+	d.m.drop(d)
+}
+
+// shutdown unregisters everything and ends anything in progress.
+func (d *Device) shutdown() {
+	d.mu.Lock()
+	accounts := d.accounts
+	call, held := d.call, d.pending
+	d.accounts, d.config, d.call, d.pending = nil, "", nil, nil
+	if d.park != nil {
+		d.park.Stop()
+		d.park = nil
+	}
+	d.mu.Unlock()
 
 	if held != nil {
-		held.timer.Stop()
+		held.stop()
 		held.call.Reject(480, "")
 	}
-	if md != nil {
-		md.close()
-	}
-	if ph != nil {
-		ph.Stop()
-	}
-}
-
-func (l *line) accountName() string {
-	domain := l.settings.Domain
-	if domain == "" {
-		domain = l.settings.Server
-	}
-	return l.settings.User + "@" + domain
-}
-
-// report tells the browser where the line stands.
-func (l *line) report() {
-	l.mu.Lock()
-	state, detail := string(l.reg), l.regDetail
-	call := l.call
-	l.mu.Unlock()
-	callState, codec := "idle", ""
 	if call != nil {
-		callState, codec = call.describe()
+		call.hangup("the phone is going away")
 	}
-	l.m.status(l.room, statusMsg{
-		Type: "sip-status", State: state, Detail: detail,
-		Account: l.accountName(), Server: l.settings.Server,
-		Transport: strings.ToUpper(l.settings.Transport),
-		Call:      callState, Codec: codec,
-	})
+	var wg sync.WaitGroup
+	for _, a := range accounts {
+		wg.Add(1)
+		go func(a *account) { defer wg.Done(); a.stop() }(a)
+	}
+	wg.Wait()
 }
 
-// --------------------------------------------------------- sip.Handler -----
+// ------------------------------------------------------------- the config --
 
-func (l *line) Registration(state sip.RegState, detail string) {
-	l.mu.Lock()
-	l.reg, l.regDetail = state, detail
-	l.mu.Unlock()
-	l.report()
-}
-
-// Incoming decides who, if anybody, this call can be put in front of.
-func (l *line) Incoming(c *sip.Call, offer []byte) {
-	l.mu.Lock()
-	busy := l.call != nil || l.pending != nil
-	l.mu.Unlock()
-	if busy {
-		c.Reject(486, "")
-		return
-	}
-
-	// Whether there is anything here that can carry this call is settled
-	// before anybody is woken, so a call that was never going to work is
-	// refused where it stands rather than lighting up a telephone on its way
-	// to failing.
-	session, stream, choice, ok := l.choose(c, offer)
-	if !ok {
-		return
-	}
-
-	// The push goes out even when the page is open. On a handset a page that
-	// is not the thing on screen is asleep within seconds, and a sleeping
-	// page cannot make a sound; the notification is what puts the call in
-	// front of somebody. The service worker stays quiet when the page is in
-	// view, so nobody gets told twice.
-	reached := l.wake(c)
-
-	if !l.m.h.HasBrowser(l.room) {
-		l.hold(c, offer, reached)
-		return
-	}
-	l.ring(c, session, stream, choice)
-}
-
-// choose reads the caller's session description and settles on a codec,
-// refusing the call itself when there is nothing in it that can be carried.
-func (l *line) choose(c *sip.Call, offer []byte) (session *sdp.Session, stream sdp.Media, choice codecChoice, ok bool) {
-	var err error
-	if session, err = sdp.Parse(offer); err != nil {
-		l.log.Info("sip: could not read the caller's session description", "err", err)
-		c.Reject(488, "")
-		return
-	}
-	if stream, ok = session.Audio(); !ok {
-		c.Reject(488, "")
-		return
-	}
-	if choice, ok = chooseCodec(stream); !ok {
-		l.log.Info("sip: no codec in common with the caller",
-			"offered", offeredNames(stream))
-		c.Reject(488, "")
-		return
-	}
-	return session, stream, choice, true
-}
-
-// wake pushes the caller id at every browser subscribed to this room and
-// reports how many it went to.
-func (l *line) wake(c *sip.Call) int {
-	p := l.m.cfg.Pusher
-	if p == nil {
-		return 0
-	}
-	reached := p.Ring(l.room, c.Remote.Display, c.Remote.URI.User)
-	if reached == 0 {
-		// Worth a line of its own. A telephone that is silent because nobody
-		// ever subscribed looks exactly like one that is silent because the
-		// push was refused, and only one of them is this server's doing.
-		l.log.Info("push: nobody is subscribed to this call, so nothing was sent")
-	}
-	return reached
-}
-
-// hold keeps a call ringing while the handset that was pushed comes back to
-// take it. Nothing is answered and no audio port is opened: this is the caller
-// hearing ringback while a telephone in somebody's pocket lights up.
-func (l *line) hold(c *sip.Call, offer []byte, reached int) {
-	if reached == 0 {
-		// The page is gone and there is no way to reach it, which from the
-		// caller's side is the same as being out.
-		c.Reject(480, "")
-		return
-	}
-	l.mu.Lock()
-	if l.call != nil || l.pending != nil {
-		l.mu.Unlock()
-		c.Reject(486, "")
-		return
-	}
-	wait := l.m.cfg.RingWait
-	l.pending = &pending{
-		call:  c,
-		offer: offer,
-		timer: time.AfterFunc(wait, func() { l.giveUp(c) }),
-	}
-	l.mu.Unlock()
-
-	l.log.Info("sip: nobody is here, waking the handset",
-		"from", c.Remote.URI.User, "pushed", reached, "wait", wait)
-	c.Ring()
-
-	// A page may have opened between the check above and the note being left
-	// here, in which case there is nobody coming to read it. Both ends of that
-	// race take the call out from under the lock, so only one of them gets it.
-	if l.m.h.HasBrowser(l.room) {
-		l.resume()
-	}
-}
-
-// giveUp is the held call running out of time. A caller listening to ringback
-// that nobody is going to answer should be told so, rather than left there.
-func (l *line) giveUp(c *sip.Call) {
-	l.mu.Lock()
-	p := l.pending
-	if p == nil || p.call != c {
-		l.mu.Unlock()
-		return
-	}
-	l.pending = nil
-	l.mu.Unlock()
-	l.log.Info("sip: nobody came to the telephone")
-	c.Reject(480, "")
-}
-
-// resume picks up a held call, now that there is a browser in the room to
-// answer it. It is called when a handset takes its parked line back.
-func (l *line) resume() {
-	l.mu.Lock()
-	p := l.pending
-	l.pending = nil
-	l.mu.Unlock()
-	if p == nil {
-		return
-	}
-	p.timer.Stop()
-	l.log.Info("sip: the handset came back to a call that was still ringing")
-	session, stream, choice, ok := l.choose(p.call, p.offer)
-	if !ok {
-		return
-	}
-	l.ring(p.call, session, stream, choice)
-}
-
-// ring puts an incoming call in the room, which is what makes the page ring.
-func (l *line) ring(c *sip.Call, session *sdp.Session, stream sdp.Media, choice codecChoice) {
-	md, err := l.openMedia(c, choice)
-	if err != nil {
-		l.log.Info("sip: could not open a media port", "err", err)
-		c.Reject(503, "")
-		return
-	}
-	md.pointAt(session, stream)
-
-	// The answer goes out when the browser picks up, but it has to be built
-	// now, while the offer that shaped it is in hand.
-	md.answer = sdp.Offer{
-		Address:   l.m.hostFor(md),
-		Port:      md.rtp.Port(),
-		SessionID: uint64(md.rtp.Port()),
-		Version:   1,
-		Formats:   answerFormats(choice),
-		Ptime:     l.m.cfg.FrameMs,
-	}.Build()
-
-	if !l.attach(md) {
-		return // the caller gave up while we were getting ready
-	}
-	l.log.Info("sip: ringing the browser",
-		"from", c.Remote.URI.User, "codec", choice.name)
-
-	// A telephone call is a party that has already picked up: it is calling
-	// us. That is what makes the browser's phone ring, using the same path an
-	// incoming call from another browser takes.
-	md.leg.pushControl(map[string]any{"type": "state", "active": true, "muted": false})
-	md.leg.pushControl(map[string]any{
-		"type":   "info",
-		"number": c.Remote.URI.User,
-		"name":   c.Remote.Display,
-	})
-	md.leg.pushControl(map[string]any{"type": "codec", "codec": choice.name})
-	c.Ring()
-	l.report()
-}
-
-func (l *line) Progress(c *sip.Call, code int, early []byte) {
-	l.mu.Lock()
-	md := l.call
-	l.mu.Unlock()
-	if md == nil || md.call != c {
-		return
-	}
-	if code == 180 {
-		md.setState("ringing")
-		l.log.Info("sip: the far end is ringing")
-	}
-	// A 183 usually carries the network's own ringback, or a recorded
-	// announcement explaining why the call will not go through. Either is
-	// worth more than a tone we generate ourselves, so let it through and
-	// tell the browser to stop making its own noise over it.
-	if _, flowing := md.current(); len(early) > 0 && !flowing {
-		if l.applyAnswer(md, early) {
-			chosen, _ := md.current()
-			l.m.status(l.room, statusMsg{Type: "sip-progress", State: "early-media",
-				Detail: "the network is sending audio", Codec: chosen.name})
-			l.log.Info("sip: early media from the far end", "codec", chosen.name)
-		}
-	}
-	l.report()
-}
-
-func (l *line) Answered(c *sip.Call, answer []byte) {
-	l.mu.Lock()
-	md := l.call
-	l.mu.Unlock()
-	if md == nil || md.call != c {
-		return
-	}
-	if len(answer) > 0 {
-		l.applyAnswer(md, answer)
-	}
-	md.setState("up")
-	// Now the far end really has picked up, which is what stops the browser's
-	// ringback and starts its timer.
-	md.leg.pushControl(map[string]any{"type": "state", "active": true, "muted": false})
-	chosen, _ := md.current()
-	l.log.Info("sip: connected", "codec", chosen.name, "remote", md.remoteString())
-	l.report()
-}
-
-func (l *line) Ended(c *sip.Call, reason string) {
-	l.mu.Lock()
-	md := l.call
-	attached := md != nil && md.call == c
-	if p := l.pending; p != nil && p.call == c {
-		// The caller gave up while the handset was still being woken.
-		p.timer.Stop()
-		l.pending = nil
-	}
-	if !attached {
-		l.endedEarly = c.ID
-	}
-	l.mu.Unlock()
-
-	l.log.Info("sip: call ended", "reason", reason, "attached", attached)
-	if attached {
-		// Tell the browser the call is over before the leg disappears, so its
-		// phone goes on hook rather than watching a party vanish.
-		md.leg.pushControl(map[string]any{"type": "bye"})
-		md.close()
-		// Keep hold of the line until the room has actually given the seat
-		// back. Clearing it any sooner lets the next call in to find a room
-		// that still has two parties in it, and it is turned away for a
-		// reason that has already stopped being true.
-		select {
-		case <-md.left:
-		case <-time.After(2 * time.Second):
-			l.log.Info("sip: the room was slow to release the call")
-		}
-		l.mu.Lock()
-		if l.call == md {
-			l.call = nil
-		}
-		l.mu.Unlock()
-	}
-	l.m.status(l.room, statusMsg{Type: "sip-ended", Detail: reason})
-	l.report()
-}
-
-// ------------------------------------------------------------- dialling ----
-
-func (l *line) dial(target string) {
-	l.mu.Lock()
-	ph, busy := l.ph, l.call != nil
-	l.mu.Unlock()
-	if ph == nil {
-		return
-	}
-	if busy {
-		l.m.status(l.room, statusMsg{Type: "sip-status", State: string(l.reg),
-			Detail: "the line is already on a call"})
-		return
-	}
-
-	// Offer everything we can carry and let the far end pick. Opus first,
-	// because it is the one that needs no work from anybody.
-	choice := codecChoice{name: hub.CodecOpus, pt: opusPayload, dtmfPT: dtmfPayload}
-	md, err := l.openMedia(nil, choice)
-	if err != nil {
-		l.log.Info("sip: could not open a media port", "err", err)
-		l.m.status(l.room, statusMsg{Type: "sip-status", State: string(l.reg),
-			Detail: "no free audio port"})
-		return
-	}
-	offer := sdp.Offer{
-		Address:   l.m.hostFor(md),
-		Port:      md.rtp.Port(),
-		SessionID: uint64(md.rtp.Port()),
-		Version:   1,
-		Formats:   offerFormats(l.m.cfg.Bitrate),
-		Ptime:     l.m.cfg.FrameMs,
-	}.Build()
-
-	c, err := ph.Dial(target, offer)
-	if err != nil {
-		md.rtp.Close()
-		l.log.Info("sip: could not place the call", "target", target, "err", err)
-		l.m.status(l.room, statusMsg{Type: "sip-status", State: string(l.reg),
-			Detail: err.Error()})
-		return
-	}
-	md.call = c
-	md.setState("calling")
-	if !l.attach(md) {
-		// The far end had already refused by the time the dial returned, so
-		// there is no call to put in the room; the ending has been reported.
-		return
-	}
-	l.log.Info("sip: dialling", "target", target)
-
-	// The browser is the caller here, so the line stays quiet until the far
-	// end answers. That is what gives it ringback instead of a connection.
-	md.leg.pushControl(map[string]any{"type": "state", "active": false, "muted": false})
-	md.leg.pushControl(map[string]any{"type": "info", "number": target})
-	l.report()
-}
-
-func (l *line) digits(digits string) {
-	l.mu.Lock()
-	md := l.call
-	l.mu.Unlock()
-	if md == nil {
-		return
-	}
-	if chosen, _ := md.current(); chosen.dtmfPT != 0 {
-		md.rtp.DTMF(digits)
-		l.log.Info("sip: sent keypad tones", "digits", digits)
-		return
-	}
-	// Nothing was negotiated for tones in the audio stream, so ask the far end
-	// to take them out of band instead.
-	l.mu.Lock()
-	ph := l.ph
-	l.mu.Unlock()
-	if ph != nil {
-		ph.DTMFInfo(digits)
-		l.log.Info("sip: sent keypad tones as SIP INFO", "digits", digits)
-	}
-}
-
-// attach puts the call into the room and wires the two directions together.
+// configure is the browser handing over its accounts, which it does on every
+// visit and on every save.
 //
-// It reports false when the call ended while this was being set up, which is
-// not as unlikely as it sounds: a switch that refuses a number answers before
-// the dial that asked has returned.
-func (l *line) attach(md *media) bool {
-	l.mu.Lock()
-	over := md.call != nil && l.endedEarly == md.call.ID
-	// Clear it either way. A call that was refused before it ever reached a
-	// room leaves a note behind too, and a note nobody comes to collect should
-	// not be waiting here for the next call.
-	l.endedEarly = ""
-	if over {
-		l.mu.Unlock()
-		l.log.Info("sip: the call was over before it reached the room")
-		close(md.left)
-		md.close()
-		return false
+// Accounts are matched to the ones already running by the exact text of their
+// line. One that has not changed is left alone rather than being dropped and
+// registered again, because a reconnect happens every time a phone changes
+// network and a registration that comes and goes with it is a phone that rings
+// for nobody in between.
+func (d *Device) configure(text string) {
+	parsed := baresip.ParseAll(text)
+	over := 0
+	if max := d.m.cfg.MaxAccounts; len(parsed) > max {
+		over = len(parsed) - max
+		parsed = parsed[:max]
 	}
-	l.call = md
-	l.mu.Unlock()
 
-	md.leg.audio = md.fromBrowser
-	md.leg.control = func(c control) { l.fromBrowserControl(md, c) }
-	md.leg.hangup = func() {
-		// The hub closed the leg: the browser left, or the room is going away.
-		if md.call != nil {
-			md.call.Hangup()
-		}
-		md.rtp.Close()
+	d.mu.Lock()
+	if text == d.config && len(d.accounts) == len(parsed) {
+		// The browser has merely said hello again. Repeat where things stand.
+		d.mu.Unlock()
+		d.report()
+		return
 	}
-	go md.rtp.Receive(md.fromNetwork)
-	go func() {
-		l.m.h.ServeLine(l.room, md.leg)
-		// The room has let go of the seat, which is what the ending waits for.
-		close(md.left)
-	}()
-	return true
-}
-
-// fromBrowserControl is the browser talking to the call: picking up, hanging
-// up, or going quiet.
-func (l *line) fromBrowserControl(md *media, c control) {
-	switch c.Type {
-	case "peer-state":
-		state, codec := md.describe()
-		if c.Active && md.call != nil && md.call.Inbound && state == "ringing" {
-			md.setState("up")
-			md.call.Answer(md.answer)
-			md.mu.Lock()
-			md.flowing = true
-			md.mu.Unlock()
-			l.log.Info("sip: the browser picked up", "codec", codec)
-			l.report()
-		}
-	case "peer-bye", "peer-leave":
-		if md.call != nil {
-			md.call.Hangup()
+	keep := map[string]*account{}
+	for _, a := range d.accounts {
+		if _, taken := keep[a.config]; !taken {
+			keep[a.config] = a
 		}
 	}
-}
-
-// ---------------------------------------------------------------- media ----
-
-// media is one call's audio: the RTP socket, the codec both ends settled on,
-// and the leg that carries it into the room.
-type media struct {
-	line *line
-	call *sip.Call
-	rtp  *rtp.Session
-	leg  *leg
-
-	// answer is built when the offer arrives and read when the browser picks
-	// up. Both happen before the goroutines below start, so it needs no lock.
-	answer []byte
-
-	// What follows is written by the SIP goroutine as the call progresses and
-	// read by the two carrying the audio, so it is behind a lock. The cost is
-	// one uncontended mutex per packet, fifty times a second.
-	mu      sync.Mutex
-	codec   codecChoice
-	state   string // idle, calling, ringing, up
-	flowing bool   // audio has somewhere to go
-
-	// The browser counts loss from gaps in the sequence, so the far end's own
-	// numbering is carried across rather than replaced. RTP wraps at 16 bits
-	// and the browser's field is 32, so the wraps are counted here.
-	seqMu   sync.Mutex
-	seqHigh uint32
-	lastSeq uint16
-	seenSeq bool
-
-	sentFirst bool
-	once      sync.Once
-	// left is closed once the room has released this call's seat.
-	left chan struct{}
-}
-
-// setState records how far the call has got.
-func (md *media) setState(state string) {
-	md.mu.Lock()
-	md.state = state
-	md.mu.Unlock()
-}
-
-// current reports the codec in use and whether there is anywhere to send it.
-func (md *media) current() (codecChoice, bool) {
-	md.mu.Lock()
-	defer md.mu.Unlock()
-	return md.codec, md.flowing
-}
-
-// describe is the pair the settings screen shows.
-func (md *media) describe() (state, codec string) {
-	md.mu.Lock()
-	defer md.mu.Unlock()
-	return md.state, md.codec.name
-}
-
-// agree records the codec the two ends settled on and opens the audio.
-func (md *media) agree(choice codecChoice) {
-	md.mu.Lock()
-	md.codec = choice
-	md.flowing = true
-	md.mu.Unlock()
-}
-
-func (l *line) openMedia(c *sip.Call, choice codecChoice) (*media, error) {
-	l.mu.Lock()
-	ph := l.ph
-	l.mu.Unlock()
-	var bind net.IP
-	if ph != nil {
-		bind = ph.LocalIP()
-	}
-	sess, err := rtp.Listen(bind, l.m.cfg.RTPLow, l.m.cfg.RTPHigh)
-	if err != nil {
-		return nil, err
-	}
-	sess.SetDTMFPayload(choice.dtmfPT)
-	md := &media{
-		line:  l,
-		call:  c,
-		rtp:   sess,
-		leg:   newLeg(sipAddr{l.settings.Server}),
-		codec: choice,
-		state: "ringing",
-		left:  make(chan struct{}),
-	}
-	return md, nil
-}
-
-// hostFor is the address to put in a session description: where the far end
-// should send its audio.
-func (m *Manager) hostFor(md *media) string {
-	if m.cfg.PublicHost != "" {
-		host, _, err := net.SplitHostPort(m.cfg.PublicHost)
-		if err != nil {
-			return m.cfg.PublicHost
+	var next []*account
+	var started, stopped []*account
+	for i, r := range parsed {
+		if a, ok := keep[r.Config]; ok && r.Err == nil {
+			delete(keep, r.Config)
+			a.id = itoa(i)
+			a.line = r.Line
+			next = append(next, a)
+			continue
 		}
-		return host
-	}
-	md.line.mu.Lock()
-	ph := md.line.ph
-	md.line.mu.Unlock()
-	if ph != nil {
-		if h := ph.MediaHost(); h != "" {
-			return h
+		a := newAccount(d, itoa(i), r)
+		next = append(next, a)
+		if r.Err == nil {
+			started = append(started, a)
 		}
 	}
-	if ip := md.rtp.LocalIP(); ip != nil && !ip.IsUnspecified() {
-		return ip.String()
+	for _, a := range keep {
+		stopped = append(stopped, a)
 	}
-	return "127.0.0.1"
+	d.accounts, d.config = next, text
+	d.mu.Unlock()
+
+	for _, a := range stopped {
+		d.trace.event(a.label(), "the account was removed")
+		go a.stop()
+	}
+	for _, a := range started {
+		a.start()
+	}
+	if over > 0 {
+		d.note("this phone takes " + itoa(d.m.cfg.MaxAccounts) + " accounts; the last " +
+			itoa(over) + " were left out")
+	}
+	d.report()
 }
 
-// applyAnswer reads the far end's description and points the audio at it.
-func (l *line) applyAnswer(md *media, answer []byte) bool {
-	session, err := sdp.Parse(answer)
-	if err != nil {
-		l.log.Info("sip: could not read the answer", "err", err)
-		return false
+// accountsMessage is the whole list, which is what the page renders from.
+func (d *Device) accountsMessage() accountsMsg {
+	d.mu.Lock()
+	accounts := append([]*account(nil), d.accounts...)
+	d.mu.Unlock()
+	list := make([]AccountInfo, 0, len(accounts))
+	for _, a := range accounts {
+		list = append(list, a.info())
 	}
-	stream, ok := session.Audio()
-	if !ok || stream.Port == 0 {
-		return false
-	}
-	// The answer names exactly one codec: whichever of ours it accepted.
-	choice, ok := chooseCodec(stream)
-	if !ok {
-		l.log.Info("sip: the answer chose a codec we cannot carry",
-			"chosen", offeredNames(stream))
-		return false
-	}
-	md.agree(choice)
-	md.rtp.SetDTMFPayload(choice.dtmfPT)
-	md.pointAt(session, stream)
-	// Tell the browser what to speak. Until this arrives it is sending Opus,
-	// which is right for another browser and wrong for a telephone.
-	md.leg.pushControl(map[string]any{"type": "codec", "codec": choice.name})
-	return true
+	return accountsMsg{Type: "accounts", List: list}
 }
 
-// pointAt aims the RTP session at the address in a description. The first
-// packet that actually arrives may correct it, which is what gets audio
-// through a NAT that rewrote the address on the way out.
-func (md *media) pointAt(session *sdp.Session, stream sdp.Media) {
-	host := session.ConnectionAddress(stream)
-	if host == "" || stream.Port == 0 {
-		return
-	}
-	addr, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(host, strconv.Itoa(stream.Port)))
-	if err != nil {
-		return
-	}
-	md.rtp.SetRemote(addr)
-}
+// report tells the page where every account stands.
+func (d *Device) report() { d.send(d.accountsMessage()) }
 
-func (md *media) remoteString() string {
-	if a := md.rtp.Remote(); a != nil {
-		return a.String()
-	}
-	return ""
-}
+// note puts a sentence on the page.
+func (d *Device) note(text string) { d.send(noteMsg{Type: "note", Text: text}) }
 
-// fromBrowser takes a packet the browser encoded and puts it on the wire.
-func (md *media) fromBrowser(data []byte) {
-	codec, flowing := md.current()
-	if len(data) <= 5 || !flowing {
-		return
-	}
-	// The browser may still be sending the previous codec for a packet or two
-	// after the far end chose a different one. Those are not translatable, and
-	// a receiver handed the wrong thing makes a far worse noise than a gap.
-	if data[0] != hub.AudioType(codec.name) {
-		return
-	}
-	payload := data[5:]
-	marker := !md.sentFirst
-	md.sentFirst = true
-	if err := md.rtp.Send(codec.pt, marker, md.samples(codec, payload), payload); err != nil {
-		md.line.log.Debug("sip: could not send audio", "err", err)
+// send hands a control message to the page, if there is one.
+func (d *Device) send(v any) {
+	d.mu.Lock()
+	b := d.conn
+	d.mu.Unlock()
+	if b != nil {
+		b.send(v)
 	}
 }
 
-// samples is how far one payload advances the RTP clock.
-func (md *media) samples(codec codecChoice, payload []byte) uint32 {
-	if codec.name != hub.CodecOpus {
-		// One byte is one sample at 8 kHz, which is the whole of G.711.
-		return uint32(len(payload))
+// sendAudio hands a packet to the page.
+func (d *Device) sendAudio(data []byte) {
+	d.mu.Lock()
+	b := d.conn
+	d.mu.Unlock()
+	if b != nil {
+		b.sendAudio(data)
 	}
-	// Opus runs on a 48 kHz clock whatever it was coded at, and the packet
-	// says how long it is without being decoded.
-	if pkt, err := opus.Parse(payload); err == nil && pkt.Duration > 0 {
-		return uint32(pkt.Duration.Milliseconds()) * 48
-	}
-	return uint32(md.line.m.cfg.FrameMs) * 48
 }
 
-// fromNetwork takes a packet off the wire and hands it to the browser.
-func (md *media) fromNetwork(pkt rtp.Packet) {
-	codec, _ := md.current()
-	switch {
-	case codec.dtmfPT != 0 && pkt.PayloadType == codec.dtmfPT:
-		// Somebody at the far end is pressing keys. Nothing here acts on them,
-		// but a call that appears to do nothing is worth a line in the log.
-		if len(pkt.Payload) >= 4 && pkt.Marker {
-			md.line.log.Info("sip: keypad tone from the far end", "event", pkt.Payload[0])
+// open reports whether there is a page on the other end.
+func (d *Device) open() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.conn != nil
+}
+
+// account finds one by the id the page was given.
+func (d *Device) account(id string) *account {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, a := range d.accounts {
+		if a.id == id {
+			return a
 		}
-		return
-	case pkt.PayloadType == comfortNoisePayload:
-		// Silence, described rather than sent. There is nothing to relay.
-		return
-	case pkt.PayloadType != codec.pt:
-		return
 	}
-	if len(pkt.Payload) == 0 {
-		return
+	// A page that has not been told the list yet, or an id that has gone: the
+	// first account that can place a call is a better answer than none.
+	for _, a := range d.accounts {
+		if a.err == nil {
+			return a
+		}
 	}
-	md.leg.push(ws.OpBinary,
-		audioFrame(hub.AudioType(codec.name), md.extend(pkt.Sequence), pkt.Payload))
+	return nil
 }
 
-// extend widens the far end's 16 bit sequence number into the 32 bit one the
-// browser reads, so that its loss counter reflects what the telephone network
-// actually lost rather than restarting every eleven minutes.
-func (md *media) extend(seq uint16) uint32 {
-	md.seqMu.Lock()
-	defer md.seqMu.Unlock()
-	if !md.seenSeq {
-		md.seenSeq = true
-		md.lastSeq = seq
-		return md.seqHigh<<16 | uint32(seq)
-	}
-	// A large backward step is a wrap; a small one is reordering, which UDP
-	// does and which must not be counted as sixty five thousand packets.
-	if seq < md.lastSeq && uint16(md.lastSeq-seq) > 0x8000 {
-		md.seqHigh++
-	}
-	md.lastSeq = seq
-	return md.seqHigh<<16 | uint32(seq)
+// ------------------------------------------------------------ stats -------
+
+// AccountStats is one account in the stats endpoint.
+type AccountStats struct {
+	Name    string `json:"name"`
+	Address string `json:"address"`
+	State   string `json:"state"`
 }
 
-func (md *media) close() {
-	md.once.Do(func() {
-		md.mu.Lock()
-		md.flowing = false
-		md.mu.Unlock()
-		md.rtp.Close()
-		md.leg.Close(ws.CloseNormal, "call ended")
-	})
+// PhoneStats is one browser's phone, as /api/stats reports it.
+type PhoneStats struct {
+	ID        string         `json:"id"`
+	Open      bool           `json:"open"`
+	Accounts  []AccountStats `json:"accounts"`
+	Call      string         `json:"call,omitempty"`
+	Codec     string         `json:"codec,omitempty"`
+	TxPackets uint64         `json:"txPackets"`
+	RxPackets uint64         `json:"rxPackets"`
+	Invalid   uint64         `json:"invalid,omitempty"`
+	Dropped   uint64         `json:"dropped,omitempty"`
 }
 
-// sipAddr labels the leg in the hub's logs with the server the call came from,
-// because "the other party" has an address worth seeing.
-type sipAddr struct{ host string }
+// Snapshot reports every phone this server is holding.
+func (m *Manager) Snapshot() []PhoneStats {
+	m.mu.Lock()
+	devices := make([]*Device, 0, len(m.devices))
+	for _, d := range m.devices {
+		devices = append(devices, d)
+	}
+	m.mu.Unlock()
 
-func (a sipAddr) Network() string { return "sip" }
-func (a sipAddr) String() string  { return "sip:" + a.host }
-
-// ---------------------------------------------------------------- codecs ---
-
-// The payload numbers we offer. The static ones are fixed by RFC 3551; the two
-// dynamic ones are the values every softphone happens to use, which makes a
-// packet capture easier to read.
-const (
-	opusPayload         uint8 = 111
-	dtmfPayload         uint8 = 101
-	pcmuPayload         uint8 = 0
-	pcmaPayload         uint8 = 8
-	comfortNoisePayload uint8 = 13
-)
-
-// codecChoice is what the two ends settled on.
-type codecChoice struct {
-	name   string // hub.CodecOpus, hub.CodecPCMU or hub.CodecPCMA
-	pt     uint8
-	dtmfPT uint8
-}
-
-// chooseCodec picks from what the far end offered. Opus first: it is what the
-// browser already speaks, so choosing it means nothing anywhere has to touch
-// the audio. Then A-law, which is what Europe uses, then mu-law.
-func chooseCodec(m sdp.Media) (codecChoice, bool) {
-	c := codecChoice{}
-	if f, ok := m.FindByName("telephone-event", 8000); ok {
-		c.dtmfPT = uint8(f.Payload)
+	out := make([]PhoneStats, 0, len(devices))
+	for _, d := range devices {
+		out = append(out, d.stats())
 	}
-	if f, ok := m.FindByName("opus", 48000); ok {
-		c.name, c.pt = hub.CodecOpus, uint8(f.Payload)
-		return c, true
-	}
-	if f, ok := m.FindByName("PCMA", 8000); ok {
-		c.name, c.pt = hub.CodecPCMA, uint8(f.Payload)
-		return c, true
-	}
-	if f, ok := m.FindByName("PCMU", 8000); ok {
-		c.name, c.pt = hub.CodecPCMU, uint8(f.Payload)
-		return c, true
-	}
-	return c, false
-}
-
-// offerFormats is everything this server can carry, in the order it would
-// rather have them.
-func offerFormats(bitrate int) []sdp.Format {
-	if bitrate <= 0 {
-		bitrate = 24000
-	}
-	return []sdp.Format{
-		{
-			Payload: int(opusPayload), Name: "opus", Rate: 48000, Channels: 2,
-			// The rtpmap always says two channels for Opus; the fmtp is where
-			// a mono call is actually asked for.
-			FMTP: fmt.Sprintf("useinbandfec=1;maxaveragebitrate=%d;stereo=0;sprop-stereo=0", bitrate),
-		},
-		{Payload: int(pcmaPayload), Name: "PCMA", Rate: 8000},
-		{Payload: int(pcmuPayload), Name: "PCMU", Rate: 8000},
-		{Payload: int(dtmfPayload), Name: "telephone-event", Rate: 8000, FMTP: "0-16"},
-	}
-}
-
-// answerFormats names the one codec chosen, keeping the far end's own payload
-// numbers, which are the only ones it will recognise.
-func answerFormats(c codecChoice) []sdp.Format {
-	var out []sdp.Format
-	switch c.name {
-	case hub.CodecOpus:
-		out = append(out, sdp.Format{
-			Payload: int(c.pt), Name: "opus", Rate: 48000, Channels: 2,
-			FMTP: "useinbandfec=1;stereo=0;sprop-stereo=0",
-		})
-	case hub.CodecPCMA:
-		out = append(out, sdp.Format{Payload: int(c.pt), Name: "PCMA", Rate: 8000})
-	case hub.CodecPCMU:
-		out = append(out, sdp.Format{Payload: int(c.pt), Name: "PCMU", Rate: 8000})
-	}
-	if c.dtmfPT != 0 {
-		out = append(out, sdp.Format{
-			Payload: int(c.dtmfPT), Name: "telephone-event", Rate: 8000, FMTP: "0-16",
-		})
-	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
-// offeredNames lists what the far end proposed, for a log line that explains a
-// refusal instead of merely recording one.
-func offeredNames(m sdp.Media) string {
-	var names []string
-	for _, pt := range m.Payloads {
-		if f, ok := m.Format(pt); ok {
-			names = append(names, f.Name)
-			continue
-		}
-		names = append(names, strconv.Itoa(pt))
+func (d *Device) stats() PhoneStats {
+	d.mu.Lock()
+	b, accounts, call := d.conn, append([]*account(nil), d.accounts...), d.call
+	d.mu.Unlock()
+
+	s := PhoneStats{ID: short(d.id), Open: b != nil}
+	for _, a := range accounts {
+		info := a.info()
+		s.Accounts = append(s.Accounts, AccountStats{
+			Name: info.Name, Address: info.Address, State: info.State,
+		})
 	}
-	return strings.Join(names, ",")
+	if call != nil {
+		s.Call, s.Codec = call.describe()
+	}
+	if b != nil {
+		s.TxPackets = b.txPackets.Load()
+		s.RxPackets = b.rxPackets.Load()
+		s.Invalid = b.invalid.Load()
+		s.Dropped = b.dropped.Load()
+	}
+	return s
+}
+
+// itoa keeps the account ids short without dragging strconv through every
+// file that builds one.
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [8]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
+
+// codecsOf turns an account's audio_codecs preference into the order this
+// server offers them in. An empty preference offers everything.
+func codecsOf(a baresip.Account) []string {
+	if len(a.Codecs) == 0 {
+		return []string{audio.CodecOpus, audio.CodecPCMA, audio.CodecPCMU}
+	}
+	return a.Codecs
+}
+
+// serverOf is the address an account actually talks to, for the screen.
+func serverOf(a baresip.Account) string {
+	return a.Host + ":" + itoa(a.Port) + " " + strings.ToUpper(a.Transport)
 }

@@ -446,7 +446,7 @@ func TestSend(t *testing.T) {
 	// of it, so a test that wants to reach one asks for a plain one.
 	sender := NewSender(key, "mailto:ops@example.com", &http.Client{})
 	err = sender.Send(context.Background(), vectorSub(srv.URL+"/push/abc"),
-		[]byte(`{"room":"k7f3-9q2m-x4bt"}`),
+		[]byte(`{"phone":"k7f3-9q2m-x4bt"}`),
 		Options{TTL: 30 * time.Second, Urgency: "high", Topic: "k7f39q2mx4bt"})
 	if err != nil {
 		t.Fatal(err)
@@ -467,7 +467,7 @@ func TestSend(t *testing.T) {
 	if !strings.HasPrefix(got.auth, "vapid t=") {
 		t.Errorf("authorization is %q", got.auth)
 	}
-	if plain := open(t, uaPriv, mustDecode(t, vectorAuth), got.body); string(plain) != `{"room":"k7f3-9q2m-x4bt"}` {
+	if plain := open(t, uaPriv, mustDecode(t, vectorAuth), got.body); string(plain) != `{"phone":"k7f3-9q2m-x4bt"}` {
 		t.Errorf("the browser would read %q", plain)
 	}
 }
@@ -568,51 +568,51 @@ func TestStore(t *testing.T) {
 	sub := func(endpoint string) Subscription { return vectorSub(endpoint) }
 
 	if s.Has("k7f3-9q2m-x4bt") {
-		t.Error("an empty store knows a room")
+		t.Error("an empty store knows a phone")
 	}
 
-	s.Add("room-a", sub("https://push.example.net/1"))
-	s.Add("room-a", sub("https://push.example.net/1"))
-	if got := s.List("room-a"); len(got) != 1 {
+	s.Add("phone-a", sub("https://push.example.net/1"))
+	s.Add("phone-a", sub("https://push.example.net/1"))
+	if got := s.List("phone-a"); len(got) != 1 {
 		t.Errorf("the same endpoint twice made %d subscriptions", len(got))
 	}
-	if !s.Has("room-a") {
-		t.Error("the room it was just told about is unknown")
+	if !s.Has("phone-a") {
+		t.Error("the phone it was just told about is unknown")
 	}
 
-	s.Add("room-a", sub("https://push.example.net/2"))
-	s.Add("room-a", sub("https://push.example.net/3"))
-	got := s.List("room-a")
+	s.Add("phone-a", sub("https://push.example.net/2"))
+	s.Add("phone-a", sub("https://push.example.net/3"))
+	got := s.List("phone-a")
 	if len(got) != 2 {
-		t.Fatalf("a room holds %d subscriptions, want the cap of 2", len(got))
+		t.Fatalf("a phone holds %d subscriptions, want the cap of 2", len(got))
 	}
 	if got[0].Endpoint != "https://push.example.net/2" {
 		t.Errorf("the oldest was kept: %s", got[0].Endpoint)
 	}
 
-	// A third room evicts the one nobody has opened for longest.
-	s.Add("room-b", sub("https://push.example.net/4"))
-	s.Add("room-a", sub("https://push.example.net/5"))
-	s.Add("room-c", sub("https://push.example.net/6"))
-	if s.Has("room-b") {
-		t.Error("the least recently used room survived the cap")
+	// A third phone evicts the one nobody has opened for longest.
+	s.Add("phone-b", sub("https://push.example.net/4"))
+	s.Add("phone-a", sub("https://push.example.net/5"))
+	s.Add("phone-c", sub("https://push.example.net/6"))
+	if s.Has("phone-b") {
+		t.Error("the least recently used phone survived the cap")
 	}
-	if !s.Has("room-a") || !s.Has("room-c") {
-		t.Error("the recent rooms were dropped")
-	}
-
-	rooms, subs := s.Count()
-	if rooms != 2 || subs != 3 {
-		t.Errorf("count is %d rooms and %d subscriptions", rooms, subs)
+	if !s.Has("phone-a") || !s.Has("phone-c") {
+		t.Error("the recent phones were dropped")
 	}
 
-	s.Remove("room-c", "https://push.example.net/6")
-	if s.Has("room-c") {
-		t.Error("a room with nothing left in it is still there")
+	phones, subs := s.Count()
+	if phones != 2 || subs != 3 {
+		t.Errorf("count is %d phones and %d subscriptions", phones, subs)
+	}
+
+	s.Remove("phone-c", "https://push.example.net/6")
+	if s.Has("phone-c") {
+		t.Error("a phone with nothing left in it is still there")
 	}
 	// Removing what is not there is not an error, because a browser that has
 	// been forgotten will still say goodbye.
-	s.Remove("room-c", "https://push.example.net/6")
+	s.Remove("phone-c", "https://push.example.net/6")
 	s.Remove("nowhere", "https://push.example.net/9")
 }
 
@@ -623,12 +623,12 @@ func TestStoreIsConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			room := string(rune('a' + i%5))
-			s.Add(room, vectorSub("https://push.example.net/"+room))
-			s.List(room)
-			s.Has(room)
+			phone := string(rune('a' + i%5))
+			s.Add(phone, vectorSub("https://push.example.net/"+phone))
+			s.List(phone)
+			s.Has(phone)
 			s.Count()
-			s.Remove(room, "https://push.example.net/none")
+			s.Remove(phone, "https://push.example.net/none")
 		}(i)
 	}
 	wg.Wait()
@@ -669,9 +669,9 @@ func TestRingerRingsAndForgets(t *testing.T) {
 	store.Add("k7f3-9q2m-x4bt", vectorSub(srv.URL+"/gone"))
 
 	if !ringer.Subscribed("k7f3-9q2m-x4bt") {
-		t.Error("the room it was told about is not subscribed")
+		t.Error("the phone it was told about is not subscribed")
 	}
-	if n := ringer.Ring("k7f3-9q2m-x4bt", "Alice", "+31201234567"); n != 2 {
+	if n := ringer.Ring("k7f3-9q2m-x4bt", "Alice", "+31201234567", "Front desk"); n != 2 {
 		t.Errorf("rang %d browsers, want 2", n)
 	}
 	for i := 0; i < 2; i++ {
@@ -689,10 +689,14 @@ func TestRingerRingsAndForgets(t *testing.T) {
 	if err := json.Unmarshal(open(t, uaPriv, mustDecode(t, vectorAuth), body), &notice); err != nil {
 		t.Fatal(err)
 	}
-	if notice.Name != "Alice" || notice.Number != "+31201234567" {
+	// Who it is from, and which line it came in on: the notification is
+	// often all somebody sees before deciding whether to answer.
+	if notice.Name != "Alice" || notice.Number != "+31201234567" || notice.To != "Front desk" {
 		t.Errorf("the caller id came through as %+v", notice)
 	}
-	if notice.Room != "k7f3-9q2m-x4bt" || notice.URL != "/c/k7f3-9q2m-x4bt" {
+	// There is one address for the telephone, so that is where a tap on the
+	// notification goes: which phone this browser is, is the browser's own.
+	if notice.Phone != "k7f3-9q2m-x4bt" || notice.URL != "/" {
 		t.Errorf("the notice points at %+v", notice)
 	}
 
@@ -707,7 +711,7 @@ func TestRingerRingsAndForgets(t *testing.T) {
 	}
 	left := store.List("k7f3-9q2m-x4bt")
 	if len(left) != 1 || left[0].Endpoint != srv.URL+"/live" {
-		t.Errorf("after a 410 the room holds %v", left)
+		t.Errorf("after a 410 the phone holds %v", left)
 	}
 }
 
@@ -717,11 +721,11 @@ func TestRingerWithNobodyListening(t *testing.T) {
 		t.Fatal(err)
 	}
 	ringer := NewRinger(NewSender(key, "", &http.Client{}), NewStore(4, 4), 0, quietLogger())
-	if n := ringer.Ring("k7f3-9q2m-x4bt", "", ""); n != 0 {
-		t.Errorf("rang %d browsers in an empty room", n)
+	if n := ringer.Ring("k7f3-9q2m-x4bt", "", "", ""); n != 0 {
+		t.Errorf("rang %d browsers in an empty phone", n)
 	}
 	if ringer.Subscribed("k7f3-9q2m-x4bt") {
-		t.Error("an empty room reports subscribers")
+		t.Error("an empty phone reports subscribers")
 	}
 }
 

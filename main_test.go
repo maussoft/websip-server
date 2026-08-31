@@ -20,7 +20,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/hub"
+	"github.com/mevdschee/websocket-audio-server/internal/phone"
 	"github.com/mevdschee/websocket-audio-server/internal/push"
 	"github.com/mevdschee/websocket-audio-server/internal/ws"
 )
@@ -154,7 +154,7 @@ func (c *client) readJSON() map[string]any {
 // expect reads frames until one of the given type arrives.
 func (c *client) expect(typ string) map[string]any {
 	c.t.Helper()
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 20; i++ {
 		m := c.readJSON()
 		if m["type"] == typ {
 			return m
@@ -164,25 +164,17 @@ func (c *client) expect(typ string) map[string]any {
 	return nil
 }
 
-// expectBinary reads frames until an audio frame arrives, so control messages
-// arriving in between do not confuse the audio assertions.
-func (c *client) expectBinary() []byte {
+func (c *client) say(v any) {
 	c.t.Helper()
-	for i := 0; i < 10; i++ {
-		op, payload, err := c.readFrame()
-		if err != nil {
-			c.t.Fatalf("read: %v", err)
-		}
-		if op == ws.OpBinary {
-			return payload
-		}
-		if op != ws.OpText {
-			c.t.Fatalf("unexpected opcode %#x while waiting for audio", op)
-		}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		c.t.Fatal(err)
 	}
-	c.t.Fatal("no audio frame arrived")
-	return nil
+	c.write(ws.OpText, raw)
 }
+
+// testPhone is a phone id of the shape a browser makes for itself.
+const testPhone = "0123456789abcdef0123456789abcdef"
 
 func newTestServer(t *testing.T) string {
 	base, _ := newServer(t, nil)
@@ -209,20 +201,25 @@ func newServer(t *testing.T, ringer *push.Ringer) (string, *push.Ringer) {
 	if testing.Verbose() {
 		quiet = slog.New(slog.NewTextHandler(os.Stderr, nil))
 	}
-	h := hub.New(hub.Config{
-		Audio:        hub.AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000},
+	var pusher phone.Pusher
+	if ringer != nil {
+		pusher = ringer
+	}
+	phones := phone.New(phone.Config{
+		Audio:        phone.AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000},
+		RTPLow:       42000,
+		RTPHigh:      42040,
 		PingInterval: time.Hour,
+		Pusher:       pusher,
 		Logger:       quiet,
 	})
-	if ringer != nil {
-		h.SetRinger(ringer)
-	}
-	assets := fstest.MapFS{"call.html": {Data: []byte("<!doctype html>")}}
+	t.Cleanup(phones.Shutdown)
+	assets := fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}}
 	mux := routes(serverDeps{
-		hub:      h,
+		phones:   phones,
 		upgrader: &ws.Upgrader{MaxMessageSize: 8 << 10, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second},
 		webFS:    assets,
-		callPage: []byte("<!doctype html>"),
+		page:     []byte("<!doctype html>"),
 		ringer:   ringer,
 		build:    buildStamp(assets),
 		log:      quiet,
@@ -232,323 +229,169 @@ func newServer(t *testing.T, ringer *push.Ringer) (string, *push.Ringer) {
 	return srv.URL, ringer
 }
 
-// audioFrame builds a relayable message: the five byte header plus a valid
-// Opus packet. TOC 0x78 is config 15, one mono 20 ms fullband hybrid frame.
+// audioFrame builds a message the server will accept: the five byte header
+// plus a valid Opus packet. TOC 0x78 is config 15, one mono 20 ms fullband
+// hybrid frame.
 func audioFrame(seq uint32, payload ...byte) []byte {
-	msg := make([]byte, 5, 5+1+len(payload))
+	msg := make([]byte, 5, 6+len(payload))
 	msg[0] = 0x01
 	binary.BigEndian.PutUint32(msg[1:], seq)
 	msg = append(msg, 0x78)
 	return append(msg, payload...)
 }
 
-func TestAudioIsRelayedToTheOtherParty(t *testing.T) {
+// The socket is the whole of the telephone: it opens, it is greeted, and what
+// it is greeted with is what the page needs to build itself.
+func TestTheSocketGreetsTheBrowser(t *testing.T) {
 	base := newTestServer(t)
-	room := newRoomID()
+	c := dial(t, base, "/ws?p="+testPhone)
 
-	alice := dial(t, base, "/ws/"+room)
-	hello := alice.expect("hello")
-	if hello["room"] != room {
-		t.Fatalf("hello names room %v, want %v", hello["room"], room)
+	hello := c.expect("hello")
+	audio, _ := hello["audio"].(map[string]any)
+	if audio == nil || audio["sampleRate"] != float64(48000) || audio["frameMs"] != float64(20) {
+		t.Errorf("the browser was told to encode %v", hello["audio"])
 	}
-	if hello["peer"] != nil {
-		t.Fatalf("first party should be alone, got peer %v", hello["peer"])
-	}
-
-	bob := dial(t, base, "/ws/"+room)
-	bobHello := bob.expect("hello")
-	if bobHello["peer"] == nil {
-		t.Fatal("second party should see the first")
-	}
-	if got := alice.expect("peer-join"); got["peer"] != bobHello["self"] {
-		t.Fatalf("peer-join names %v, want %v", got["peer"], bobHello["self"])
-	}
-
-	sent := audioFrame(7, 0xde, 0xad, 0xbe, 0xef)
-	alice.write(ws.OpBinary, sent)
-
-	if got := bob.expectBinary(); string(got) != string(sent) {
-		t.Fatalf("relayed %x, want %x", got, sent)
+	if hello["maxAccounts"] == nil {
+		t.Error("the browser was not told how many accounts it may configure")
 	}
 }
 
-func TestMalformedOpusIsNotRelayed(t *testing.T) {
+// A phone id is a credential: anyone holding it can make that telephone ring.
+// The shape is all the server can check, and it checks it before anything else
+// happens.
+func TestOnlyAPhoneIDOfTheRightShapeIsAccepted(t *testing.T) {
 	base := newTestServer(t)
-	room := newRoomID()
+	for _, id := range []string{
+		"",
+		"short",
+		"0123456789abcdeg",                      // g is not hex
+		"0123456789ABCDEF0123456789ABCDEF",      // upper case is not the shape
+		strings.Repeat("a", 65),                 // longer than anything needs
+		"0123456789abcdef0123456789abcdef/../x", // a path, not an id
+	} {
+		res, err := http.Get(base + "/ws?p=" + url.QueryEscape(id))
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		res.Body.Close()
+		if res.StatusCode == http.StatusSwitchingProtocols {
+			t.Errorf("%q was accepted as a phone id", id)
+		}
+	}
+	if !validPhoneID(testPhone) {
+		t.Error("a plain hex id of the right length was refused")
+	}
+}
 
-	alice := dial(t, base, "/ws/"+room)
-	alice.expect("hello")
-	bob := dial(t, base, "/ws/"+room)
-	bob.expect("hello")
-	alice.expect("peer-join")
+// Relaying bytes nobody has looked at is how a server ends up forwarding
+// whatever anyone sends, so a malformed packet is dropped and counted, and the
+// connection carries on.
+func TestMalformedAudioIsDroppedAndCounted(t *testing.T) {
+	base := newTestServer(t)
+	c := dial(t, base, "/ws?p="+testPhone)
+	c.expect("hello")
 
 	// TOC 0x79 is frame count code 1: two frames of equal size, so the
 	// remaining payload must be even. Three bytes cannot be split in two.
-	bad := []byte{0x01, 0, 0, 0, 1, 0x79, 0xaa, 0xbb, 0xcc}
-	alice.write(ws.OpBinary, bad)
+	c.write(ws.OpBinary, []byte{0x01, 0, 0, 0, 1, 0x79, 0xaa, 0xbb, 0xcc})
+	// A type the protocol has no codec for.
+	c.write(ws.OpBinary, []byte{0x09, 0, 0, 0, 2, 0x11})
+	// A frame with a header and nothing behind it.
+	c.write(ws.OpBinary, []byte{0x01, 0, 0, 0, 3})
+	// And a good one behind them, which proves the connection survived.
+	c.write(ws.OpBinary, audioFrame(4, 0x11, 0x22))
 
-	// A good packet behind it proves the connection survived and that only the
-	// malformed one was dropped.
-	good := audioFrame(2, 0x11, 0x22)
-	alice.write(ws.OpBinary, good)
+	// The connection is still there and still answering.
+	c.say(map[string]any{"type": "accounts", "config": ""})
+	c.expect("accounts")
 
-	if got := bob.expectBinary(); string(got) != string(good) {
-		t.Fatalf("bob received %x, want the valid packet %x", got, good)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		stats := getStats(t, base)
+		if len(stats.Phones) == 1 && stats.Phones[0].Invalid == 3 && stats.Phones[0].RxPackets == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server counted %+v", stats.Phones)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
-func TestThirdPartyIsRefused(t *testing.T) {
-	base := newTestServer(t)
-	room := newRoomID()
+type statsBody struct {
+	Phones []struct {
+		ID        string `json:"id"`
+		Open      bool   `json:"open"`
+		RxPackets uint64 `json:"rxPackets"`
+		Invalid   uint64 `json:"invalid"`
+	} `json:"phones"`
+	Push struct {
+		Phones        int `json:"phones"`
+		Subscriptions int `json:"subscriptions"`
+	} `json:"push"`
+}
 
-	alice := dial(t, base, "/ws/"+room)
-	alice.expect("hello")
-	bob := dial(t, base, "/ws/"+room)
-	bob.expect("hello")
-
-	carol := dial(t, base, "/ws/"+room)
-	msg := carol.expect("error")
-	if msg["code"] != "room_full" {
-		t.Fatalf("third party got %v, want room_full", msg["code"])
-	}
-
-	op, payload, err := carol.readFrame()
+func getStats(t *testing.T, base string) statsBody {
+	t.Helper()
+	res, err := http.Get(base + "/api/stats")
 	if err != nil {
-		t.Fatalf("expected a close frame: %v", err)
+		t.Fatalf("get stats: %v", err)
 	}
-	if op != 0x8 {
-		t.Fatalf("expected close frame, got opcode %#x", op)
+	defer res.Body.Close()
+	var out statsBody
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatalf("decode stats: %v", err)
 	}
-	if code := binary.BigEndian.Uint16(payload); code != ws.CloseRoomFull {
-		t.Fatalf("closed with %d, want %d", code, ws.CloseRoomFull)
-	}
+	return out
 }
 
-func TestFirstPartyOwnsTheLine(t *testing.T) {
+// An account line that does not read comes back as an account with the reason
+// on it, over the same socket, without anything else having to happen.
+func TestAnAccountLineIsReadOverTheSocket(t *testing.T) {
 	base := newTestServer(t)
-	room := newRoomID()
+	c := dial(t, base, "/ws?p="+testPhone)
+	c.expect("hello")
 
-	alice := dial(t, base, "/ws/"+room)
-	if hello := alice.expect("hello"); hello["first"] != true {
-		t.Fatalf("the first party got first=%v, want true", hello["first"])
+	c.say(map[string]any{"type": "accounts", "config": "not an address"})
+	got := c.expect("accounts")
+	list, _ := got["list"].([]any)
+	if len(list) != 1 {
+		t.Fatalf("the list came back as %v", got["list"])
 	}
-
-	bob := dial(t, base, "/ws/"+room)
-	if hello := bob.expect("hello"); hello["first"] != false {
-		t.Fatalf("the second party got first=%v, want false", hello["first"])
+	first, _ := list[0].(map[string]any)
+	if first["state"] != "unreadable" || first["detail"] == "" {
+		t.Errorf("the line was reported as %v", first)
 	}
 }
 
-func TestLineOwnershipMovesWhenTheFirstPartyLeaves(t *testing.T) {
+// There is one address for the telephone and nothing in it: which phone this
+// browser is stays in the browser, so there is no URL to share or bookmark.
+func TestTheRootIsThePhone(t *testing.T) {
 	base := newTestServer(t)
-	room := newRoomID()
-
-	alice := dial(t, base, "/ws/"+room)
-	alice.expect("hello")
-	bob := dial(t, base, "/ws/"+room)
-	bob.expect("hello")
-	alice.expect("peer-join")
-
-	alice.conn.Close()
-	bob.expect("peer-leave")
-	if msg := bob.expect("role"); msg["first"] != true {
-		t.Fatalf("the remaining party got first=%v, want true", msg["first"])
+	res, err := noRedirect().Get(base + "/")
+	if err != nil {
+		t.Fatalf("get /: %v", err)
 	}
-
-	// And a newcomer is now the second party, not the first.
-	carol := dial(t, base, "/ws/"+room)
-	if hello := carol.expect("hello"); hello["first"] != false {
-		t.Fatalf("the newcomer got first=%v, want false", hello["first"])
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("/ returned %d, want the page itself", res.StatusCode)
+	}
+	if got := res.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("the page is cached as %q", got)
+	}
+	body, _ := io.ReadAll(res.Body)
+	if !strings.Contains(string(body), "<!doctype html>") {
+		t.Errorf("/ served %q", body)
 	}
 }
 
-func TestAReturningPartyReclaimsItsOwnSlot(t *testing.T) {
-	base := newTestServer(t)
-	room := newRoomID()
-	const aliceToken = "a1b2c3d4e5f60718"
-
-	alice := dial(t, base, "/ws/"+room+"?s="+aliceToken)
-	alice.expect("hello")
-	bob := dial(t, base, "/ws/"+room+"?s=00112233445566ff")
-	bob.expect("hello")
-	alice.expect("peer-join")
-
-	// Alice's phone moved from wifi to mobile data. Her old connection is
-	// still open as far as the server can tell, so a room that only counted
-	// its occupants would turn her away as a third party.
-	again := dial(t, base, "/ws/"+room+"?s="+aliceToken)
-	hello := again.expect("hello")
-	if hello["first"] != true {
-		t.Errorf("the returning party got first=%v, want the role it had", hello["first"])
-	}
-	if hello["peer"] == nil {
-		t.Error("the returning party should still see the other one")
-	}
-
-	// The connection she left behind is closed out rather than left to rot.
-	alice.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	for {
-		op, _, err := alice.readFrame()
-		if err != nil || op == 0x8 {
-			break
-		}
-	}
-
-	// And the other party was never told that anybody left, because nobody did.
-	bob.conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-	for {
-		op, payload, err := bob.readFrame()
-		if err != nil {
-			break
-		}
-		if op != ws.OpText {
-			continue
-		}
-		var msg map[string]any
-		if json.Unmarshal(payload, &msg) == nil && msg["type"] == "peer-leave" {
-			t.Fatal("the other party was told somebody left, but nobody did")
-		}
-	}
-}
-
-func TestPeerLeaveIsAnnounced(t *testing.T) {
-	base := newTestServer(t)
-	room := newRoomID()
-
-	alice := dial(t, base, "/ws/"+room)
-	alice.expect("hello")
-	bob := dial(t, base, "/ws/"+room)
-	bob.expect("hello")
-	alice.expect("peer-join")
-
-	bob.conn.Close()
-	if msg := alice.expect("peer-leave"); msg["peer"] == nil {
-		t.Fatal("peer-leave should name the party that left")
-	}
-}
-
-func TestMuteStateReachesTheOtherParty(t *testing.T) {
-	base := newTestServer(t)
-	room := newRoomID()
-
-	alice := dial(t, base, "/ws/"+room)
-	alice.expect("hello")
-	bob := dial(t, base, "/ws/"+room)
-	bob.expect("hello")
-	alice.expect("peer-join")
-
-	bob.write(ws.OpText, []byte(`{"type":"state","muted":true,"active":true}`))
-	msg := alice.expect("peer-state")
-	if msg["muted"] != true {
-		t.Fatalf("alice saw muted=%v, want true", msg["muted"])
-	}
-	if msg["active"] != true {
-		t.Fatalf("alice saw active=%v, want true", msg["active"])
-	}
-}
-
-func TestSeparateRoomsDoNotMix(t *testing.T) {
-	base := newTestServer(t)
-
-	alice := dial(t, base, "/ws/"+newRoomID())
-	alice.expect("hello")
-	bob := dial(t, base, "/ws/"+newRoomID())
-	bob.expect("hello")
-
-	alice.write(ws.OpBinary, audioFrame(1, 0x42))
-
-	// Nothing should reach an unrelated room.
-	bob.conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
-	if op, payload, err := bob.readFrame(); err == nil {
-		t.Fatalf("bob received opcode %#x %x from another room", op, payload)
-	}
-}
-
-func TestNewRoomIDIsAcceptedAndOthersAreNot(t *testing.T) {
-	seen := map[string]bool{}
-	for i := 0; i < 500; i++ {
-		id := newRoomID()
-		if !validRoomID(id) {
-			t.Fatalf("generated id %q fails its own validator", id)
-		}
-		if seen[id] {
-			t.Fatalf("generated a duplicate id %q", id)
-		}
-		seen[id] = true
-	}
-	for _, bad := range []string{"", "short", "k7f3-9q2m-x4b", "k7f3_9q2m_x4bt",
-		"K7F3-9Q2M-X4BT", "k7f3-9q2m-x4bti", "../../etc/passwd", "k7f3-9q2m-x4b0"} {
-		if validRoomID(bad) {
-			t.Errorf("validator accepted %q", bad)
-		}
-	}
-}
-
-func TestCallURLsAreMintedAndServed(t *testing.T) {
-	base := newTestServer(t)
-	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+func noRedirect() *http.Client {
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-
-	resp, err := c.Get(base + "/new")
-	if err != nil {
-		t.Fatalf("get /new: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusSeeOther {
-		t.Fatalf("/new returned %d, want 303", resp.StatusCode)
-	}
-	loc := resp.Header.Get("Location")
-	target, err := url.Parse(loc)
-	if err != nil {
-		t.Fatalf("/new redirected to %q: %v", loc, err)
-	}
-	id := strings.TrimPrefix(target.Path, "/c/")
-	if !validRoomID(id) {
-		t.Fatalf("/new redirected to %q, which is not a call URL", loc)
-	}
-	// The mark is what tells the page this call is its own rather than one it
-	// was sent, which is the difference between a telephone with a number and
-	// a telephone borrowing somebody else's.
-	if target.Query().Get(mintedParam) != "1" {
-		t.Errorf("/new redirected to %q without marking it as freshly minted", loc)
-	}
-
-	page, err := http.Get(base + loc)
-	if err != nil {
-		t.Fatalf("get %s: %v", loc, err)
-	}
-	defer page.Body.Close()
-	if page.StatusCode != http.StatusOK {
-		t.Fatalf("call page returned %d", page.StatusCode)
-	}
-
-	bad, err := http.Get(base + "/c/not-a-room")
-	if err != nil {
-		t.Fatalf("get bad room: %v", err)
-	}
-	defer bad.Body.Close()
-	if bad.StatusCode != http.StatusNotFound {
-		t.Fatalf("bogus call URL returned %d, want 404", bad.StatusCode)
-	}
-
-	// A QR code carrying a telephone line should also mint the room it is used
-	// in, so the query has to survive the hop to the call page.
-	hop, err := c.Get(base + "/new?sip=abc123&keep=1")
-	if err != nil {
-		t.Fatalf("get /new with a query: %v", err)
-	}
-	hop.Body.Close()
-	to, err := url.Parse(hop.Header.Get("Location"))
-	if err != nil {
-		t.Fatalf("/new redirected to something unparseable: %v", err)
-	}
-	if q := to.Query(); q.Get("sip") != "abc123" || q.Get("keep") != "1" {
-		t.Errorf("/new dropped the query, redirected to %q", to)
-	}
 }
 
-// ------------------------------------------------------------------ push ----
+// ----------------------------------------------------------- notifications --
 
 // subscriptionJSON is what PushManager.subscribe() hands a page. The keys are
 // the receiver's from the example in RFC 8291, which is a real P-256 point and
@@ -603,41 +446,39 @@ func TestPushKeyIsOffered(t *testing.T) {
 
 func TestPushSubscribeAndUnsubscribe(t *testing.T) {
 	base, ringer := newPushServer(t)
-	room := newRoomID()
 	origin := base
 
-	body := `{"room":"` + room + `","subscription":` + subscriptionJSON + `}`
+	body := `{"phone":"` + testPhone + `","subscription":` + subscriptionJSON + `}`
 	if res := postJSON(t, base+"/api/push/subscribe", origin, body); res.StatusCode != http.StatusNoContent {
 		t.Fatalf("subscribing returned %d, want 204", res.StatusCode)
 	}
-	if !ringer.Subscribed(room) {
+	if !ringer.Subscribed(testPhone) {
 		t.Fatal("the subscription was accepted but not kept")
 	}
 
 	// Twice is what a browser does, once per visit, and it must not pile up.
 	postJSON(t, base+"/api/push/subscribe", origin, body)
-	if got := len(ringer.Store().List(room)); got != 1 {
+	if got := len(ringer.Store().List(testPhone)); got != 1 {
 		t.Errorf("subscribing twice left %d subscriptions", got)
 	}
 
 	// The site the browser was on becomes the contact address in the token,
 	// so it has to survive being stored.
-	if got := ringer.Store().List(room)[0].Origin; got != origin {
+	if got := ringer.Store().List(testPhone)[0].Origin; got != origin {
 		t.Errorf("the origin was recorded as %q, want %q", got, origin)
 	}
 
-	drop := `{"room":"` + room + `","endpoint":"https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV"}`
+	drop := `{"phone":"` + testPhone + `","endpoint":"https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV"}`
 	if res := postJSON(t, base+"/api/push/unsubscribe", origin, drop); res.StatusCode != http.StatusNoContent {
 		t.Fatalf("unsubscribing returned %d, want 204", res.StatusCode)
 	}
-	if ringer.Subscribed(room) {
+	if ringer.Subscribed(testPhone) {
 		t.Error("the subscription outlived the browser asking to be forgotten")
 	}
 }
 
 func TestPushSubscribeRefusesTheRest(t *testing.T) {
 	base, ringer := newPushServer(t)
-	room := newRoomID()
 
 	cases := []struct {
 		name   string
@@ -645,11 +486,11 @@ func TestPushSubscribeRefusesTheRest(t *testing.T) {
 		body   string
 		want   int
 	}{
-		{"another site", "https://evil.example", `{"room":"` + room + `","subscription":` + subscriptionJSON + `}`, http.StatusForbidden},
-		{"not a room", base, `{"room":"nonsense","subscription":` + subscriptionJSON + `}`, http.StatusNotFound},
+		{"another site", "https://evil.example", `{"phone":"` + testPhone + `","subscription":` + subscriptionJSON + `}`, http.StatusForbidden},
+		{"not a phone", base, `{"phone":"nonsense","subscription":` + subscriptionJSON + `}`, http.StatusNotFound},
 		{"not json", base, `{`, http.StatusBadRequest},
-		{"http endpoint", base, `{"room":"` + room + `","subscription":{"endpoint":"http://push.example.net/x","keys":{"p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}}}`, http.StatusBadRequest},
-		{"keys that are not keys", base, `{"room":"` + room + `","subscription":{"endpoint":"https://push.example.net/x","keys":{"p256dh":"AAAA","auth":"AAAA"}}}`, http.StatusBadRequest},
+		{"http endpoint", base, `{"phone":"` + testPhone + `","subscription":{"endpoint":"http://push.example.net/x","keys":{"p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}}}`, http.StatusBadRequest},
+		{"keys that are not keys", base, `{"phone":"` + testPhone + `","subscription":{"endpoint":"https://push.example.net/x","keys":{"p256dh":"AAAA","auth":"AAAA"}}}`, http.StatusBadRequest},
 	}
 	for _, c := range cases {
 		res := postJSON(t, base+"/api/push/subscribe", c.origin, c.body)
@@ -657,12 +498,12 @@ func TestPushSubscribeRefusesTheRest(t *testing.T) {
 			t.Errorf("%s returned %d, want %d", c.name, res.StatusCode, c.want)
 		}
 	}
-	if rooms, subs := ringer.Store().Count(); rooms != 0 || subs != 0 {
-		t.Errorf("the store took something anyway: %d rooms, %d subscriptions", rooms, subs)
+	if phones, subs := ringer.Store().Count(); phones != 0 || subs != 0 {
+		t.Errorf("the store took something anyway: %d phones, %d subscriptions", phones, subs)
 	}
 
 	// A body big enough to be an attack rather than a subscription.
-	huge := `{"room":"` + room + `","subscription":"` + strings.Repeat("x", 8<<10) + `"}`
+	huge := `{"phone":"` + testPhone + `","subscription":"` + strings.Repeat("x", 8<<10) + `"}`
 	if res := postJSON(t, base+"/api/push/subscribe", base, huge); res.StatusCode != http.StatusBadRequest {
 		t.Errorf("an oversized body returned %d, want 400", res.StatusCode)
 	}
@@ -686,25 +527,11 @@ func TestPushRoutesAreAbsentWhenItIsOff(t *testing.T) {
 
 func TestStatsCountsSubscriptions(t *testing.T) {
 	base, _ := newPushServer(t)
-	room := newRoomID()
 	postJSON(t, base+"/api/push/subscribe", base,
-		`{"room":"`+room+`","subscription":`+subscriptionJSON+`}`)
+		`{"phone":"`+testPhone+`","subscription":`+subscriptionJSON+`}`)
 
-	res, err := http.Get(base + "/api/stats")
-	if err != nil {
-		t.Fatalf("get stats: %v", err)
-	}
-	defer res.Body.Close()
-	var stats struct {
-		Push struct {
-			Rooms         int `json:"rooms"`
-			Subscriptions int `json:"subscriptions"`
-		} `json:"push"`
-	}
-	if err := json.NewDecoder(res.Body).Decode(&stats); err != nil {
-		t.Fatal(err)
-	}
-	if stats.Push.Rooms != 1 || stats.Push.Subscriptions != 1 {
+	stats := getStats(t, base)
+	if stats.Push.Phones != 1 || stats.Push.Subscriptions != 1 {
 		t.Errorf("stats report %+v", stats.Push)
 	}
 }
@@ -792,15 +619,15 @@ func TestAnUnusableKeyDoesNotStopTheServer(t *testing.T) {
 		t.Error("a key that could not be written produced a ringer anyway")
 	}
 
-	// And the server still serves, with the push routes simply not there.
+	// And the telephone still serves, with the push routes simply not there.
 	base := newTestServer(t)
-	res, err := http.Get(base + "/new")
+	res, err := http.Get(base + "/")
 	if err != nil {
-		t.Fatalf("get /new: %v", err)
+		t.Fatalf("get /: %v", err)
 	}
 	res.Body.Close()
-	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusSeeOther {
-		t.Errorf("/new returned %d with no notifications", res.StatusCode)
+	if res.StatusCode != http.StatusOK {
+		t.Errorf("/ returned %d with no notifications", res.StatusCode)
 	}
 }
 
@@ -808,11 +635,11 @@ func TestNewRingerKeepsItsKey(t *testing.T) {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	path := filepath.Join(t.TempDir(), "vapid.key")
 
-	first := newRinger(pushConfig{path: path, maxRooms: 8, ttl: 30 * time.Second}, quiet)
+	first := newRinger(pushConfig{path: path, maxPhones: 8, ttl: 30 * time.Second}, quiet)
 	if first == nil {
 		t.Fatal("no ringer from a writable path")
 	}
-	second := newRinger(pushConfig{path: path, maxRooms: 8, ttl: 30 * time.Second}, quiet)
+	second := newRinger(pushConfig{path: path, maxPhones: 8, ttl: 30 * time.Second}, quiet)
 	if second == nil {
 		t.Fatal("no ringer on the second run")
 	}
@@ -827,10 +654,9 @@ func TestNewRingerKeepsItsKey(t *testing.T) {
 // hands back has to be what the push service actually said.
 func TestPushTest(t *testing.T) {
 	base, ringer := newPushServer(t)
-	room := newRoomID()
 
 	// Nothing subscribed: the honest answer is that there was nowhere to send.
-	res := postJSON(t, base+"/api/push/test", base, `{"room":"`+room+`"}`)
+	res := postJSON(t, base+"/api/push/test", base, `{"phone":"`+testPhone+`"}`)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("the test returned %d", res.StatusCode)
 	}
@@ -845,7 +671,7 @@ func TestPushTest(t *testing.T) {
 	}
 
 	// A push service that refuses says so, in its own words, all the way back
-	// to the settings screen.
+	// to the screen.
 	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the vapid key does not match this subscription", http.StatusForbidden)
 	}))
@@ -855,9 +681,9 @@ func TestPushTest(t *testing.T) {
 	sub.Endpoint = refusing.URL + "/push/abc"
 	sub.Keys.P256dh = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
 	sub.Keys.Auth = "BTBZMqHH6r4Tts7J_aSIgg"
-	ringer.Store().Add(room, sub)
+	ringer.Store().Add(testPhone, sub)
 
-	res = postJSON(t, base+"/api/push/test", base, `{"room":"`+room+`"}`)
+	res = postJSON(t, base+"/api/push/test", base, `{"phone":"`+testPhone+`"}`)
 	out.Tried = nil
 	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
 		t.Fatal(err)
@@ -878,12 +704,12 @@ func TestPushTest(t *testing.T) {
 
 	// And it is not a way for another site to make this one send anything.
 	if res := postJSON(t, base+"/api/push/test", "https://evil.example",
-		`{"room":"`+room+`"}`); res.StatusCode != http.StatusForbidden {
+		`{"phone":"`+testPhone+`"}`); res.StatusCode != http.StatusForbidden {
 		t.Errorf("a cross origin test returned %d", res.StatusCode)
 	}
 	if res := postJSON(t, base+"/api/push/test", base,
-		`{"room":"nonsense"}`); res.StatusCode != http.StatusNotFound {
-		t.Errorf("a test for a bogus room returned %d", res.StatusCode)
+		`{"phone":"nonsense"}`); res.StatusCode != http.StatusNotFound {
+		t.Errorf("a test for a bogus phone returned %d", res.StatusCode)
 	}
 }
 
@@ -891,16 +717,16 @@ func TestPushTest(t *testing.T) {
 // guess, so it has to change when the assets do and stay put when they do not.
 func TestBuildStamp(t *testing.T) {
 	one := fstest.MapFS{
-		"call.html": {Data: []byte("<!doctype html>")},
-		"app.js":    {Data: []byte("// one")},
+		"index.html": {Data: []byte("<!doctype html>")},
+		"app.js":     {Data: []byte("// one")},
 	}
 	same := fstest.MapFS{
-		"app.js":    {Data: []byte("// one")},
-		"call.html": {Data: []byte("<!doctype html>")},
+		"app.js":     {Data: []byte("// one")},
+		"index.html": {Data: []byte("<!doctype html>")},
 	}
 	other := fstest.MapFS{
-		"call.html": {Data: []byte("<!doctype html>")},
-		"app.js":    {Data: []byte("// two")},
+		"index.html": {Data: []byte("<!doctype html>")},
+		"app.js":     {Data: []byte("// two")},
 	}
 	if buildStamp(one) != buildStamp(same) {
 		t.Error("the same assets hashed differently")
@@ -910,9 +736,9 @@ func TestBuildStamp(t *testing.T) {
 	}
 	// A file added where there was none is a different build as well.
 	added := fstest.MapFS{
-		"call.html": {Data: []byte("<!doctype html>")},
-		"app.js":    {Data: []byte("// one")},
-		"sw.js":     {Data: []byte("// worker")},
+		"index.html": {Data: []byte("<!doctype html>")},
+		"app.js":     {Data: []byte("// one")},
+		"sw.js":      {Data: []byte("// worker")},
 	}
 	if buildStamp(one) == buildStamp(added) {
 		t.Error("an added asset did not change the build")
@@ -959,247 +785,32 @@ func TestVersionEndpoint(t *testing.T) {
 	}
 }
 
-// ------------------------------------- a call between two browsers ----------
-
-// pushCatcher is a push service that records what it was sent.
-type pushCatcher struct {
-	url  string
-	hits chan string
-}
-
-func newPushCatcher(t *testing.T) *pushCatcher {
-	t.Helper()
-	c := &pushCatcher{hits: make(chan string, 8)}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusCreated)
-		select {
-		case c.hits <- r.URL.Path:
-		default:
-		}
-	}))
-	t.Cleanup(srv.Close)
-	c.url = srv.URL
-	return c
-}
-
-// subscribe registers one device against a room, and hands back the endpoint
-// so a test can say which browser it belongs to.
-func (c *pushCatcher) subscribe(t *testing.T, ringer *push.Ringer, room, name string) string {
-	t.Helper()
-	var sub push.Subscription
-	sub.Endpoint = c.url + "/" + name
-	sub.Keys.P256dh = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
-	sub.Keys.Auth = "BTBZMqHH6r4Tts7J_aSIgg"
-	ringer.Store().Add(room, sub)
-	return sub.Endpoint
-}
-
-func (c *pushCatcher) rang(t *testing.T, d time.Duration) string {
-	t.Helper()
-	select {
-	case path := <-c.hits:
-		return path
-	case <-time.After(d):
-		return ""
-	}
-}
-
-// A call between two browsers has to reach a party whose page is shut, the
-// same as a telephone call does. Nobody is in the room to relay to, so the
-// notification is the only thing that can carry it.
-func TestCallingAnEmptyRoomRingsTheOtherParty(t *testing.T) {
-	base, ringer := newPushServer(t)
-	room := newRoomID()
-	catcher := newPushCatcher(t)
-	catcher.subscribe(t, ringer, room, "away")
-
-	caller := dial(t, base, "/ws/"+room)
-	caller.expect("hello")
-	caller.write(ws.OpText, []byte(`{"type":"state","active":true,"muted":false}`))
-	caller.write(ws.OpText, []byte(`{"type":"ring"}`))
-
-	if got := catcher.rang(t, 5*time.Second); got != "/away" {
-		t.Fatalf("the party who is not here was rung at %q, want /away", got)
-	}
-}
-
-// Going active is not the same as calling. Answering a ringing phone looks
-// identical from here, and so does picking the handset up to dial a number
-// down the telephone line, which must not set anybody's handset off.
-func TestGoingActiveAloneDoesNotRingAnybody(t *testing.T) {
-	base, ringer := newPushServer(t)
-	room := newRoomID()
-	catcher := newPushCatcher(t)
-	catcher.subscribe(t, ringer, room, "away")
-
-	caller := dial(t, base, "/ws/"+room)
-	caller.expect("hello")
-	caller.write(ws.OpText, []byte(`{"type":"state","active":true,"muted":false}`))
-
-	if got := catcher.rang(t, 500*time.Millisecond); got != "" {
-		t.Errorf("picking the handset up rang %q on its own", got)
-	}
-}
-
-// The caller is subscribed to their own room like everybody else, and a
-// telephone that notifies you about the call you are placing is worse than one
-// that says nothing.
-func TestTheCallerIsNotRungByTheirOwnCall(t *testing.T) {
-	base, ringer := newPushServer(t)
-	room := newRoomID()
-	catcher := newPushCatcher(t)
-	mine := catcher.subscribe(t, ringer, room, "mine")
-	catcher.subscribe(t, ringer, room, "theirs")
-
-	caller := dial(t, base, "/ws/"+room)
-	caller.expect("hello")
-	caller.write(ws.OpText, []byte(`{"type":"push","endpoint":"`+mine+`"}`))
-	caller.write(ws.OpText, []byte(`{"type":"ring"}`))
-
-	if got := catcher.rang(t, 5*time.Second); got != "/theirs" {
-		t.Fatalf("rang %q, want only the other party at /theirs", got)
-	}
-	if got := catcher.rang(t, 500*time.Millisecond); got != "" {
-		t.Errorf("the caller's own handset was rung at %q", got)
-	}
-}
-
-// Answering is not calling. The party who picks up a ringing phone must not
-// send a notification of their own back down the line.
-func TestAnsweringDoesNotRingAnybody(t *testing.T) {
-	base, ringer := newPushServer(t)
-	room := newRoomID()
-	catcher := newPushCatcher(t)
-	catcher.subscribe(t, ringer, room, "somebody")
-
-	caller := dial(t, base, "/ws/"+room)
-	caller.expect("hello")
-	caller.write(ws.OpText, []byte(`{"type":"state","active":true,"muted":false}`))
-	caller.write(ws.OpText, []byte(`{"type":"ring"}`))
-	if got := catcher.rang(t, 5*time.Second); got != "/somebody" {
-		t.Fatalf("the call was not announced: %q", got)
-	}
-
-	// The other party arrives and picks up. Its page knows it is answering and
-	// says nothing, and the server would refuse anyway with somebody already
-	// on the line.
-	answerer := dial(t, base, "/ws/"+room)
-	answerer.expect("hello")
-	answerer.write(ws.OpText, []byte(`{"type":"state","active":true,"muted":false}`))
-	answerer.write(ws.OpText, []byte(`{"type":"ring"}`))
-	if got := catcher.rang(t, 500*time.Millisecond); got != "" {
-		t.Errorf("answering rang %q", got)
-	}
-}
-
-// Anybody holding the call URL can ask for a room to be rung, so asking on a
-// loop must not turn somebody's handset into a doorbell.
-func TestRingingIsRateLimited(t *testing.T) {
-	base, ringer := newPushServer(t)
-	room := newRoomID()
-	catcher := newPushCatcher(t)
-	catcher.subscribe(t, ringer, room, "somebody")
-
-	caller := dial(t, base, "/ws/"+room)
-	caller.expect("hello")
-	for i := 0; i < 5; i++ {
-		caller.write(ws.OpText, []byte(`{"type":"ring"}`))
-	}
-	if got := catcher.rang(t, 5*time.Second); got != "/somebody" {
-		t.Fatalf("the call was not announced: %q", got)
-	}
-	if got := catcher.rang(t, 500*time.Millisecond); got != "" {
-		t.Errorf("asking again rang %q as well", got)
-	}
-}
-
-// ----------------------------------------------- whose call is whose --------
-
-// The app opens at the root, and the number it lands on has to be the same one
-// every time or it is not a telephone. Which call that is lives in the browser
-// beside the telephone account, so the root is a page that reads it rather
-// than a redirect the server could not work out.
-func TestTheRootIsTheLauncher(t *testing.T) {
-	base := newLauncherServer(t)
-
-	res, err := http.Get(base + "/")
-	if err != nil {
-		t.Fatalf("get /: %v", err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("/ returned %d, want the launcher", res.StatusCode)
-	}
-	if got := res.Header.Get("Cache-Control"); got != "no-store" {
-		t.Errorf("the launcher is cached: %q", got)
-	}
-	body, _ := io.ReadAll(res.Body)
-	page := string(body)
-	// It has to carry the same key the page writes, or the app opens on a
-	// call nobody put there.
-	if !strings.Contains(page, "websocket-audio-server.room") {
-		t.Error("the launcher does not read where the call is kept")
-	}
-	if !strings.Contains(page, "/new") {
-		t.Error("the launcher has no way to mint a first call")
-	}
-	// Nothing to fetch: it runs before anything else or it is pointless.
-	if strings.Contains(page, "<script src") || strings.Contains(page, "stylesheet") {
-		t.Error("the launcher waits for something to be fetched")
-	}
-}
-
-// newLauncherServer is the test server with the real launcher page in its
-// assets, since that is the thing under test.
-func newLauncherServer(t *testing.T) string {
-	t.Helper()
-	page, err := os.ReadFile("web/start.html")
-	if err != nil {
-		t.Fatalf("read the launcher: %v", err)
-	}
+// The service worker must never be served stale: a browser goes on running the
+// copy it has until it fetches a different one, and a handset can sit on a
+// worker from a deploy ago, ringing for nobody.
+func TestTheWorkerIsNotCached(t *testing.T) {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := hub.New(hub.Config{
-		Audio:        hub.AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000},
-		PingInterval: time.Hour,
-		Logger:       quiet,
-	})
 	assets := fstest.MapFS{
-		"call.html":  {Data: []byte("<!doctype html>")},
-		"start.html": {Data: page},
+		"index.html": {Data: []byte("<!doctype html>")},
+		"sw.js":      {Data: []byte("// worker")},
 	}
-	srv := httptest.NewServer(routes(serverDeps{
-		hub:      h,
-		upgrader: &ws.Upgrader{MaxMessageSize: 8 << 10, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second},
+	mux := routes(serverDeps{
+		phones:   phone.New(phone.Config{Logger: quiet}),
+		upgrader: &ws.Upgrader{},
 		webFS:    assets,
-		callPage: []byte("<!doctype html>"),
+		page:     []byte("<!doctype html>"),
 		build:    buildStamp(assets),
 		log:      quiet,
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL
-}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
 
-// Without the launcher there is still a server: an asset that went missing
-// should not leave the front door answering with nothing at all.
-func TestTheRootFallsBackToMintingOne(t *testing.T) {
-	base := newTestServer(t)
-	res, err := noRedirect().Get(base + "/")
+	res, err := http.Get(srv.URL + "/sw.js")
 	if err != nil {
-		t.Fatalf("get /: %v", err)
+		t.Fatalf("get worker: %v", err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusSeeOther {
-		t.Fatalf("/ returned %d with no launcher, want 303", res.StatusCode)
+	if got := res.Header.Get("Cache-Control"); got != "no-cache" {
+		t.Errorf("the worker is cached as %q", got)
 	}
-	if got := res.Header.Get("Location"); got != "/new" {
-		t.Errorf("/ fell back to %q", got)
-	}
-}
-
-// noRedirect is a client that reports a redirect rather than following it, so
-// a test can look at the hop itself.
-func noRedirect() *http.Client {
-	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
 }

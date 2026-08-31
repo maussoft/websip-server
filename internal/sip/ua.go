@@ -148,6 +148,8 @@ type Phone struct {
 	acct Account
 	log  *slog.Logger
 	h    Handler
+	// trace is where the messages go when the handler asked to see them.
+	trace func(out bool, m *Message)
 
 	tp Transport
 
@@ -238,7 +240,7 @@ func New(acct Account, h Handler, log *slog.Logger) *Phone {
 	if acct.Transport == "" {
 		acct.Transport = "udp"
 	}
-	return &Phone{
+	p := &Phone{
 		acct:     acct,
 		log:      log,
 		h:        h,
@@ -249,6 +251,10 @@ func New(acct Account, h Handler, log *slog.Logger) *Phone {
 		events:   make(chan func(), 64),
 		quit:     make(chan struct{}),
 	}
+	if t, ok := h.(Tracer); ok {
+		p.trace = t.Trace
+	}
+	return p
 }
 
 // Account returns the account this phone runs, with the password blanked so it
@@ -287,6 +293,9 @@ func (p *Phone) Start() error {
 		return err
 	}
 	p.tp = tp
+	if p.trace != nil {
+		p.tp = traced{Transport: tp, trace: p.trace}
+	}
 	p.advertised = tp.Local()
 	p.started = true
 	go p.dispatch()
@@ -631,6 +640,9 @@ func (p *Phone) reply(req *Message, m *Message, dst net.Addr) {
 
 func (p *Phone) receive(m *Message, from net.Addr) {
 	p.log.Debug("sip: received", "message", m.String())
+	if p.trace != nil {
+		p.trace(false, m)
+	}
 	if m.IsResponse() {
 		p.response(m)
 		return

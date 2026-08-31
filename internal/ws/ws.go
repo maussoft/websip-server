@@ -37,7 +37,8 @@ const (
 )
 
 // Close status codes. The 4000-4999 range is reserved for applications; this
-// project uses CloseRoomFull out of it.
+// project uses CloseTaken out of it, for the one case a browser has to tell
+// apart from a network that dropped: another connection took this phone.
 const (
 	CloseNormal        = 1000
 	CloseGoingAway     = 1001
@@ -49,7 +50,7 @@ const (
 	ClosePolicy        = 1008
 	CloseTooLarge      = 1009
 	CloseInternal      = 1011
-	CloseRoomFull      = 4001
+	CloseTaken         = 4001
 )
 
 var errProtocol = errors.New("ws: protocol error")

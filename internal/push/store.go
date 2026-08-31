@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// Store holds the subscriptions the browsers of a room have handed over.
+// Store holds the subscriptions the browsers of a phone have handed over.
 //
 // It is memory, like everything else here. A browser re-sends its subscription
 // every time it opens the page, so a restart costs at most the notifications
@@ -19,41 +19,41 @@ import (
 // nothing here worth the trouble of a file, and nothing here that should
 // outlive the process that was told it.
 type Store struct {
-	mu       sync.Mutex
-	rooms    map[string]*roomSubs
-	maxRooms int
-	perRoom  int
+	mu        sync.Mutex
+	phones    map[string]*phoneSubs
+	maxPhones int
+	perPhone  int
 }
 
-type roomSubs struct {
+type phoneSubs struct {
 	seen time.Time
 	subs []Subscription
 }
 
-// NewStore caps both how many rooms are remembered and how many browsers may
+// NewStore caps both how many phones are remembered and how many browsers may
 // subscribe to one, because everything in here arrives from outside.
-func NewStore(maxRooms, perRoom int) *Store {
-	if maxRooms <= 0 {
-		maxRooms = 4096
+func NewStore(maxPhones, perPhone int) *Store {
+	if maxPhones <= 0 {
+		maxPhones = 4096
 	}
-	if perRoom <= 0 {
-		perRoom = 8
+	if perPhone <= 0 {
+		perPhone = 8
 	}
-	return &Store{rooms: map[string]*roomSubs{}, maxRooms: maxRooms, perRoom: perRoom}
+	return &Store{phones: map[string]*phoneSubs{}, maxPhones: maxPhones, perPhone: perPhone}
 }
 
 // Add records a subscription, replacing any earlier one with the same
 // endpoint. A browser sends the same subscription on every page load, so this
-// is nearly always a no-op that only moves the room up the queue.
-func (s *Store) Add(room string, sub Subscription) {
+// is nearly always a no-op that only moves the phone up the queue.
+func (s *Store) Add(phone string, sub Subscription) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	r := s.rooms[room]
+	r := s.phones[phone]
 	if r == nil {
 		s.evict()
-		r = &roomSubs{}
-		s.rooms[room] = r
+		r = &phoneSubs{}
+		s.phones[phone] = r
 	}
 	r.seen = time.Now()
 	for i, existing := range r.subs {
@@ -63,18 +63,18 @@ func (s *Store) Add(room string, sub Subscription) {
 		}
 	}
 	r.subs = append(r.subs, sub)
-	if len(r.subs) > s.perRoom {
-		// The oldest goes. A room is two parties and a handful of devices
+	if len(r.subs) > s.perPhone {
+		// The oldest goes. A phone is two parties and a handful of devices
 		// between them; past that it is somebody collecting endpoints.
-		r.subs = r.subs[len(r.subs)-s.perRoom:]
+		r.subs = r.subs[len(r.subs)-s.perPhone:]
 	}
 }
 
-// Remove forgets one endpoint, and the room with it once it is the last.
-func (s *Store) Remove(room, endpoint string) {
+// Remove forgets one endpoint, and the phone with it once it is the last.
+func (s *Store) Remove(phone, endpoint string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.rooms[room]
+	r := s.phones[phone]
 	if r == nil {
 		return
 	}
@@ -86,55 +86,55 @@ func (s *Store) Remove(room, endpoint string) {
 	}
 	r.subs = kept
 	if len(r.subs) == 0 {
-		delete(s.rooms, room)
+		delete(s.phones, phone)
 	}
 }
 
-// List returns a copy of a room's subscriptions, so the caller can take its
+// List returns a copy of a phone's subscriptions, so the caller can take its
 // time over the network without holding the lock.
-func (s *Store) List(room string) []Subscription {
+func (s *Store) List(phone string) []Subscription {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.rooms[room]
+	r := s.phones[phone]
 	if r == nil {
 		return nil
 	}
 	return append([]Subscription(nil), r.subs...)
 }
 
-// Has reports whether anybody has asked to be told about a room.
-func (s *Store) Has(room string) bool {
+// Has reports whether anybody has asked to be told about a phone.
+func (s *Store) Has(phone string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.rooms[room]
+	r := s.phones[phone]
 	return r != nil && len(r.subs) > 0
 }
 
 // Count reports what is being held, for the stats endpoint.
-func (s *Store) Count() (rooms, subs int) {
+func (s *Store) Count() (phones, subs int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, r := range s.rooms {
+	for _, r := range s.phones {
 		subs += len(r.subs)
 	}
-	return len(s.rooms), subs
+	return len(s.phones), subs
 }
 
-// evict makes room for a new room by dropping the ones nobody has opened for
+// evict makes phone for a new phone by dropping the ones nobody has opened for
 // longest. The caller holds the lock.
 func (s *Store) evict() {
-	if len(s.rooms) < s.maxRooms {
+	if len(s.phones) < s.maxPhones {
 		return
 	}
-	ids := make([]string, 0, len(s.rooms))
-	for id := range s.rooms {
+	ids := make([]string, 0, len(s.phones))
+	for id := range s.phones {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool {
-		return s.rooms[ids[i]].seen.Before(s.rooms[ids[j]].seen)
+		return s.phones[ids[i]].seen.Before(s.phones[ids[j]].seen)
 	})
-	for _, id := range ids[:len(s.rooms)-s.maxRooms+1] {
-		delete(s.rooms, id)
+	for _, id := range ids[:len(s.phones)-s.maxPhones+1] {
+		delete(s.phones, id)
 	}
 }
 
@@ -142,12 +142,17 @@ func (s *Store) evict() {
 
 // Notice is what a service worker is handed. It is small on purpose: a push
 // message is encrypted but it still travels through somebody else's service,
-// so it carries the caller id and the room and not one thing more.
+// so it carries the caller id and the phone and not one thing more.
 type Notice struct {
-	Room   string `json:"room"`
+	Phone string `json:"phone"`
+	// Name and Number are the caller: who this call is from.
 	Name   string `json:"name,omitempty"`
 	Number string `json:"number,omitempty"`
-	URL    string `json:"url"`
+	// To is the account the call came in on: which of this telephone's lines
+	// is ringing. A person with several of them needs it before they decide
+	// whether to answer, and the notification is often all they will see.
+	To  string `json:"to,omitempty"`
+	URL string `json:"url"`
 	// Test marks the one somebody asked for from the settings screen, so the
 	// worker can say what it is rather than announcing a call that is not
 	// coming.
@@ -192,44 +197,25 @@ func (r *Ringer) Store() *Store { return r.store }
 // PublicKey is the application server key a browser needs to subscribe.
 func (r *Ringer) PublicKey() string { return r.sender.Key().Public() }
 
-// Subscribed reports whether a room has anybody listening for it.
-func (r *Ringer) Subscribed(room string) bool { return r.store.Has(room) }
+// Subscribed reports whether a phone has anybody listening for it.
+func (r *Ringer) Subscribed(phone string) bool { return r.store.Has(phone) }
 
-// Ring notifies every browser subscribed to a room and reports how many were
-// reached for. Zero means there is nothing out there to wake, which is what
-// tells a telephone line not to bother holding the call.
+// Ring notifies every browser subscribed to a phone and reports how many it
+// went to. Zero means there is nothing out there to wake, which is what tells
+// an arriving call not to bother holding on.
 //
 // The sends run in the background: a push service is somebody else's server on
 // the far side of the internet, and a telephone call cannot wait on it.
-func (r *Ringer) Ring(room, name, number string) int {
-	return r.RingExcept(room, name, number, "")
-}
-
-// RingExcept is Ring with one subscription left out: the one belonging to
-// whoever is placing the call. A browser calling the other party in its own
-// room is subscribed to that room like everybody else, and a telephone that
-// notifies you about the call you are making is worse than one that says
-// nothing at all.
-func (r *Ringer) RingExcept(room, name, number, except string) int {
-	subs := r.store.List(room)
-	if except != "" {
-		// List already handed back a copy, so this filters in place.
-		kept := subs[:0]
-		for _, sub := range subs {
-			if sub.Endpoint != except {
-				kept = append(kept, sub)
-			}
-		}
-		subs = kept
-	}
+func (r *Ringer) Ring(phone, name, number, to string) int {
+	subs := r.store.List(phone)
 	if len(subs) == 0 {
 		return 0
 	}
-	notice := Notice{Room: room, Name: name, Number: number, URL: "/c/" + room}
+	notice := Notice{Phone: phone, Name: name, Number: number, To: to, URL: "/"}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		r.deliver(ctx, room, notice, subs)
+		r.deliver(ctx, phone, notice, subs)
 	}()
 	return len(subs)
 }
@@ -241,16 +227,16 @@ func (r *Ringer) RingExcept(room, name, number, except string) int {
 // is standing in front of the settings screen wondering why their telephone is
 // silent, and the answer is nearly always a sentence the push service already
 // said out loud.
-func (r *Ringer) Test(ctx context.Context, room string) []Attempt {
-	subs := r.store.List(room)
+func (r *Ringer) Test(ctx context.Context, phone string) []Attempt {
+	subs := r.store.List(phone)
 	if len(subs) == 0 {
 		return nil
 	}
-	return r.deliver(ctx, room, Notice{Room: room, URL: "/c/" + room, Test: true}, subs)
+	return r.deliver(ctx, phone, Notice{Phone: phone, URL: "/", Test: true}, subs)
 }
 
 // deliver posts one notice to every subscription and reports how each went.
-func (r *Ringer) deliver(ctx context.Context, room string, notice Notice, subs []Subscription) []Attempt {
+func (r *Ringer) deliver(ctx context.Context, phone string, notice Notice, subs []Subscription) []Attempt {
 	body, err := json.Marshal(notice)
 	if err != nil {
 		return nil
@@ -258,9 +244,9 @@ func (r *Ringer) deliver(ctx context.Context, room string, notice Notice, subs [
 	opt := Options{
 		TTL:     r.ttl,
 		Urgency: "high",
-		// One ring per room replaces the last, so a handset that was off does
+		// One ring per phone replaces the last, so a handset that was off does
 		// not come back to a stack of calls that have all long since ended.
-		Topic: topicFor(room),
+		Topic: topicFor(phone),
 	}
 
 	var mu sync.Mutex
@@ -274,16 +260,16 @@ func (r *Ringer) deliver(ctx context.Context, room string, notice Notice, subs [
 			attempt := Attempt{Service: service}
 			switch err := r.sender.Send(ctx, sub, body, opt); {
 			case err == nil:
-				r.log.Info("push: rang a browser", "room", room, "service", service)
+				r.log.Info("push: rang a browser", "phone", phone, "service", service)
 			case errors.Is(err, ErrGone):
-				r.store.Remove(room, sub.Endpoint)
+				r.store.Remove(phone, sub.Endpoint)
 				attempt.Error = "the browser dropped this subscription"
 				r.log.Info("push: the subscription is gone, forgetting it",
-					"room", room, "service", service)
+					"phone", phone, "service", service)
 			default:
 				attempt.Error = err.Error()
 				r.log.Error("push: could not ring a browser",
-					"room", room, "service", service, "err", err)
+					"phone", phone, "service", service, "err", err)
 			}
 			mu.Lock()
 			out = append(out, attempt)
@@ -294,13 +280,13 @@ func (r *Ringer) deliver(ctx context.Context, room string, notice Notice, subs [
 	return out
 }
 
-// topicFor turns a room id into something RFC 8030 will accept as a Topic:
+// topicFor turns a phone id into something RFC 8030 will accept as a Topic:
 // up to 32 characters of the base64url alphabet, which the id already is once
 // the dashes that make it readable over the phone come out.
-func topicFor(room string) string {
-	out := make([]byte, 0, len(room))
-	for i := 0; i < len(room) && len(out) < 32; i++ {
-		c := room[i]
+func topicFor(phone string) string {
+	out := make([]byte, 0, len(phone))
+	for i := 0; i < len(phone) && len(out) < 32; i++ {
+		c := phone[i]
 		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
 			out = append(out, c)
 		}

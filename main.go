@@ -1,8 +1,10 @@
-// Command websocket-audio-server serves a two party audio call over a
-// WebSocket. Opening /new mints a random call URL; share that URL with the one
-// other party and the two browsers stream Opus to each other through this
-// process. The server relays packets, it never decodes them, so it needs no
-// cgo and no dependencies outside the standard library.
+// Command websocket-audio-server is a telephone in a browser.
+//
+// A page opens one WebSocket to this process, hands it the SIP accounts it was
+// configured with, and this server registers them. Calls that arrive ring the
+// page; the dialer places calls out over whichever account is picked. The
+// audio goes over that same socket, and the server never decodes any of it, so
+// it needs no cgo and no dependencies outside the standard library.
 package main
 
 import (
@@ -34,7 +36,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mevdschee/websocket-audio-server/internal/hub"
 	"github.com/mevdschee/websocket-audio-server/internal/phone"
 	"github.com/mevdschee/websocket-audio-server/internal/push"
 	"github.com/mevdschee/websocket-audio-server/internal/ws"
@@ -43,71 +44,23 @@ import (
 //go:embed web
 var embeddedWeb embed.FS
 
-// idAlphabet leaves out characters that are easy to misread when a call URL is
-// dictated over the phone: i, l, o, 0 and 1.
-const idAlphabet = "abcdefghjkmnpqrstuvwxyz23456789"
-
-const (
-	idGroups   = 3
-	idGroupLen = 4
-)
-
-// newRoomID returns an id like "k7f3-9q2m-x4bt", roughly 59 bits of entropy.
-func newRoomID() string {
-	n := idGroups * idGroupLen
-	out := make([]byte, 0, n+idGroups-1)
-	buf := make([]byte, 1)
-	for i := 0; i < n; i++ {
-		if i > 0 && i%idGroupLen == 0 {
-			out = append(out, '-')
-		}
-		// Rejection sampling keeps every character equally likely.
-		for {
-			if _, err := rand.Read(buf); err != nil {
-				panic("no entropy available: " + err.Error())
-			}
-			if int(buf[0]) < 256-256%len(idAlphabet) {
-				out = append(out, idAlphabet[int(buf[0])%len(idAlphabet)])
-				break
-			}
-		}
-	}
-	return string(out)
-}
-
-// validToken checks the reconnect token a browser supplies to identify itself
-// across a change of network. It is opaque to the server, so only its shape
-// matters: enough to be unguessable, short enough not to be a place to put
-// anything else.
-func validToken(t string) bool {
-	if len(t) < 8 || len(t) > 64 {
+// validPhoneID checks the identifier a browser gives itself.
+//
+// It is generated in the browser and kept in its local storage; the server
+// never issues one and never writes one down. It is opaque here, so only its
+// shape matters: enough of it to be unguessable, because anyone who has it can
+// make that telephone ring, and short enough not to be a place to put anything
+// else.
+func validPhoneID(id string) bool {
+	if len(id) < 16 || len(id) > 64 {
 		return false
 	}
-	for i := 0; i < len(t); i++ {
-		c := t[i]
+	for i := 0; i < len(id); i++ {
+		c := id[i]
 		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
 			continue
 		}
 		return false
-	}
-	return true
-}
-
-// validRoomID checks the shape of an id from a URL before it reaches the hub.
-func validRoomID(id string) bool {
-	if len(id) != idGroups*idGroupLen+idGroups-1 {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		if (i+1)%(idGroupLen+1) == 0 {
-			if id[i] != '-' {
-				return false
-			}
-			continue
-		}
-		if !strings.ContainsRune(idAlphabet, rune(id[i])) {
-			return false
-		}
 	}
 	return true
 }
@@ -119,13 +72,13 @@ func main() {
 	keyFile := flag.String("key", "", "TLS key file")
 	selfTLS := flag.Bool("tls", false, "serve https with a self-signed certificate generated at startup")
 	tlsHosts := flag.String("tls-hosts", "localhost,127.0.0.1,::1", "comma separated names and IPs to put in the self-signed certificate")
-	maxRooms := flag.Int("max-rooms", 1024, "maximum concurrent calls, 0 for unlimited")
+	maxPhones := flag.Int("max-phones", 1024, "how many browsers may hold accounts at once, 0 for unlimited")
+	maxAccounts := flag.Int("max-accounts", 10, "how many SIP accounts one browser may configure")
 	bitrate := flag.Int("bitrate", 24000, "Opus bitrate in bits per second")
 	frameMs := flag.Int("frame-ms", 20, "Opus frame duration in milliseconds")
-	sipEnabled := flag.Bool("sip", true, "let a browser register this server as a SIP phone")
 	sipPorts := flag.String("sip-rtp", "40000-40200", "UDP port range for call audio")
 	sipHost := flag.String("sip-host", "", "public address to advertise to the SIP server, when it cannot be worked out")
-	sipPark := flag.Duration("sip-park", 24*time.Hour, "how long to keep a telephone line registered after its page closes, so a call can still wake it")
+	sipPark := flag.Duration("sip-park", 24*time.Hour, "how long to keep the accounts registered after their page closes, so a call can still wake it")
 	sipRing := flag.Duration("sip-ring", 30*time.Second, "how long to hold an incoming call ringing while a notified phone wakes up")
 	pushEnabled := flag.Bool("push", true, "let a browser subscribe to be notified when its telephone rings")
 	pushKey := flag.String("push-key", defaultKeyPath(), "file holding the VAPID keypair, generated on first use")
@@ -148,17 +101,11 @@ func main() {
 		webFS = sub
 	}
 
-	h := hub.New(hub.Config{
-		Audio: hub.AudioConfig{
-			SampleRate: 48000,
-			Channels:   1,
-			FrameMs:    *frameMs,
-			Bitrate:    *bitrate,
-		},
-		MaxRooms:     *maxRooms,
-		PingInterval: 10 * time.Second,
-		Logger:       log,
-	})
+	low, high, err := parsePortRange(*sipPorts)
+	if err != nil {
+		log.Error("bad -sip-rtp range", "err", err)
+		os.Exit(1)
+	}
 
 	var ringer *push.Ringer
 	if *pushEnabled {
@@ -166,57 +113,49 @@ func main() {
 			path:       *pushKey,
 			subject:    *pushSubject,
 			allowLocal: *pushLocal,
-			maxRooms:   *maxRooms,
+			maxPhones:  *maxPhones,
 			ttl:        *sipRing,
 		}, log)
 	}
-	// A call between two browsers has to reach a party whose page is shut just
-	// as a telephone call does, and the hub is where that call is placed.
+	// A typed nil in an interface is not nil, and a phone that thinks it has
+	// somewhere to push would ring nobody, forever.
+	var pusher phone.Pusher
 	if ringer != nil {
-		h.SetRinger(ringer)
+		pusher = ringer
 	}
 
-	// The telephone line. Nothing registers anywhere until a browser hands
-	// over an account, so this only builds the machinery that would.
-	var lines *phone.Manager
-	if *sipEnabled {
-		low, high, err := parsePortRange(*sipPorts)
-		if err != nil {
-			log.Error("bad -sip-rtp range", "err", err)
-			os.Exit(1)
-		}
-		// A typed nil in an interface is not nil, and a line that thinks it
-		// has somewhere to push would ring nobody, forever.
-		var pusher phone.Pusher
-		if ringer != nil {
-			pusher = ringer
-		}
-		lines = phone.New(h, phone.Config{
-			RTPLow:     low,
-			RTPHigh:    high,
-			PublicHost: *sipHost,
+	phones := phone.New(phone.Config{
+		Audio: phone.AudioConfig{
+			SampleRate: 48000,
+			Channels:   1,
 			FrameMs:    *frameMs,
 			Bitrate:    *bitrate,
-			Park:       *sipPark,
-			RingWait:   *sipRing,
-			Pusher:     pusher,
-			Logger:     log,
-		})
-		h.SetLines(lines)
-		log.Info("sip enabled", "rtp_ports", *sipPorts, "park", *sipPark)
-	}
+		},
+		RTPLow:       low,
+		RTPHigh:      high,
+		PublicHost:   *sipHost,
+		MaxAccounts:  *maxAccounts,
+		MaxPhones:    *maxPhones,
+		PingInterval: 10 * time.Second,
+		Park:         *sipPark,
+		RingWait:     *sipRing,
+		Pusher:       pusher,
+		Logger:       log,
+	})
+	log.Info("sip ready", "rtp_ports", *sipPorts, "park", *sipPark, "max_accounts", *maxAccounts)
 
 	upgrader := &ws.Upgrader{
-		// An Opus packet at these settings is well under 200 bytes; 8 KiB is
-		// generous and still refuses anything that looks like an attack.
+		// An Opus packet at these settings is well under 200 bytes, and the
+		// accounts text is a few lines of SIP addresses; 8 KiB is generous and
+		// still refuses anything that looks like an attack.
 		MaxMessageSize: 8 << 10,
 		ReadTimeout:    30 * time.Second,
 		WriteTimeout:   10 * time.Second,
 	}
 
-	callPage, err := fs.ReadFile(webFS, "call.html")
+	page, err := fs.ReadFile(webFS, "index.html")
 	if err != nil && !*dev {
-		log.Error("call.html missing from assets", "err", err)
+		log.Error("index.html missing from assets", "err", err)
 		os.Exit(1)
 	}
 
@@ -224,11 +163,11 @@ func main() {
 	log.Info("serving web assets", "build", build, "revision", revision())
 
 	mux := routes(serverDeps{
-		hub:      h,
+		phones:   phones,
 		upgrader: upgrader,
 		webFS:    webFS,
 		dev:      *dev,
-		callPage: callPage,
+		page:     page,
 		ringer:   ringer,
 		build:    build,
 		log:      log,
@@ -266,7 +205,7 @@ func main() {
 		if useTLS {
 			scheme = "https"
 		}
-		log.Info("listening", "addr", *addr, "url", scheme+"://localhost"+*addr+"/new")
+		log.Info("listening", "addr", *addr, "url", scheme+"://localhost"+*addr+"/")
 		var err error
 		if useTLS {
 			// Empty strings make ListenAndServeTLS use TLSConfig.Certificates.
@@ -284,9 +223,7 @@ func main() {
 	log.Info("shutting down")
 	// Unregister first. A registrar that is not told keeps sending calls at a
 	// process that has gone, and the caller hears nothing at all.
-	if lines != nil {
-		lines.Shutdown()
-	}
+	phones.Shutdown()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
@@ -311,7 +248,7 @@ func parsePortRange(s string) (low, high int, err error) {
 	return low, high, nil
 }
 
-// selfSignedCert mints a certificate for the given names so a call can be
+// selfSignedCert mints a certificate for the given names so a phone can be
 // tested over https on a hostname the browser would otherwise refuse to treat
 // as a secure context. It returns the SHA-256 fingerprint for verification.
 func selfSignedCert(hosts []string) (tls.Certificate, string, error) {
@@ -407,11 +344,11 @@ func revision() string {
 // serverDeps is everything the HTTP routes need, gathered so tests can build
 // the same handler main does.
 type serverDeps struct {
-	hub      *hub.Hub
+	phones   *phone.Manager
 	upgrader *ws.Upgrader
 	webFS    fs.FS
 	dev      bool
-	callPage []byte
+	page     []byte
 	ringer   *push.Ringer
 	build    string
 	log      *slog.Logger
@@ -422,7 +359,7 @@ type pushConfig struct {
 	path       string
 	subject    string
 	allowLocal bool
-	maxRooms   int
+	maxPhones  int
 	ttl        time.Duration
 }
 
@@ -447,7 +384,7 @@ func newRinger(cfg pushConfig, log *slog.Logger) *push.Ringer {
 	}
 	sender := push.NewSender(key, cfg.subject, push.Client(cfg.allowLocal))
 	log.Info("push enabled", "key", key.Public())
-	return push.NewRinger(sender, push.NewStore(cfg.maxRooms, 8), cfg.ttl, log)
+	return push.NewRinger(sender, push.NewStore(cfg.maxPhones, 8), cfg.ttl, log)
 }
 
 // defaultKeyPath is where the push keypair lives when nobody says otherwise.
@@ -496,43 +433,14 @@ func siteOrigin(r *http.Request) string {
 	return scheme + "://" + r.Host
 }
 
-// mintedParam marks a call URL this server has just handed out, as against one
-// somebody was given by the person they are calling.
-//
-// Which call belongs to this browser is kept in the browser, beside the
-// telephone account, so the server cannot look it up and does not try. What it
-// can say is which calls it has just minted, and that is the one thing the
-// page cannot work out for itself: a fresh call URL and one somebody sent over
-// look exactly alike.
-const mintedParam = "new"
-
-// minted is where /new sends a browser: a fresh call, carrying whatever the
-// request arrived with, and the mark that says the id is this browser's own.
-func minted(id string, r *http.Request) string {
-	q := r.URL.Query()
-	q.Set(mintedParam, "1")
-	return "/c/" + id + "?" + q.Encode()
-}
-
 // overTLS reports whether the browser is talking https, which behind a proxy
 // only the forwarded header can say.
 func overTLS(r *http.Request) bool {
 	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 }
 
-// withQuery carries the query string across a redirect. A telephone line can
-// be handed to the page in one, and the code that carries it should be able to
-// mint a room as well, rather than naming one that everybody who scans it then
-// shares.
-func withQuery(path string, r *http.Request) string {
-	if r.URL.RawQuery == "" {
-		return path
-	}
-	return path + "?" + r.URL.RawQuery
-}
-
-// routes wires the four things this server does: mint a call URL, serve the
-// call page, carry the audio, and report what it is carrying.
+// routes wires the three things this server does: serve the telephone, carry
+// its calls, and report what it is carrying.
 func routes(d serverDeps) *http.ServeMux {
 	mux := http.NewServeMux()
 
@@ -554,38 +462,14 @@ func routes(d serverDeps) *http.ServeMux {
 		w.Write(b)
 	})
 
-	// The bare root is the app being opened. Which call is this browser's own
-	// is kept in the browser, so this is a page that reads it and goes there
-	// rather than a redirect: the server has nothing to redirect to. It is the
-	// whole of that page, so the call is one navigation away.
+	// The telephone. There is one page and one address for it: which phone
+	// this browser is, is kept in the browser, so there is nothing in the URL
+	// to be shared, bookmarked, or read over somebody's shoulder.
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		page, err := fs.ReadFile(d.webFS, "start.html")
-		if err != nil {
-			http.Redirect(w, r, withQuery("/new", r), http.StatusSeeOther)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Write(page)
-	})
-
-	// Asking for a new call, which becomes this browser's own in place of
-	// whichever one was.
-	mux.HandleFunc("GET /new", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		http.Redirect(w, r, minted(newRoomID(), r), http.StatusSeeOther)
-	})
-
-	// The call page itself. Both parties open the same URL.
-	mux.HandleFunc("GET /c/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !validRoomID(r.PathValue("id")) {
-			http.NotFound(w, r)
-			return
-		}
-		page := d.callPage
+		page := d.page
 		if d.dev {
 			// Reread on every request so edits show up without a restart.
-			if b, err := fs.ReadFile(d.webFS, "call.html"); err == nil {
+			if b, err := fs.ReadFile(d.webFS, "index.html"); err == nil {
 				page = b
 			}
 		}
@@ -594,25 +478,20 @@ func routes(d serverDeps) *http.ServeMux {
 		w.Write(page)
 	})
 
-	// The audio transport.
-	mux.HandleFunc("GET /ws/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id := r.PathValue("id")
-		if !validRoomID(id) {
-			http.NotFound(w, r)
+	// The one socket. Accounts, registrations, the SIP log, the caller id and
+	// the audio all travel on it.
+	mux.HandleFunc("GET /ws", func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("p")
+		if !validPhoneID(id) {
+			http.Error(w, "that is not a phone", http.StatusBadRequest)
 			return
-		}
-		// Identifies the browser rather than the connection, so one that
-		// changed network can take its own slot back.
-		token := r.URL.Query().Get("s")
-		if !validToken(token) {
-			token = ""
 		}
 		conn, err := d.upgrader.Upgrade(w, r)
 		if err != nil {
 			d.log.Info("handshake failed", "err", err, "addr", r.RemoteAddr)
 			return
 		}
-		d.hub.Serve(id, token, conn)
+		d.phones.Serve(id, conn)
 	})
 
 	// What is actually running here. One curl, and no more guessing at whether
@@ -630,10 +509,10 @@ func routes(d serverDeps) *http.ServeMux {
 	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		out := map[string]any{"rooms": d.hub.Snapshot()}
+		out := map[string]any{"phones": d.phones.Snapshot()}
 		if d.ringer != nil {
-			rooms, subs := d.ringer.Store().Count()
-			out["push"] = map[string]int{"rooms": rooms, "subscriptions": subs}
+			phones, subs := d.ringer.Store().Count()
+			out["push"] = map[string]int{"phones": phones, "subscriptions": subs}
 		}
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
@@ -641,8 +520,9 @@ func routes(d serverDeps) *http.ServeMux {
 	})
 
 	// Notifications, so a telephone can ring a page that is asleep or shut.
-	// The room id is the credential here as it is everywhere else in this
-	// program: knowing the call URL is what entitles you to be told about it.
+	// The phone id is the credential here: knowing it is what entitles you to
+	// be told about that telephone, and it never leaves the browser except to
+	// come here.
 	if d.ringer != nil {
 		// The application server key. A browser has to hand this to
 		// PushManager.subscribe, and so does the service worker when the
@@ -659,14 +539,14 @@ func routes(d serverDeps) *http.ServeMux {
 				return
 			}
 			var body struct {
-				Room string            `json:"room"`
-				Sub  push.Subscription `json:"subscription"`
+				Phone string            `json:"phone"`
+				Sub   push.Subscription `json:"subscription"`
 			}
 			if err := readJSON(w, r, &body); err != nil {
 				http.Error(w, "that is not a subscription", http.StatusBadRequest)
 				return
 			}
-			if !validRoomID(body.Room) {
+			if !validPhoneID(body.Phone) {
 				http.NotFound(w, r)
 				return
 			}
@@ -675,8 +555,8 @@ func routes(d serverDeps) *http.ServeMux {
 				return
 			}
 			body.Sub.Origin = siteOrigin(r)
-			d.ringer.Store().Add(body.Room, body.Sub)
-			d.log.Info("push: a browser subscribed", "room", body.Room)
+			d.ringer.Store().Add(body.Phone, body.Sub)
+			d.log.Info("push: a browser subscribed")
 			w.WriteHeader(http.StatusNoContent)
 		})
 
@@ -690,16 +570,16 @@ func routes(d serverDeps) *http.ServeMux {
 				return
 			}
 			var body struct {
-				Room string `json:"room"`
+				Phone string `json:"phone"`
 			}
-			if err := readJSON(w, r, &body); err != nil || !validRoomID(body.Room) {
+			if err := readJSON(w, r, &body); err != nil || !validPhoneID(body.Phone) {
 				http.NotFound(w, r)
 				return
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 			defer cancel()
-			tried := d.ringer.Test(ctx, body.Room)
-			d.log.Info("push: a browser asked for a test", "room", body.Room, "sent", len(tried))
+			tried := d.ringer.Test(ctx, body.Phone)
+			d.log.Info("push: a browser asked for a test", "sent", len(tried))
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Cache-Control", "no-store")
 			json.NewEncoder(w).Encode(map[string]any{"tried": tried})
@@ -711,18 +591,18 @@ func routes(d serverDeps) *http.ServeMux {
 				return
 			}
 			var body struct {
-				Room     string `json:"room"`
+				Phone    string `json:"phone"`
 				Endpoint string `json:"endpoint"`
 			}
 			if err := readJSON(w, r, &body); err != nil {
 				http.Error(w, "that is not an endpoint", http.StatusBadRequest)
 				return
 			}
-			if !validRoomID(body.Room) {
+			if !validPhoneID(body.Phone) {
 				http.NotFound(w, r)
 				return
 			}
-			d.ringer.Store().Remove(body.Room, body.Endpoint)
+			d.ringer.Store().Remove(body.Phone, body.Endpoint)
 			w.WriteHeader(http.StatusNoContent)
 		})
 	}
