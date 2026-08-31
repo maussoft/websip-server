@@ -230,11 +230,14 @@
   }
   .line-pick:focus { outline: none; border-color: #3a5a7d; }
   .line-pick:disabled { opacity: .5; }
+  /* The picker only appears when there is something to pick, so the number
+     takes its spacing from whichever of the two is above it. */
+  .line-pick:not([hidden]) + .dialer { margin-top: 8px; }
 
   /* Stretch, not centre: the key takes its height from the field it stands
      beside, which is what keeps the two the same size. */
   .dialer {
-    margin-top: 8px;
+    margin-top: 12px;
     display: flex;
     align-items: stretch;
     gap: 8px;

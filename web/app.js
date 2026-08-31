@@ -931,18 +931,14 @@ function renderPicker() {
     o.textContent = 'from: ' + a.name;
     pick.append(o);
   }
-  if (options.length === 0) {
-    const o = document.createElement('option');
-    o.value = '';
-    o.textContent = accounts.length ? 'no line is up yet' : 'no accounts configured';
-    pick.append(o);
-  }
   if (options.some((a) => a.id === wanted)) pick.value = wanted;
   else if (options.length) dialFrom = pick.value = options[0].id;
   else dialFrom = '';
-  // With one line there is nothing to choose, and a select that cannot be
-  // changed is still worth showing: it says which line the call goes out on.
-  pick.disabled = options.length < 2 || call.state !== 'idle';
+  // With one line there is nothing to choose, and a control with one choice in
+  // it is a control in the way. With none there is nothing to choose either,
+  // and the status line is already saying so.
+  pick.hidden = options.length < 2;
+  pick.disabled = call.state !== 'idle';
 }
 
 function renderGateLead() {

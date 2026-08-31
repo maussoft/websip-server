@@ -370,9 +370,9 @@ function check(name, ok, detail) {
   check('and the keypad comes alive',
         els['pad'].children.every((b) => !b.disabled) && els['number'].disabled === false,
         'all enabled');
-  check('the dialer knows which line it is calling from',
-        els['account-pick'].children.length === 1 &&
-        els['account-pick'].children[0].textContent === 'from: Front desk',
+  check('with one line there is nothing to pick, so no picker',
+        els['account-pick'].hidden === true &&
+        els['account-pick'].children.length === 1,
         els['account-pick'].children.map((o) => o.textContent).join(','));
 
   // ---- the sip log --------------------------------------------------------
@@ -490,8 +490,10 @@ function check(name, ok, detail) {
   check('both accounts get a row of their own',
         els['account-list'].children.length === 2,
         String(els['account-list'].children.length));
-  check('and both can be called from',
-        els['account-pick'].children.length === 2,
+  check('and now that there is a choice, the picker appears',
+        els['account-pick'].hidden === false &&
+        els['account-pick'].children.length === 2 &&
+        els['account-pick'].children[0].textContent === 'from: Front desk',
         els['account-pick'].children.map((o) => o.textContent).join(','));
   check('an outbound only line still counts as up',
         els['account-list'].children[1].className.includes('on'),
@@ -558,6 +560,8 @@ function check(name, ok, detail) {
   check('and the keypad goes dead with it',
         els['pad'].children.every((b) => b.disabled) && els['number'].value === '',
         'all disabled');
+  check('and with no line up there is no picker either',
+        els['account-pick'].hidden === true, 'hidden');
 
   // ---- being told about a call with the page closed -----------------------
   // Notifications are not a setting. With the permission already given the

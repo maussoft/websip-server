@@ -259,9 +259,9 @@ figures, the line to call from, the number, the keypad, and the keys. The green
 key places the call and answers one; it turns into a red key that hangs up. Beside it are mute and an output picker. A timer runs while the call
 is up, and the status line along the foot says where the call stands.
 
-With more than one account there is a picker above the number saying which line
-the call goes out on. With one it says the same thing and cannot be changed,
-which is still worth reading.
+With more than one line up there is a picker above the number saying which one
+the call goes out on. With one line there is nothing to pick, so there is no
+picker: a control with a single choice in it is a control in the way.
 
 Building the audio graph inside the click that dials or answers is also what
 keeps the autoplay policy out of the way. A page that already holds a
