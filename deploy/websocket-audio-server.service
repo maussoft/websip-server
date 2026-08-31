@@ -14,15 +14,20 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/websocket-audio-server -addr 127.0.0.1:8080
+ExecStart=/usr/local/bin/websocket-audio-server -addr 127.0.0.1:8080 \
+    -state ${STATE_DIRECTORY}/state.json
 Restart=on-failure
 RestartSec=2
 
-# The one file it keeps is the VAPID keypair the push notifications are signed
-# with, which has to survive a restart or every browser that subscribed has to
-# subscribe again. StateDirectory gives it somewhere to put it and sets
-# $STATE_DIRECTORY, which is where the server looks. Everything else is
-# embedded in the binary or held in memory.
+# Two files are kept here. The VAPID keypair the push notifications are signed
+# with has to survive a restart or every browser that subscribed has to
+# subscribe again. The state file holds the accounts and the subscriptions, so
+# that a restart does not silence every telephone until somebody opens the page
+# again; it has SIP passwords in it and is written 0600. Drop the -state flag
+# and the server keeps nothing, which is the default when it is run by hand.
+#
+# StateDirectory gives it somewhere to put both and sets $STATE_DIRECTORY.
+# Everything else is embedded in the binary or held in memory.
 StateDirectory=websocket-audio-server
 StateDirectoryMode=0700
 

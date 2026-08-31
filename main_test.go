@@ -22,6 +22,7 @@ import (
 
 	"github.com/mevdschee/websocket-audio-server/internal/phone"
 	"github.com/mevdschee/websocket-audio-server/internal/push"
+	"github.com/mevdschee/websocket-audio-server/internal/state"
 	"github.com/mevdschee/websocket-audio-server/internal/ws"
 )
 
@@ -177,7 +178,7 @@ func (c *client) say(v any) {
 const testPhone = "0123456789abcdef0123456789abcdef"
 
 func newTestServer(t *testing.T) string {
-	base, _ := newServer(t, nil)
+	base, _, _ := newServer(t, nil)
 	return base
 }
 
@@ -192,10 +193,11 @@ func newPushServer(t *testing.T) (string, *push.Ringer) {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ringer := push.NewRinger(push.NewSender(key, "", &http.Client{}),
 		push.NewStore(8, 4), 30*time.Second, quiet)
-	return newServer(t, ringer)
+	base, r, _ := newServer(t, ringer)
+	return base, r
 }
 
-func newServer(t *testing.T, ringer *push.Ringer) (string, *push.Ringer) {
+func newServer(t *testing.T, ringer *push.Ringer) (string, *push.Ringer, *phone.Manager) {
 	t.Helper()
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if testing.Verbose() {
@@ -226,7 +228,7 @@ func newServer(t *testing.T, ringer *push.Ringer) (string, *push.Ringer) {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return srv.URL, ringer
+	return srv.URL, ringer, phones
 }
 
 // audioFrame builds a message the server will accept: the five byte header
@@ -813,4 +815,107 @@ func TestTheWorkerIsNotCached(t *testing.T) {
 	if got := res.Header.Get("Cache-Control"); got != "no-cache" {
 		t.Errorf("the worker is cached as %q", got)
 	}
+}
+
+// A restart is what the state file is for. A browser configures an account and
+// subscribes; what the server was holding is written down; and a server with
+// nothing but that file puts it all back, without the browser having said a
+// word. That is the difference between a telephone and one that works until
+// the next deploy.
+func TestStateSurvivesARestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Port 9 is discard, so this registers nowhere and stays "registering".
+	// Where the account went is not the question; whether it comes back is.
+	const config = `"Front desk" <sip:1001:secret@127.0.0.1:9>`
+
+	base, ringer, phones := newServer(t, newRingerFor(t))
+	postJSON(t, base+"/api/push/subscribe", base,
+		`{"phone":"`+testPhone+`","subscription":`+subscriptionJSON+`}`)
+
+	c := dial(t, base, "/ws?p="+testPhone)
+	c.expect("hello")
+	c.say(map[string]any{"type": "accounts", "config": config})
+	c.expect("accounts")
+
+	f := state.Open(path, quiet)
+	if err := f.Save(collect(phones, ringer)); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	// What was written is the account, password and all. That is the cost of
+	// the feature, and it is worth a test so nobody is surprised by it.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "secret") {
+		t.Error("the state file does not hold what this test says it does")
+	}
+
+	// A second server, with nothing but the file.
+	next := phone.New(phone.Config{
+		Audio:   phone.AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000},
+		RTPLow:  42400,
+		RTPHigh: 42420,
+		Park:    time.Hour,
+		Pusher:  ringer,
+		Logger:  quiet,
+	})
+	t.Cleanup(next.Shutdown)
+
+	restore(f, next, ringer, quiet)
+
+	got := next.Snapshot()
+	if len(got) != 1 {
+		t.Fatalf("after the restart the server holds %d phones", len(got))
+	}
+	if len(got[0].Accounts) != 1 || got[0].Accounts[0].Name != "Front desk" {
+		t.Errorf("the account came back as %+v", got[0].Accounts)
+	}
+	if got[0].Open {
+		t.Error("it came back with a browser attached, which there is not")
+	}
+}
+
+// A phone with nothing to notify is not brought back, because a registration
+// held for a browser that cannot be woken only means a caller waiting on a
+// telephone that is never going to ring. It is the rule a page closing already
+// goes through, and a restart should look like nothing happened.
+func TestAPhoneWithNoSubscriptionIsNotBroughtBack(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	f := state.Open(path, quiet)
+	if err := f.Save([]state.Phone{{
+		ID:       testPhone,
+		Accounts: `"Front desk" <sip:1001:secret@127.0.0.1:9>`,
+		Seen:     time.Now(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	next := phone.New(phone.Config{
+		RTPLow: 42440, RTPHigh: 42460, Park: time.Hour,
+		Pusher: newRingerFor(t), Logger: quiet,
+	})
+	t.Cleanup(next.Shutdown)
+	restore(f, next, newRingerFor(t), quiet)
+
+	if got := next.Snapshot(); len(got) != 0 {
+		t.Errorf("it came back anyway: %+v", got)
+	}
+}
+
+// newRingerFor is a ringer with a key of its own, for tests that need one.
+func newRingerFor(t *testing.T) *push.Ringer {
+	t.Helper()
+	key, _, err := push.LoadKey(filepath.Join(t.TempDir(), "vapid.key"))
+	if err != nil {
+		t.Fatalf("push key: %v", err)
+	}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return push.NewRinger(push.NewSender(key, "", &http.Client{}),
+		push.NewStore(8, 4), 30*time.Second, quiet)
 }

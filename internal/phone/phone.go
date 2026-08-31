@@ -36,12 +36,16 @@ import (
 
 // Config is how the operator, rather than the browser, sets the server up.
 type Config struct {
-	Audio        AudioConfig
-	RTPLow       int    // lowest UDP port to put call audio on
-	RTPHigh      int    // highest
-	PublicHost   string // override for the address put in SDP and Contact
-	MaxAccounts  int    // how many accounts one browser may configure
-	MaxPhones    int    // how many browsers at once, 0 for unlimited
+	Audio       AudioConfig
+	RTPLow      int    // lowest UDP port to put call audio on
+	RTPHigh     int    // highest
+	PublicHost  string // override for the address put in SDP and Contact
+	MaxAccounts int    // how many accounts one browser may configure
+	// MaxPhones is how many browsers may hold accounts at once, and zero is
+	// no limit. An idle phone is a socket, a few hundred bytes and a
+	// registration refreshed every few minutes, so the honest ceiling is the
+	// machine's rather than a number chosen in advance.
+	MaxPhones    int
 	PingInterval time.Duration
 	Logger       *slog.Logger
 
@@ -60,6 +64,10 @@ type Config struct {
 	// Pusher wakes a browser that is not on the other end of a socket, or is
 	// but is asleep. Nil means a call can only ring a page that is open.
 	Pusher Pusher
+
+	// Changed is called after a browser's accounts change, off every lock. It
+	// is nil unless the server was given somewhere to keep state.
+	Changed func()
 }
 
 // Pusher is the notification service seen from here.
@@ -204,6 +212,11 @@ type Device struct {
 	config   string   // the accounts text exactly as the browser last sent it
 	call     *call    // the one call this browser can be on
 	park     *time.Timer
+	// seen is when a browser was last on the other end of this. It is what
+	// decides whether the accounts are worth bringing back after a restart:
+	// a phone nobody has opened for longer than Park would not have been held
+	// anyway, and the file should not resurrect it.
+	seen time.Time
 }
 
 // acct is one line of one browser's configuration: what that browser calls the
@@ -229,7 +242,7 @@ func (a *acct) label() string {
 }
 
 func newDevice(m *Manager, id string) *Device {
-	d := &Device{m: m, id: id, log: m.log.With("phone", short(id))}
+	d := &Device{m: m, id: id, log: m.log.With("phone", short(id)), seen: time.Now()}
 	d.trace = newTraceLog(func(l TraceLine) {
 		d.send(traceMsg{Type: "sip", Lines: []TraceLine{l}})
 	})
@@ -256,6 +269,7 @@ func (d *Device) attach(b *browser) {
 	d.mu.Lock()
 	old := d.conn
 	d.conn = b
+	d.seen = time.Now()
 	if d.park != nil {
 		d.park.Stop()
 		d.park = nil
@@ -303,6 +317,7 @@ func (d *Device) detach(b *browser) {
 		return
 	}
 	d.conn = nil
+	d.seen = time.Now()
 	call := d.call
 	empty := len(d.accounts) == 0
 	d.mu.Unlock()
@@ -437,6 +452,94 @@ func (d *Device) configure(text string) {
 			itoa(over) + " were left out")
 	}
 	d.report()
+	d.m.changed()
+}
+
+// changed says a browser's accounts moved, so anything keeping state can write
+// them down.
+func (m *Manager) changed() {
+	if m.cfg.Changed != nil {
+		m.cfg.Changed()
+	}
+}
+
+// ------------------------------------------------------- across a restart --
+
+// Saved is one browser as it survives a restart. The accounts are the text it
+// last handed over, which is everything needed to put the registrations back.
+type Saved struct {
+	ID       string
+	Accounts string
+	Seen     time.Time
+}
+
+// Export is every browser worth writing down. One with no accounts is not:
+// there would be nothing to bring back.
+func (m *Manager) Export() []Saved {
+	m.mu.Lock()
+	devices := make([]*Device, 0, len(m.devices))
+	for _, d := range m.devices {
+		devices = append(devices, d)
+	}
+	m.mu.Unlock()
+
+	out := make([]Saved, 0, len(devices))
+	for _, d := range devices {
+		d.mu.Lock()
+		config, seen := d.config, d.seen
+		if d.conn != nil {
+			// It is open right now, so now is when it was last seen.
+			seen = time.Now()
+		}
+		d.mu.Unlock()
+		if strings.TrimSpace(config) == "" {
+			continue
+		}
+		out = append(out, Saved{ID: d.id, Accounts: config, Seen: seen})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// Restore brings a browser's accounts back after a restart, in the state they
+// would have been in had the process never stopped: registered, with no page
+// attached, and counting down the rest of Park.
+//
+// It reports false for a phone not worth bringing back, which is one that has
+// been gone longer than Park would have held it. A restart is not a reason to
+// give a telephone more time than it had.
+func (m *Manager) Restore(s Saved) bool {
+	if strings.TrimSpace(s.Accounts) == "" {
+		return false
+	}
+	left := m.cfg.Park - time.Since(s.Seen)
+	if m.cfg.Park <= 0 || left <= 0 {
+		return false
+	}
+
+	m.mu.Lock()
+	if m.devices[s.ID] != nil {
+		m.mu.Unlock()
+		return false
+	}
+	if m.cfg.MaxPhones > 0 && len(m.devices) >= m.cfg.MaxPhones {
+		m.mu.Unlock()
+		return false
+	}
+	d := newDevice(m, s.ID)
+	d.seen = s.Seen
+	m.devices[s.ID] = d
+	m.mu.Unlock()
+
+	// The same path a browser takes, which is what makes this a restore and
+	// not a second way of starting a registration.
+	d.configure(s.Accounts)
+
+	d.mu.Lock()
+	d.park = time.AfterFunc(left, func() { d.expire() })
+	d.mu.Unlock()
+	d.log.Info("brought this phone back", "for", left.Round(time.Second))
+	return true
 }
 
 // join puts a browser on the registration for an account, starting one if this

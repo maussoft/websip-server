@@ -13,16 +13,39 @@ import (
 
 // Store holds the subscriptions the browsers of a phone have handed over.
 //
-// It is memory, like everything else here. A browser re-sends its subscription
-// every time it opens the page, so a restart costs at most the notifications
-// that would have arrived before somebody next opened the call; there is
-// nothing here worth the trouble of a file, and nothing here that should
-// outlive the process that was told it.
+// It is memory. A browser re-sends its subscription every time it opens the
+// page, so losing it costs the notifications between a restart and somebody
+// next opening the page. That is a real cost on a machine that gets deployed
+// to, which is what Changed and All are for: an operator who asked for a state
+// file gets these written down with everything else.
 type Store struct {
+	// Changed is called after anything in here has changed, off the lock. It
+	// is nil unless the server was given somewhere to keep state.
+	Changed func()
+
 	mu        sync.Mutex
 	phones    map[string]*phoneSubs
 	maxPhones int
 	perPhone  int
+}
+
+// changed says something moved, without holding the lock while it says it.
+func (s *Store) changed() {
+	if s.Changed != nil {
+		s.Changed()
+	}
+}
+
+// All is every subscription this server is holding, by phone. It is what goes
+// into a state file, so it carries the whole subscription and not a summary.
+func (s *Store) All() map[string][]Subscription {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string][]Subscription, len(s.phones))
+	for id, p := range s.phones {
+		out[id] = append([]Subscription(nil), p.subs...)
+	}
+	return out
 }
 
 type phoneSubs struct {
@@ -32,6 +55,11 @@ type phoneSubs struct {
 
 // NewStore caps both how many phones are remembered and how many browsers may
 // subscribe to one, because everything in here arrives from outside.
+//
+// This is the one place in the program that is still bounded by a number
+// somebody picked. A phone costs a WebSocket, which the operating system
+// already limits; a subscription costs an unauthenticated POST, which nothing
+// limits, so this store keeps its ceiling.
 func NewStore(maxPhones, perPhone int) *Store {
 	if maxPhones <= 0 {
 		maxPhones = 4096
@@ -46,6 +74,7 @@ func NewStore(maxPhones, perPhone int) *Store {
 // endpoint. A browser sends the same subscription on every page load, so this
 // is nearly always a no-op that only moves the phone up the queue.
 func (s *Store) Add(phone string, sub Subscription) {
+	defer s.changed()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -72,6 +101,7 @@ func (s *Store) Add(phone string, sub Subscription) {
 
 // Remove forgets one endpoint, and the phone with it once it is the last.
 func (s *Store) Remove(phone, endpoint string) {
+	defer s.changed()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.phones[phone]

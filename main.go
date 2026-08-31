@@ -38,6 +38,7 @@ import (
 
 	"github.com/mevdschee/websocket-audio-server/internal/phone"
 	"github.com/mevdschee/websocket-audio-server/internal/push"
+	"github.com/mevdschee/websocket-audio-server/internal/state"
 	"github.com/mevdschee/websocket-audio-server/internal/ws"
 )
 
@@ -72,7 +73,8 @@ func main() {
 	keyFile := flag.String("key", "", "TLS key file")
 	selfTLS := flag.Bool("tls", false, "serve https with a self-signed certificate generated at startup")
 	tlsHosts := flag.String("tls-hosts", "localhost,127.0.0.1,::1", "comma separated names and IPs to put in the self-signed certificate")
-	maxPhones := flag.Int("max-phones", 1024, "how many browsers may hold accounts at once, 0 for unlimited")
+	maxPhones := flag.Int("max-phones", 0, "how many browsers may hold accounts at once, 0 for no limit")
+	maxSubscribed := flag.Int("max-subscribed", 10000, "how many phones to remember notification subscriptions for; this one is fed by unauthenticated posts, so it is bounded")
 	maxAccounts := flag.Int("max-accounts", 10, "how many SIP accounts one browser may configure")
 	bitrate := flag.Int("bitrate", 24000, "Opus bitrate in bits per second")
 	frameMs := flag.Int("frame-ms", 20, "Opus frame duration in milliseconds")
@@ -84,6 +86,7 @@ func main() {
 	pushKey := flag.String("push-key", defaultKeyPath(), "file holding the VAPID keypair, generated on first use")
 	pushSubject := flag.String("push-subject", "", "contact address for the VAPID token, a mailto: or https: url; empty uses the site the browser subscribed on")
 	pushLocal := flag.Bool("push-local", false, "allow push endpoints on private addresses, for a push service on a test bench")
+	statePath := flag.String("state", "", "file to keep accounts and subscriptions in, so a restart does not silence every phone; empty keeps nothing, and the file has SIP passwords in it")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -113,7 +116,7 @@ func main() {
 			path:       *pushKey,
 			subject:    *pushSubject,
 			allowLocal: *pushLocal,
-			maxPhones:  *maxPhones,
+			maxPhones:  *maxSubscribed,
 			ttl:        *sipRing,
 		}, log)
 	}
@@ -122,6 +125,20 @@ func main() {
 	var pusher phone.Pusher
 	if ringer != nil {
 		pusher = ringer
+	}
+
+	// Somewhere to keep what a restart would otherwise cost. It is off unless
+	// asked for, because the accounts have SIP passwords in them and a server
+	// that has never been told to keep state should never write one down.
+	var keeper *state.Keeper
+	var stateFile *state.File
+	if *statePath != "" {
+		stateFile = state.Open(*statePath, log)
+	}
+	touch := func() {
+		if keeper != nil {
+			keeper.Touch()
+		}
 	}
 
 	phones := phone.New(phone.Config{
@@ -140,9 +157,22 @@ func main() {
 		Park:         *sipPark,
 		RingWait:     *sipRing,
 		Pusher:       pusher,
+		Changed:      touch,
 		Logger:       log,
 	})
 	log.Info("sip ready", "rtp_ports", *sipPorts, "park", *sipPark, "max_accounts", *maxAccounts)
+
+	if stateFile != nil {
+		if ringer != nil {
+			ringer.Store().Changed = touch
+		}
+		restore(stateFile, phones, ringer, log)
+		keeper = state.NewKeeper(stateFile, func() []state.Phone {
+			return collect(phones, ringer)
+		}, 2*time.Second, log)
+		log.Info("keeping state", "path", *statePath)
+		log.Info("the state file holds the SIP accounts, passwords and all; it is written 0600")
+	}
 
 	upgrader := &ws.Upgrader{
 		// An Opus packet at these settings is well under 200 bytes, and the
@@ -221,7 +251,12 @@ func main() {
 
 	<-ctx.Done()
 	log.Info("shutting down")
-	// Unregister first. A registrar that is not told keeps sending calls at a
+	// Write before unregistering, because Shutdown empties the manager and
+	// there would be nothing left to write down afterwards.
+	if keeper != nil {
+		keeper.Stop()
+	}
+	// Unregister next. A registrar that is not told keeps sending calls at a
 	// process that has gone, and the caller hears nothing at all.
 	phones.Shutdown()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -237,6 +272,67 @@ func displayHost(addr string) string {
 		return "localhost" + addr
 	}
 	return addr
+}
+
+// collect is everything worth surviving a restart, gathered from the two
+// places that hold it.
+func collect(phones *phone.Manager, ringer *push.Ringer) []state.Phone {
+	var subs map[string][]push.Subscription
+	if ringer != nil {
+		subs = ringer.Store().All()
+	}
+	saved := phones.Export()
+	out := make([]state.Phone, 0, len(saved))
+	for _, s := range saved {
+		out = append(out, state.Phone{
+			ID: s.ID, Accounts: s.Accounts, Seen: s.Seen, Subs: subs[s.ID],
+		})
+	}
+	return out
+}
+
+// restore puts back what the last run was holding.
+//
+// The subscriptions go in first, because whether an account is worth bringing
+// back is decided by whether there is anywhere to notify: a registration held
+// for a browser that cannot be woken only means a caller waits on it. That is
+// the same rule a page closing goes through, which is the point. A restart
+// should look, from the outside, like nothing happened.
+func restore(f *state.File, phones *phone.Manager, ringer *push.Ringer, log *slog.Logger) {
+	saved, err := f.Load()
+	if err != nil {
+		log.Error("could not read the state file, carrying on without it",
+			"path", f.Path(), "err", err)
+		return
+	}
+	if len(saved) == 0 {
+		return
+	}
+	back, skipped := 0, 0
+	for _, p := range saved {
+		if !validPhoneID(p.ID) {
+			continue
+		}
+		if ringer != nil {
+			for _, sub := range p.Subs {
+				if sub.Valid() == nil {
+					ringer.Store().Add(p.ID, sub)
+				}
+			}
+		}
+		if ringer == nil || !ringer.Subscribed(p.ID) {
+			// Nothing to wake, so holding the registration would only mean a
+			// caller waiting on a telephone that cannot ring.
+			skipped++
+			continue
+		}
+		if phones.Restore(phone.Saved{ID: p.ID, Accounts: p.Accounts, Seen: p.Seen}) {
+			back++
+		} else {
+			skipped++
+		}
+	}
+	log.Info("read the state file", "path", f.Path(), "phones", back, "skipped", skipped)
 }
 
 // parsePortRange reads a "low-high" pair of UDP ports for call audio.

@@ -138,10 +138,18 @@ func TestTheSipLogReachesTheBrowser(t *testing.T) {
 
 // A page that opens later is handed what it missed. An account that went red
 // an hour ago has to be explainable when somebody finally looks.
+//
+// It needs somewhere to be notified, because that is what holds the phone
+// while the page is shut. With nothing to wake, the accounts are given up the
+// moment the browser goes and there is nothing left to have a log.
 func TestAPageThatOpensLaterGetsTheLogItMissed(t *testing.T) {
-	bn := newBench(t, testPhoneID, 41320)
+	bn := newBenchWith(t, testPhoneID, 41320, func(c *Config) {
+		c.Park = time.Minute
+		c.Pusher = newFakePusher(true)
+	})
 
 	bn.b.Close(0, "")
+	waitFor(t, 3*time.Second, func() bool { return bn.m.parked(testPhoneID) })
 	b := bn.open()
 
 	b.await(t, "sip", func(m map[string]any) bool {

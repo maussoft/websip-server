@@ -26,9 +26,17 @@ a real hostname needs https:
 a test you are willing to click the warning through. With a certificate of your
 own, point `-cert` and `-key` at it instead and there is no warning to click.
 
-Useful flags: `-addr`, `-bitrate`, `-frame-ms`, `-max-accounts` (10),
-`-max-phones` (1024), and `-dev` to serve the web assets from disk instead of
-the copy embedded in the binary.
+Useful flags: `-addr`, `-bitrate`, `-frame-ms`, `-max-accounts` (10), `-dev` to
+serve the web assets from disk instead of the copy embedded in the binary, and
+`-state` to keep what a restart would otherwise cost.
+
+`-max-phones` is 0, which is no limit. An idle telephone is a socket, a few
+hundred bytes and a registration refreshed every few minutes, so the honest
+ceiling is the machine's rather than a number chosen in advance. The one thing
+still bounded by a number is `-max-subscribed` (10000), which is how many
+phones' notification subscriptions are remembered: a phone costs a WebSocket,
+which the operating system already limits, but a subscription costs an
+unauthenticated POST, which nothing does.
 
 For the telephone: `-sip-rtp` sets the UDP port range call audio runs on
 (`40000-40200` by default) and `-sip-host` overrides the address advertised to
@@ -87,9 +95,10 @@ looking fine and then not work: `transport=tls`, a `sips:` address,
 
 The accounts are kept in this browser's local storage and sent to the server
 over the same socket the call runs on, because the server is the thing that has
-to log in. It holds them in memory, never writes them anywhere and never logs
-them. It gives them up when the page closes, unless notifications are arranged,
-in which case the registrations are held so a call can still be pushed at you.
+to log in. It holds them in memory and never logs them, and writes them nowhere
+unless it was given a `-state` file, which is a trade described below. It gives
+them up when the page closes, unless notifications are arranged, in which case
+the registrations are held so a call can still be pushed at you.
 
 A line with a `#` in front of it is an account switched off, the same as in
 baresip's own accounts file, and the switch on each row of the opening screen
@@ -132,6 +141,44 @@ back.
 `-max-accounts` is how many one browser may configure. Ten is the default;
 lines past the limit are left out and the page says how many.
 
+## Surviving a restart
+
+Everything above is memory: the accounts, the registrations standing on them,
+and the push subscriptions that are the only way to reach a telephone whose
+page is shut. A restart drops all three and every telephone goes quiet until
+somebody opens the page again. On a machine that gets deployed to, that is the
+difference between a telephone and one that works until the next deploy.
+
+    websocket-audio-server -state /var/lib/websocket-audio-server/state.json
+
+One file, JSON, replaced atomically, mode 0600. It is read once at startup and
+rewritten a couple of seconds after anything changes, and once more on the way
+out.
+
+**It has the SIP passwords in it.** That is the whole cost, and it is not a
+small one: without it this server never writes a credential anywhere, and with
+it it does. Nothing in it is encrypted, because a key kept beside the thing it
+encrypts is decoration. It is off unless you ask for it, and the systemd unit
+asks for it, because a service that is restarted by a package upgrade at four
+in the morning should still ring at five.
+
+What comes back is what would have been there anyway. A phone is restored into
+exactly the state a parked one is in: registered, with no page attached, and
+counting down the rest of `-sip-park` from when it was last seen. One that has
+been gone longer than that is not brought back, because it would not have been
+held; a restart is not a reason to give a telephone more time than it had. Nor
+is one with nothing subscribed to wake, for the same reason a page closing
+gives those up at once: a registration held for a browser that cannot be
+notified only means a caller waiting on a telephone that will never ring.
+
+Calls do not survive, and nothing pretends they do. A call is two live sockets
+and an RTP session; there is nothing to write down.
+
+There is no database in this. It is a few kilobytes with no queries in it, read
+once and rewritten when it changes, by one writer. A file is the right size of
+answer, and it keeps the dependency list empty, which is a stronger promise
+than merely having no cgo.
+
 ## Deploying behind Apache
 
 The whole program is one static binary with the web assets embedded, so a
@@ -161,11 +208,15 @@ Then, on the machine:
     certbot --apache -d ws.belfabriek.app
 
 Redeploying later is `scp` the new binary and `systemctl restart
-websocket-audio-server`. Calls in progress drop, the registrations go with
-them, and every browser sends its accounts again the next time it opens the
-page. The one thing that must survive is the signing key in the unit's
-`StateDirectory`: replace it and every browser that had subscribed goes quiet
-until it visits again.
+websocket-audio-server`. Calls in progress drop, because a call is two live
+sockets and cannot be written down. The registrations come back by themselves,
+from the state file in the unit's `StateDirectory`, which is also where the
+signing key lives: replace that key and every browser that had subscribed goes
+quiet until it visits again.
+
+Without a state file the registrations go with the restart and every browser
+sends its accounts again the next time it opens the page, which on a phone in
+somebody's pocket may be hours.
 
 Without a writable `StateDirectory` the log says `notifications are off: no
 usable push key` and the telephone runs on without them, which is the point: an
@@ -542,9 +593,10 @@ name, which is the only check a second lookup cannot walk around. `-push-local`
 lifts it for a push service on a bench, and `-push=false` turns the feature off
 altogether.
 
-The subscriptions themselves are memory, like the accounts. A browser sends its
-own again on every visit, so a restart costs at most the calls between it and
-the next time somebody opens the page.
+The subscriptions themselves are memory, like the accounts, unless there is a
+state file. A browser sends its own again on every visit, so without one a
+restart costs at most the calls between it and the next time somebody opens the
+page.
 
 ## The codec, and why the server has none
 
@@ -640,6 +692,12 @@ comes back out sample for sample, since ramps applied to an ordinary frame
 boundary would smooth a call into mush and every seam check would still pass.
 So would ramps that simply faded the audio away, which is why the level is
 measured alongside.
+
+`internal/state` is tested against the two things that actually go wrong with a
+file: half a write, and a file written by a different build. Saving into a
+directory it cannot write to has to leave the old file exactly as it was and
+nothing lying around beside it, because half a state file is every telephone
+silent rather than the last few minutes lost.
 
 `node dialer_test.js` runs the page itself against a stub browser, driving it
 through an account typed in and registered, one refused, one that does not
