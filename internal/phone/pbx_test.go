@@ -39,6 +39,17 @@ type testPBX struct {
 	// and made a new one.
 	regs atomic.Int32
 
+	// seen counts every REGISTER that arrived, answered or not, which is what
+	// a registrar being hammered would be counting.
+	seen atomic.Int32
+
+	// stonewall makes every REGISTER get a 401 carrying a nonce it has never
+	// used before, which is what a registrar does to a phone whose password is
+	// wrong. Answering each one as it arrives is an endless loop at network
+	// speed, and the phone must not.
+	stonewall atomic.Bool
+	nonces    atomic.Int32
+
 	mu         sync.Mutex
 	contact    string       // where the phone said it can be reached
 	contactUDP *net.UDPAddr // and where its packets actually came from
@@ -244,7 +255,17 @@ func (p *testPBX) onResponse(m sipMsg) {
 }
 
 func (p *testPBX) onRegister(m sipMsg, from *net.UDPAddr) {
+	p.seen.Add(1)
 	auth := m.header["authorization"]
+	if p.stonewall.Load() {
+		// A fresh nonce every time, so "have I answered this one already" is
+		// no defence at all.
+		nonce := "nonce-" + strconv.Itoa(int(p.nonces.Add(1)))
+		p.reply(m, from, "401 Unauthorized",
+			`WWW-Authenticate: Digest realm="`+p.realm+
+				`", nonce="`+nonce+`", algorithm=MD5, qop="auth"`+"\r\n", "")
+		return
+	}
 	if auth == "" {
 		p.reply(m, from, "401 Unauthorized",
 			`WWW-Authenticate: Digest realm="`+p.realm+

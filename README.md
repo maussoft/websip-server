@@ -244,8 +244,9 @@ not be read at all. Under the name is the address and the server it is talking
 to, and under that, when there is one, the reason.
 
 That screen is also the click a browser insists on before a page may make a
-sound, which is what the button at the bottom of it is for. Ignoring it costs
-ringing and nothing else: the accounts register behind it either way.
+sound, which is what the one button at the bottom of it is for. Ignoring it
+costs ringing and nothing else: the accounts register behind it either way, and
+they are on the screen before anybody touches it.
 
 Tapping an account opens the configuration with the caret on that line, and the
 SIP log below it, pointed at that account. One log for all of them rather than
@@ -449,14 +450,19 @@ was taken away tells the server to stop holding accounts on this browser's
 behalf, because a subscription that can never show anything is a telephone left
 off the hook.
 
-On the opening screen is a test, and it is the first thing to reach for when a
-telephone is silent. It goes all the way out to the push service, waits for the
-answer, and puts that answer on the screen: a refused signature, a subscription
-the browser has dropped, or nothing subscribed at all read very differently
-from each other, and none of them can be told apart by waiting for somebody to
-call. It shows its notification even with that screen in front of you, because
-whether one appears at all is the question being asked. The server logs the
-same thing, so `journalctl -u websocket-audio-server` says it too.
+The warning on the dialer is also a button, and tapping it sends a test
+notification. That is the first thing to reach for when a telephone is silent:
+it goes all the way out to the push service, waits for the answer, and puts
+that answer in the log, because a refused signature, a subscription the browser
+has dropped and nothing subscribed at all read very differently from each other
+and none of them can be told apart by waiting for somebody to call. It shows
+its notification whatever is on screen at the time, because whether one appears
+at all is the question being asked. The server logs the same thing, so
+`journalctl -u websocket-audio-server` says it too.
+
+The test lives on the warning rather than on a screen of its own because it is
+only worth reaching for when something is already wrong, and the warning is
+what says that something is.
 
 Nothing here can stop a phone killing the app, and nothing needs to: that is
 what the push service is for, and the notification arrives whether the app is
@@ -555,6 +561,12 @@ because a stack tested against itself agrees with itself and proves nothing.
 That is not a hypothetical; it is what caught the phone matching the ACK to a
 2xx by its branch, which is the one ACK that carries a new one.
 
+That switch can also be told to stonewall: to answer every REGISTER with a 401
+carrying a nonce it has never used before, which is what a registrar does to a
+phone whose password is wrong. Answering each of those as it arrives is an
+endless loop at network speed, and a mistyped password becomes a login attack
+on somebody else's server. A phone gets three attempts and then waits a minute.
+
 `node telephony_test.js` checks the browser's G.711 and the filters around it,
 which is most of the real signal processing anywhere in this program.
 
@@ -576,6 +588,12 @@ parse at all, a call placed, a call received, a second line to call out on, the
 keypad, the keyboard, and the notifications, down to what it does when the
 server turns out to have a different signing key than the one this browser
 subscribed with. All of them need only node, no framework and no browser.
+
+Two of its cases are there because the bug was real. One gives the page a
+suspended AudioContext whose `resume()` never settles, which is what a browser
+actually hands an untouched page: anything awaiting that is waiting for a
+click, and for a while the socket was. The other is the accounts screen having
+nothing on it but accounts.
 
 `node worker_test.js` drives the service worker with no page in the picture at
 all, which is the only way to see what it does: the page does not know a push

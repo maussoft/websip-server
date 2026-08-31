@@ -316,7 +316,9 @@ function check(name, ok, detail) {
         !logged(els, 'room') && !logged(els, phoneId), 'no ids in the log');
 
   // ---- typing an account in ----------------------------------------------
-  els['edit-accounts'].onclick();
+  // With nothing configured the empty state is the only way in, which is the
+  // whole reason it is a button.
+  els['account-empty'].onclick();
   check('the editor opens on what is stored', els['editor'].hidden === false &&
         els['config'].value === '', JSON.stringify(els['config'].value));
   check('and the sip log says it is waiting for something to happen',
@@ -470,7 +472,7 @@ function check(name, ok, detail) {
         status().includes('idle'), status());
 
   // ---- more than one account ---------------------------------------------
-  els['edit-accounts'].onclick();
+  els['account-list'].children[0].onclick();
   els['config'].value = DESK + '\n' + MOBILE;
   els['config-save'].onclick();
   await sleep(20);
@@ -570,8 +572,10 @@ function check(name, ok, detail) {
   check('the worker is told which telephone this is, for when it is the only one left',
         notify.push.told.some((m) => m.type === 'push-phone' && m.phone === id),
         JSON.stringify(notify.push.told));
-  check('and the test button is there once there is something to test',
-        notify.els['push-test'].hidden === false, 'shown');
+  check('the accounts screen is the accounts and nothing else',
+        !fs.readFileSync(WEB + '/index.html', 'utf8').includes('id="push-test"') &&
+        !fs.readFileSync(WEB + '/index.html', 'utf8').includes('id="push-state"'),
+        'no notifications section');
 
   // ---- the permission has not been asked for yet --------------------------
   const untouched = load({ permission: 'default' });
@@ -609,6 +613,17 @@ function check(name, ok, detail) {
         blocked.els['push-warn'].hidden === false &&
         /blocked/.test(blocked.els['push-warn-text'].textContent),
         blocked.els['push-warn-text'].textContent.slice(0, 40));
+
+  // The warning is the only place a notification problem is reported, so it is
+  // also the way to the one tap that says why the telephone is silent.
+  const asked = blocked.push.calls.length;
+  blocked.els['push-warn'].onclick();
+  await sleep(60);
+  check('and tapping it is the test, with the answer in the log',
+        blocked.push.calls.some((c) => c.url === '/api/push/test') &&
+        blocked.push.calls.length > asked &&
+        logged(blocked.els, 'sending a test notification'),
+        JSON.stringify(blocked.push.calls.map((c) => c.url)));
 
   // ---- the accounts survive the page ---------------------------------------
   const kept = load({ storage: { 'websocket-audio-server.accounts': DESK } });

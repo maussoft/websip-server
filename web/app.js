@@ -406,7 +406,7 @@ async function initPush() {
     } else if (!isStandalone && isHandheld()) {
       log('push: on iOS this needs the page added to the home screen first');
     }
-    renderPush();
+    renderPushWarning();
     return;
   }
   probe('push notifications', true);
@@ -426,7 +426,7 @@ async function initPush() {
   } catch (e) {
     swReg = null;
     err('push: the service worker would not register: ' + e.message);
-    renderPush();
+    renderPushWarning();
     return;
   }
   const worker = swReg.installing || swReg.waiting || swReg.active;
@@ -460,7 +460,7 @@ async function initPush() {
       log('push: waiting for a touch, which is the only thing allowed to ask ' +
           'for the permission');
   }
-  renderPush();
+  renderPushWarning();
 }
 
 // askPush is the permission, asked at the first touch of the page. Every
@@ -483,7 +483,7 @@ async function askPush() {
         'browser\'s settings for the site can undo'
       : 'the prompt was dismissed, so this phone will only ring while the page is open';
     log('push: ' + pushDetail);
-    renderPush();
+    renderPushWarning();
     return;
   }
   try {
@@ -493,7 +493,7 @@ async function askPush() {
     pushDetail = e.message;
     err('push: could not arrange notifications: ' + e.message);
   }
-  renderPush();
+  renderPushWarning();
 }
 
 // arrangePush subscribes, if this browser has not already, and tells the
@@ -571,10 +571,7 @@ function serviceOf(endpoint) {
 // nearly always a sentence saying what is wrong, so it goes on the screen as
 // the push service said it rather than as a summary of it.
 async function testPush() {
-  const note = $('push-state');
-  const button = $('push-test');
-  button.disabled = true;
-  note.textContent = 'sending...';
+  log('push: sending a test notification');
   try {
     const res = await fetch('/api/push/test', {
       method: 'POST',
@@ -603,8 +600,7 @@ async function testPush() {
     pushDetail = e.message;
     err('push: the test failed: ' + e.message);
   }
-  button.disabled = false;
-  renderPush();
+  renderPushWarning();
 }
 
 // renderPushWarning is the line on the page itself, for the case that has no
@@ -626,33 +622,10 @@ function renderPushWarning() {
     : pushPermission() === 'denied'
       ? 'Notifications are blocked for this site. Allow them in the browser\'s ' +
         'settings for it, or calls will only arrive while this page is open.'
-      : 'Calls will only arrive while this page is open, until notifications ' +
-        'are arranged.';
-}
-
-function renderPush() {
-  const test = $('push-test');
-  if (test) test.hidden = !pushReady;
-
-  renderPushWarning();
-
-  const note = $('push-state');
-  if (!note) return;
-  if (!pushSupported()) {
-    note.textContent = window.isSecureContext
-      ? 'This browser will not carry notifications. On an iPhone, add this page to ' +
-        'the home screen and open it from there.'
-      : 'Notifications need https, the same as the microphone does.';
-    return;
-  }
-  if (pushDetail) {
-    note.textContent = pushDetail;
-    return;
-  }
-  note.textContent = pushReady
-    ? 'This device is notified when a call comes in, and the server keeps the ' +
-      'accounts registered after you close the page.'
-    : 'Arranging notifications, so calls arrive with this page closed.';
+      : pushDetail
+        ? pushDetail + ' Tap to send a test.'
+        : 'Calls will only arrive while this page is open, until notifications ' +
+          'are arranged. Tap to send a test.';
 }
 
 // onWorkerMessage is a push the worker turned into a notification. It is also
@@ -2026,7 +1999,6 @@ function clock(ms) {
 
 function openGate() {
   renderAccounts();
-  renderPush();
   $('gate').hidden = false;
 }
 
@@ -2177,12 +2149,14 @@ function wireControls() {
 
   $('lines-chip').onclick = openGate;
   $('line-error').onclick = () => openEditor(accounts.find((a) => stateOf(a) === 'bad'));
-  $('push-warn').onclick = openGate;
+  // The warning is the only place a notification problem is reported, so it is
+  // also where the test belongs: the answer comes back into the log below it.
+  $('push-warn').onclick = testPush;
 
   $('gate-ok').onclick = closeGate;
   $('gate-x').onclick = closeGate;
-  $('edit-accounts').onclick = () => openEditor(null);
-  $('push-test').onclick = testPush;
+  // With no accounts there is no row to tap, so the empty state is the way in.
+  $('account-empty').onclick = () => openEditor(null);
 
   $('editor-x').onclick = closeEditor;
   $('config-cancel').onclick = closeEditor;

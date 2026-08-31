@@ -207,3 +207,39 @@ func TestRemovingAnAccountEndsItsCall(t *testing.T) {
 	bn.b.say(map[string]any{"type": "dial", "account": "0", "target": "0201234567"})
 	bn.b.awaitFrom(t, mark, "call", isCall("up"), 10*time.Second)
 }
+
+// A registrar that will not accept the credentials usually says so by
+// challenging again rather than refusing outright, and nearly all of them mint
+// a fresh nonce each time. Answering every one of those as it arrives is an
+// endless loop at network speed: a mistyped password turned into hundreds of
+// REGISTERs a second at somebody else's server.
+func TestAWrongPasswordDoesNotHammerTheRegistrar(t *testing.T) {
+	bn := newBench(t, testPhoneID, 41380)
+
+	bn.pbx.stonewall.Store(true)
+	before := bn.pbx.seen.Load()
+
+	// A different line, so it is a fresh account rather than the one that is
+	// already registered and happy.
+	bn.b.say(map[string]any{"type": "accounts",
+		"config": `"Wrong" <sip:1001:notthepassword@` + bn.pbx.realm + `>;outbound="sip:` +
+			bn.pbx.addr() + `"`})
+
+	bn.b.account(t, "0", func(a map[string]any) bool { return a["state"] == "failed" }, 10*time.Second)
+
+	// It gave up, and it is not quietly still going. Whatever it does next is
+	// a minute away, so a second of silence is the whole answer.
+	settled := bn.pbx.seen.Load()
+	time.Sleep(time.Second)
+	after := bn.pbx.seen.Load()
+	if after != settled {
+		t.Errorf("the phone was still registering after it gave up: %d more in a second",
+			after-settled)
+	}
+	// The initial one, plus at most maxAuthTries answers, plus whatever UDP
+	// retransmission put on the wire. Anything past a handful is the loop.
+	if n := settled - before; n > 8 {
+		t.Errorf("it sent %d REGISTERs before giving up", n)
+	}
+	t.Logf("%d REGISTERs, then it stopped", settled-before)
+}

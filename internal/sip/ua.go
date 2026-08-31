@@ -111,6 +111,10 @@ type Call struct {
 	target    URI      // where in-dialog requests go, from their Contact
 	route     []string // Record-Route, in the order requests must traverse it
 
+	// authTries counts the challenges answered for this call, so a server that
+	// keeps asking cannot keep the phone re-inviting.
+	authTries int
+
 	invite    *Message // the inbound INVITE, kept to build responses against
 	from      net.Addr // where it arrived from, which is where replies go
 	localSDP  []byte
@@ -173,6 +177,9 @@ type Phone struct {
 	regTimer time.Time
 	auth     *Challenge
 	authNC   nonceCounter
+	// regAuthTries counts the challenges answered for the registration being
+	// attempted now. It goes back to zero when a fresh attempt starts.
+	regAuthTries int
 
 	call *Call
 
@@ -223,6 +230,11 @@ type serverTx struct {
 	endAt      time.Time
 	expiresAt  time.Time
 }
+
+// registerRetry is how long to wait before trying a registration that failed.
+// It is long on purpose: whatever is wrong is not going to be fixed by asking
+// again immediately, and the far end is somebody else's server.
+const registerRetry = 60 * time.Second
 
 const (
 	timerT1 = 500 * time.Millisecond
@@ -322,7 +334,7 @@ func (p *Phone) Stop() {
 			p.call.hangup()
 		}
 		if p.reg == RegRegistered || p.reg == RegRegistering {
-			p.sendRegister(0)
+			p.register(0)
 		}
 		close(done)
 	})
@@ -373,7 +385,7 @@ func (p *Phone) transportUp() {
 	p.advertised = p.tp.Local()
 	p.addrMu.Unlock()
 	if p.acct.Register {
-		p.sendRegister(p.acct.Expires)
+		p.register(p.acct.Expires)
 	} else {
 		p.setReg(RegOff, "not registering, outbound only")
 	}
@@ -753,6 +765,14 @@ func (p *Phone) incomingRequest(m *Message, from net.Addr) {
 
 // ---------------------------------------------------------- registration ---
 
+// register starts a fresh registration attempt. Everything that begins one
+// goes through here, so the challenge count belongs to the attempt rather than
+// to the lifetime of the phone.
+func (p *Phone) register(expires int) {
+	p.regAuthTries = 0
+	p.sendRegister(expires)
+}
+
 func (p *Phone) sendRegister(expires int) {
 	if p.regCall == "" {
 		p.regCall = newCallID()
@@ -790,8 +810,14 @@ func (p *Phone) onRegisterResponse(res *Message, expires int) {
 	}
 	switch {
 	case res.Status == 401 || res.Status == 407:
-		if !p.challenge(res) {
-			p.setReg(RegFailed, "the server asked for credentials we could not supply")
+		if !p.challenge(res, &p.regAuthTries) {
+			p.setReg(RegFailed, "the server did not accept these credentials")
+			p.log.Info("sip: the registrar kept asking for credentials, backing off",
+				"tries", p.regAuthTries)
+			// The same backoff a refusal gets. Without it a phone whose
+			// password is wrong sits failed for ever and never notices the
+			// password being put right.
+			p.regTimer = time.Now().Add(registerRetry)
 			return
 		}
 		p.sendRegister(expires)
@@ -814,7 +840,7 @@ func (p *Phone) onRegisterResponse(res *Message, expires int) {
 		p.log.Info("sip: registration refused", "status", res.Status, "reason", res.Reason)
 		// Keep trying, but not in a tight loop: a wrong password should not
 		// become a login attack on the provider.
-		p.regTimer = time.Now().Add(60 * time.Second)
+		p.regTimer = time.Now().Add(registerRetry)
 	}
 }
 
@@ -848,9 +874,27 @@ func (p *Phone) grantedExpiry(res *Message, asked int) int {
 // challenge stores the credentials demanded by a 401 or 407. It reports false
 // when the same nonce has already failed, which stops a wrong password from
 // looping forever.
-func (p *Phone) challenge(res *Message) bool {
+// maxAuthTries is how many challenges are answered before giving up on one
+// request. The first 401 is how SIP always starts, and a second with stale=true
+// is legitimate; a third is a server saying no in the only other way it has.
+const maxAuthTries = 2
+
+// challenge accepts an authentication challenge, at most maxAuthTries in a row.
+//
+// The count is the whole of it. A registrar that will not accept these
+// credentials usually says so by challenging again rather than by refusing
+// outright, and nearly all of them mint a fresh nonce every time, so "have I
+// answered this nonce already" is no defence: every 401 looks new, and the
+// phone answers each one as fast as the network can carry it. A mistyped
+// password becomes a login attack on somebody else's registrar, at hundreds of
+// REGISTERs a second, until the page is closed.
+func (p *Phone) challenge(res *Message, tries *int) bool {
 	c, ok := challengeIn(res)
 	if !ok {
+		return false
+	}
+	*tries++
+	if *tries > maxAuthTries {
 		return false
 	}
 	if p.auth != nil && p.auth.Nonce == c.Nonce && !c.Stale {
@@ -1023,7 +1067,7 @@ func (p *Phone) onInviteResponse(c *Call, invite, res *Message) {
 		p.log.Info("sip: call answered", "call", c.ID)
 
 	case res.Status == 401 || res.Status == 407:
-		if !p.challenge(res) {
+		if !p.challenge(res, &c.authTries) {
 			c.end("the server rejected our credentials")
 			return
 		}
@@ -1263,7 +1307,8 @@ func (c *Call) hangup() {
 	p.applyAuth(m, c.target.String())
 	p.send(m, nil, func(res *Message) {
 		if res.Status == 401 || res.Status == 407 {
-			if p.challenge(res) {
+			tries := 0
+			if p.challenge(res, &tries) {
 				c.localSeq++
 				retry := p.request("BYE", c.target, from, to, c.ID, c.localSeq)
 				c.applyRoute(retry)
@@ -1391,7 +1436,7 @@ func (p *Phone) timers(now time.Time) {
 	// Registration refresh.
 	if p.acct.Register && !p.regTimer.IsZero() && now.After(p.regTimer) {
 		p.regTimer = time.Time{}
-		p.sendRegister(p.acct.Expires)
+		p.register(p.acct.Expires)
 	}
 
 	// Requests we are still waiting on.

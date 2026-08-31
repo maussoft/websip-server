@@ -483,14 +483,21 @@
   .line.bad em { color: #f3b7b7; }
 
   .empty {
+    display: block;
+    width: 100%;
     padding: 14px 12px;
     border: 1px dashed var(--edge);
     border-radius: 10px;
+    background: transparent;
     color: var(--dim);
+    font: inherit;
     font-size: 12px;
     text-align: center;
     margin-bottom: 12px;
+    cursor: pointer;
   }
+  .empty:hover { background: #141a21; color: var(--text); border-color: #33404d; }
+
 
   .btn {
     flex: 1;
@@ -649,7 +656,8 @@
     </button>
   </div>
 
-  <button class="notice mild" id="push-warn" hidden>
+  <button class="notice mild" id="push-warn" hidden
+          title="tap to send a test notification">
     <b>This phone will stop ringing when you close it</b>
     <span id="push-warn-text"></span>
   </button>
@@ -734,17 +742,12 @@
     <p class="lead" id="gate-lead">Registering.</p>
     <div class="card-body">
       <div class="lines" id="account-list"></div>
-      <div class="empty" id="account-empty" hidden>
-        No accounts yet. Add one and this telephone can be rung.
-      </div>
-      <p class="fine" id="push-state"></p>
+      <button class="empty" id="account-empty" hidden>
+        No accounts yet. Tap here to add one, and this telephone can be rung.
+      </button>
     </div>
     <div class="row">
-      <button class="btn" id="edit-accounts">accounts</button>
       <button class="btn go" id="gate-ok">Use this phone</button>
-    </div>
-    <div class="row">
-      <button class="btn" id="push-test" hidden>send a test notification</button>
     </div>
   </div>
 </div>
