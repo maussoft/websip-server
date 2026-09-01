@@ -14,7 +14,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/websip-server -addr 127.0.0.1:8080
+ExecStart=/usr/local/bin/websip-server -addr 127.0.0.1:8080 -mint http://127.0.0.1:8081
 Restart=on-failure
 RestartSec=2
 
