@@ -36,6 +36,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mevdschee/websip-server/internal/accounts"
 	"github.com/mevdschee/websip-server/internal/phone"
 	"github.com/mevdschee/websip-server/internal/push"
 	"github.com/mevdschee/websip-server/internal/state"
@@ -76,10 +77,11 @@ func main() {
 	maxPhones := flag.Int("max-phones", 0, "how many browsers may hold accounts at once, 0 for no limit")
 	maxSubscribed := flag.Int("max-subscribed", 10000, "how many phones to remember notification subscriptions for; this one is fed by unauthenticated posts, so it is bounded")
 	maxAccounts := flag.Int("max-accounts", 10, "how many SIP accounts one browser may configure")
-	bitrate := flag.Int("bitrate", 24000, "Opus bitrate in bits per second")
+	bitrate := flag.Int("bitrate", 16000, "Opus bitrate in bits per second")
 	frameMs := flag.Int("frame-ms", 20, "Opus frame duration in milliseconds")
 	sipPorts := flag.String("sip-rtp", "40000-40200", "UDP port range for call audio")
 	sipHost := flag.String("sip-host", "", "public address to advertise to the SIP server, when it cannot be worked out")
+	mintFrom := flag.String("mint", "", "base url of a websip-accounts server to get an account from when a browser arrives with none, such as http://127.0.0.1:8081; empty means a browser with no account simply has none")
 	sipPark := flag.Duration("sip-park", 180*24*time.Hour, "how long to keep the accounts registered after their page closes, so a call can still wake it")
 	sipRing := flag.Duration("sip-ring", 30*time.Second, "how long to hold an incoming call ringing while a notified phone wakes up")
 	pushEnabled := flag.Bool("push", true, "let a browser subscribe to be notified when its telephone rings")
@@ -136,6 +138,17 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Somewhere to get an account for a browser that has never had one. It is
+	// left as a nil interface rather than a nil pointer when there is nowhere
+	// to ask, because a typed nil in an interface is not nil and would be
+	// called.
+	var minter phone.Minter
+	if *mintFrom != "" {
+		m := accounts.New(*mintFrom)
+		minter = m
+		log.Info("accounts can be minted", "from", m.Where())
+	}
+
 	phones := phone.New(phone.Config{
 		Audio: phone.AudioConfig{
 			SampleRate: 48000,
@@ -151,6 +164,7 @@ func main() {
 		PingInterval: 10 * time.Second,
 		Park:         *sipPark,
 		RingWait:     *sipRing,
+		Minter:       minter,
 		Pusher:       pusher,
 		Logger:       log,
 	})

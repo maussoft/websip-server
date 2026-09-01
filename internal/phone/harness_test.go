@@ -269,7 +269,7 @@ func newBenchWith(t *testing.T, id string, rtpLow int, tune func(*Config)) *benc
 
 	pbx := newTestPBX(t, "1001", "s3cret")
 	cfg := Config{
-		Audio:        AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000},
+		Audio:        AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 16000},
 		RTPLow:       rtpLow,
 		RTPHigh:      rtpLow + 20,
 		PingInterval: time.Minute,

@@ -208,7 +208,7 @@ func newServer(t *testing.T, ringer *push.Ringer) (string, *push.Ringer, *phone.
 		pusher = ringer
 	}
 	phones := phone.New(phone.Config{
-		Audio:        phone.AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000},
+		Audio:        phone.AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 16000},
 		RTPLow:       42000,
 		RTPHigh:      42040,
 		PingInterval: time.Hour,
@@ -857,7 +857,7 @@ func TestStateSurvivesARestart(t *testing.T) {
 
 	// A second server, with nothing but the file.
 	next := phone.New(phone.Config{
-		Audio:   phone.AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000},
+		Audio:   phone.AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 16000},
 		RTPLow:  42400,
 		RTPHigh: 42420,
 		Park:    time.Hour,

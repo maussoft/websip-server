@@ -28,7 +28,7 @@ func TestLiveThroughTheWholeStack(t *testing.T) {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	phones := phone.New(phone.Config{
-		Audio:        phone.AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000},
+		Audio:        phone.AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 16000},
 		RTPLow:       41800,
 		RTPHigh:      41820,
 		PingInterval: time.Hour,

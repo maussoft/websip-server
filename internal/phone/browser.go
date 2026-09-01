@@ -144,6 +144,19 @@ type traceMsg struct {
 	Lines []TraceLine `json:"lines"`
 }
 
+// configMsg hands the browser an account it did not have, for it to keep.
+//
+// It goes the opposite way to everything else about the accounts, which the
+// browser owns and this server merely borrows. That is the point: a minted
+// account exists nowhere until the browser writes it down, so this is the
+// server saying "here, this is yours now" rather than reporting on something
+// the browser already had.
+type configMsg struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+	Note string `json:"note,omitempty"`
+}
+
 // noteMsg is a sentence for the page to put on the screen: a dial that could
 // not be placed, a config that names more accounts than are allowed.
 type noteMsg struct {
@@ -312,7 +325,12 @@ func (b *browser) onControl(data []byte) {
 	}
 	switch msg.Type {
 	case "accounts":
-		b.dev.configure(msg.Config)
+		if b.dev.configure(msg.Config) {
+			// A telephone that has turned up with nothing on it. There is a
+			// page on the other end of this socket waiting to be told what it
+			// is, so this is the moment to get it a number.
+			b.dev.mint()
+		}
 	case "dial":
 		b.dev.dial(msg.Account, msg.Target)
 	case "answer":

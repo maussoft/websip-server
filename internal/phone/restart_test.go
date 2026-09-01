@@ -38,7 +38,7 @@ func TestAccountsComeBackAfterARestart(t *testing.T) {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	next := New(Config{
-		Audio:        AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000},
+		Audio:        AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 16000},
 		RTPLow:       42320,
 		RTPHigh:      42340,
 		PingInterval: time.Minute,

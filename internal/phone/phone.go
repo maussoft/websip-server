@@ -23,10 +23,12 @@
 package phone
 
 import (
+	"context"
 	"log/slog"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mevdschee/websip-server/internal/audio"
@@ -60,9 +62,23 @@ type Config struct {
 	// that were pushed come back to answer it.
 	RingWait time.Duration
 
+	// Minter is where a telephone that arrives with no account gets one.
+	// Nil means it simply has none, which is what this server did before
+	// there was anywhere to ask, and is still what happens when the account
+	// server is not running.
+	Minter Minter
+
 	// Pusher wakes a browser that is not on the other end of a socket, or is
 	// but is asleep. Nil means a call can only ring a page that is open.
 	Pusher Pusher
+}
+
+// Minter is the account server seen from here: somewhere to get a telephone
+// number for a browser that turned up without one.
+type Minter interface {
+	// Mint returns one account as a baresip line. The name is the caller id
+	// to put on it, and may be empty.
+	Mint(ctx context.Context, name string) (string, error)
 }
 
 // Pusher is the notification service seen from here.
@@ -98,7 +114,7 @@ func New(cfg Config) *Manager {
 		cfg.Logger = slog.Default()
 	}
 	if cfg.Audio.SampleRate == 0 {
-		cfg.Audio = AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 24000}
+		cfg.Audio = AudioConfig{SampleRate: 48000, Channels: 1, FrameMs: 20, Bitrate: 16000}
 	}
 	if cfg.RTPLow <= 0 {
 		cfg.RTPLow, cfg.RTPHigh = 40000, 40200
@@ -228,6 +244,10 @@ func (m *Manager) drop(dev *Device) {
 // Device is one browser: the accounts it configured, the call it is on, and
 // the connection to it while there is one.
 type Device struct {
+	// minting guards against being handed two accounts at once, which a
+	// browser that reconnects twice in quick succession would otherwise get.
+	minting atomic.Bool
+
 	m   *Manager
 	id  string
 	log *slog.Logger
@@ -424,7 +444,14 @@ func (d *Device) forget() {
 // registration that comes and goes with it is a phone that rings for nobody in
 // between. An account that is new joins the registration for its identity, or
 // starts one if this is the first browser to ask for it.
-func (d *Device) configure(text string) {
+// configure replaces what this browser has on it with what it just sent.
+//
+// It reports whether the telephone ended up with no accounts at all, not even
+// a switched off one, which is the moment one can be got for it. Saying so
+// here rather than acting on it keeps the decision with the caller: a browser
+// arriving empty wants an account, and a registration being restored across a
+// restart is a telephone that already had one.
+func (d *Device) configure(text string) (empty bool) {
 	parsed := baresip.ParseAll(text)
 	over := 0
 	if max := d.m.cfg.MaxAccounts; len(parsed) > max {
@@ -437,7 +464,7 @@ func (d *Device) configure(text string) {
 		// The browser has merely said hello again. Repeat where things stand.
 		d.mu.Unlock()
 		d.report()
-		return
+		return len(parsed) == 0
 	}
 	// What this browser was on, by identity, so an unchanged account keeps its
 	// registration rather than dropping and remaking it.
@@ -486,6 +513,51 @@ func (d *Device) configure(text string) {
 			itoa(over) + " were left out")
 	}
 	d.report()
+	return len(parsed) == 0
+}
+
+// mint gets an account for a telephone that has none and hands it to the
+// browser, which is the only place it will be kept: this server holds the
+// accounts for as long as it is registering them and writes them nowhere else,
+// so a minted one that never reaches local storage is a number nobody can ever
+// use again.
+//
+// It runs on a goroutine of its own because the caller is the socket's read
+// loop, and a telephone should not stop reading its own messages while an
+// account server that may not be running is given five seconds to answer.
+func (d *Device) mint() {
+	if d.m.cfg.Minter == nil {
+		return
+	}
+	// One at a time per telephone. A browser that reconnects twice in quick
+	// succession would otherwise be given two accounts and keep the second.
+	if !d.minting.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer d.minting.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		line, err := d.m.cfg.Minter.Mint(ctx, "")
+		if err != nil {
+			d.log.Warn("could not get an account for a telephone that has none", "err", err)
+			d.note("this telephone has no account, and one could not be got: " + err.Error())
+			return
+		}
+		if !d.open() {
+			// The page closed while the account server was answering. Saying
+			// nothing is the honest outcome: there is nobody to hand it to,
+			// and pretending otherwise would register a line whose password
+			// exists in no browser anywhere.
+			d.log.Warn("got an account for a telephone whose page had closed; it is being given up unused")
+			return
+		}
+		// The browser is told before anything is registered, so that the one
+		// copy of this that survives a reload is written down first.
+		d.send(configMsg{Type: "config", Text: line,
+			Note: "this telephone had no account, so it was given one"})
+		d.configure(line)
+	}()
 }
 
 // ------------------------------------------------------- across a restart --

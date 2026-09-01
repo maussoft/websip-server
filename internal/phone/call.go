@@ -949,7 +949,7 @@ func chooseCodec(m sdp.Media, prefs []string) (codecChoice, bool) {
 // rather have them.
 func offerFormats(prefs []string, bitrate int) []sdp.Format {
 	if bitrate <= 0 {
-		bitrate = 24000
+		bitrate = 16000
 	}
 	var out []sdp.Format
 	for _, want := range prefs {

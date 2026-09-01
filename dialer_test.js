@@ -313,7 +313,7 @@ const account = (id, name, state, extra) => ({
 
 const HELLO = {
   type: 'hello', maxAccounts: 10, push: true,
-  audio: { sampleRate: 48000, channels: 1, frameMs: 20, bitrate: 24000 },
+  audio: { sampleRate: 48000, channels: 1, frameMs: 20, bitrate: 16000 },
 };
 
 const status2 = (p) => p.els['status'].className + ' | ' + p.els['status-text'].textContent;
@@ -594,8 +594,22 @@ function check(name, ok, detail) {
   await sleep(60);
   check('and the call goes out on the line that was picked',
         (lastSent('dial') || {}).account === '1', JSON.stringify(lastSent('dial')));
+  deliver({ type: 'call', state: 'calling', account: '1', label: 'Mobile', number: '9' });
+  await sleep(40);
+  check('the line cannot be changed out from under a call',
+        els['account-pick'].disabled === true, 'disabled');
+  // A registration going round again in the middle of the call is what used to
+  // leave the picker dead afterwards: the accounts redrew it while the call was
+  // up, and the end of the call redrew everything except it.
+  deliver({ type: 'accounts', list: [
+    account('0', 'Front desk', 'registered'),
+    account('1', 'Mobile', 'outbound'),
+  ] });
+  await sleep(20);
   deliver({ type: 'call', state: 'idle', detail: 'done' });
   await sleep(40);
+  check('and it can be changed again once the call has ended',
+        els['account-pick'].disabled === false, 'still disabled');
 
   // ---- the keyboard -------------------------------------------------------
   press('7');

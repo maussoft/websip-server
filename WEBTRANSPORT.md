@@ -20,7 +20,7 @@ it.
 
 Audio is framed by `internal/audio`: one type byte naming the codec, a big
 endian uint32 sequence number, then the payload, identical in both directions.
-Opus at 24 kbps in 20 ms frames is about 60 bytes of payload, so 65 bytes on
+Opus at 16 kbps in 20 ms frames is about 40 bytes of payload, so 45 bytes on
 the wire, fifty times a second in each direction. G.711 at 20 ms is 165 bytes.
 The parser accepts G.711 packets up to 120 ms, which is 965 bytes, and that is
 the largest frame this program can produce.

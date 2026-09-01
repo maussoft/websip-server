@@ -93,7 +93,7 @@ function probe(name, present) {
 // ------------------------------------------------------------------ state --
 
 // What the server told this page to encode.
-let audio = { sampleRate: 48000, channels: 1, frameMs: 20, bitrate: 24000 };
+let audio = { sampleRate: 48000, channels: 1, frameMs: 20, bitrate: 16000 };
 let frameSize = 960;
 let frameUs = 20000;
 let maxAccounts = 10;
@@ -964,7 +964,6 @@ function renderPicker() {
   // it is a control in the way. With none there is nothing to choose either,
   // and the status line is already saying so.
   pick.hidden = options.length < 2;
-  pick.disabled = call.state !== 'idle';
 }
 
 function renderGateLead() {
@@ -1054,6 +1053,12 @@ function render() {
 
   $('mute').disabled = call.state !== 'up';
   $('mute').classList.toggle('on', muted);
+
+  // Which line the call goes out on is settled the moment it goes out, so the
+  // picker is frozen for as long as there is a call. It belongs here and not
+  // with the rest of the picker, because an ending call is heard here: the
+  // accounts have not changed, so nothing would redraw the picker.
+  $('account-pick').disabled = call.state !== 'idle';
 
   // The pad dials numbers and, once a call is up, sends the tones an IVR asks
   // for. Without a line there is nowhere for a digit to go.
@@ -1586,6 +1591,17 @@ function onControl(msg) {
       // them in memory only, so they are handed over again on every visit and
       // on every reconnect.
       sendAccounts();
+      break;
+    case 'config':
+      // The server has been given an account for this telephone by the
+      // account service, and this is the only place it will ever be kept: the
+      // server holds it while it is registering it and writes it nowhere.
+      // Saving it first is what makes it survive the next reload; without
+      // that, every visit would be handed a new number and abandon the last.
+      saveConfig(msg.text);
+      if ($('config') && !$('editor').hidden) $('config').value = configText;
+      renderAccounts();
+      ok('accounts: ' + (msg.note || 'this telephone was given an account'));
       break;
     case 'accounts':
       accounts = Array.isArray(msg.list) ? msg.list : [];
