@@ -111,6 +111,19 @@ before putting this anywhere. It gives them up when the page closes, unless
 notifications are arranged, in which case the registrations are held so a call
 can still be pushed at you.
 
+An account can also arrive in the address, as `#account=` and the line
+percent-encoded after it, which is how a portal hands a telephone its line
+without anybody pasting one:
+
+    https://ws.belfabriek.app/#account=%22Front%20desk%22%20%3Csip%3A1001%3Asecret%40pbx.example.com%3E
+
+The page takes it in as it opens. The line is added, or it replaces the line
+already here for the same `sip:user@host`, switched off or not, so a link sent
+again after a password change updates the account rather than adding a second
+one. The fragment is cleared from the address bar before anything else
+happens. A browser never sends a fragment to the server, so the password stays
+out of every access log, and clearing it keeps it out of the history as well.
+
 A line with a `#` in front of it is an account switched off, the same as in
 baresip's own accounts file, and the switch on each row of the opening screen
 is what puts it there. Off means this telephone is not on that account at all:

@@ -2037,6 +2037,46 @@ function sendAccounts() {
   send({ type: 'accounts', config: configText });
 }
 
+// importFromAddress takes an account handed over in the address as
+// #account=<line>, which is how a portal gives a telephone its line without
+// anybody pasting one. The line goes in with the ones kept here, in place of a
+// line for the same address, so a link sent again after a password change
+// updates the account rather than adding a second one. The fragment is gone
+// from the address bar before anything else happens: a fragment never reaches
+// the server, and clearing it keeps the password out of the history too. It
+// says whether the accounts changed.
+function importFromAddress() {
+  if (!location.hash) return false;
+  const line = (new URLSearchParams(location.hash.slice(1)).get('account') || '').trim();
+  history.replaceState(null, '', location.pathname + location.search);
+  if (!line) return false;
+  const address = addressOf(line);
+  if (!address) {
+    err('accounts: the link does not hold an account');
+    return false;
+  }
+  const lines = configText.trim() ? configText.replace(/\s+$/, '').split('\n') : [];
+  const i = lines.findIndex((l) => addressOf(l.trim().replace(/^#+\s*/, '')) === address);
+  if (i >= 0) lines[i] = line;
+  else lines.push(line);
+  saveConfig(lines.join('\n'));
+  log('accounts: ' + (i >= 0 ? 'updated ' : 'added ') + address + ' from the link');
+  return true;
+}
+
+// addressOf is who an account line is, sip:user@host, without the password or
+// anything after it. It is what tells a new line for an account apart from a
+// new account.
+function addressOf(line) {
+  const m = /<(sip:[^>]*)>/i.exec(line) || /^(sip:[^;\s]*)/i.exec(line);
+  if (!m) return '';
+  const uri = m[1];
+  const at = uri.lastIndexOf('@');
+  if (at < 0) return '';
+  const user = uri.slice(4, at).split(':')[0];
+  return 'sip:' + user + '@' + uri.slice(at + 1).split(';')[0].toLowerCase();
+}
+
 // ------------------------------------------------------------- the sip log --
 
 // Every SIP message every account sent and received goes into the same log as
@@ -2309,6 +2349,16 @@ function wireControls() {
 }
 
 async function boot() {
+  // First, so the accounts are complete before anything reads them and the
+  // address bar is empty before anybody can see it. A link followed while the
+  // page is open changes only the fragment, which loads nothing, so that is
+  // listened for as well.
+  importFromAddress();
+  addEventListener('hashchange', () => {
+    if (!importFromAddress()) return;
+    renderAccounts();
+    if (connected) sendAccounts();
+  });
   // Said here rather than left to the markup, so the one place that decides
   // whether there is a log is the one place that knows.
   logEl.hidden = !DEBUG;
