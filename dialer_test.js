@@ -141,8 +141,15 @@ function makeEnv(opts) {
   // The log only exists with debug=1, and the tests read the log.
   const search = (opts && opts.search !== undefined) ? opts.search : '?debug=1';
   global.location = {
-    protocol: 'https:', host: 'x.test', search,
+    protocol: 'https:', host: 'x.test', pathname: '/', search,
+    hash: (opts && opts.hash) || '',
     href: 'https://x.test/' + search,
+  };
+  global.history = {
+    replaceState(state, title, url) {
+      global.location.hash = '';
+      global.location.href = 'https://x.test' + url;
+    },
   };
   const track = {
     label: 'stub mic', enabled: true,
@@ -943,6 +950,48 @@ function check(name, ok, detail) {
   check('and the microphone with it, so the far end is not talking to silence',
         !!lastSentOf(cut.sent, 'mute') === false && cut.els['mute'].disabled === false,
         'mic live');
+
+  // ---- an account handed over in the address -------------------------------
+  const linked = load({ hash: '#account=' + encodeURIComponent(DESK),
+                        storage: { 'websip-server.accounts': MOBILE } });
+  await sleep(120);
+  deliver(HELLO);
+  await sleep(60);
+  check('an account in the address is added to the ones kept here',
+        linked.storage['websip-server.accounts'] === MOBILE + '\n' + DESK,
+        JSON.stringify(linked.storage['websip-server.accounts']));
+  check('and handed over with them',
+        (lastSentOf(linked.sent, 'accounts') || {}).config === MOBILE + '\n' + DESK,
+        JSON.stringify(lastSentOf(linked.sent, 'accounts')));
+  check('and the address bar no longer holds it',
+        global.location.hash === '' && !global.location.href.includes('secret'),
+        global.location.href);
+
+  const relinked = load({ hash: '#account=' + encodeURIComponent(DESK),
+                          storage: { 'websip-server.accounts': '# "Front desk" <sip:1001:old@PBX.test>\n' + MOBILE } });
+  await sleep(120);
+  deliver(HELLO);
+  await sleep(60);
+  check('a link for an account already here replaces its line, switched off or not',
+        relinked.storage['websip-server.accounts'] === DESK + '\n' + MOBILE,
+        JSON.stringify(relinked.storage['websip-server.accounts']));
+
+  // A link followed while the page is open only changes the fragment.
+  global.location.hash = '#account=' + encodeURIComponent(DESK.replace(':secret@', ':changed@'));
+  for (const fn of global.listeners.hashchange || []) fn();
+  await sleep(40);
+  check('a link followed while the page is open is taken in and handed over',
+        (lastSentOf(relinked.sent, 'accounts') || {}).config ===
+          DESK.replace(':secret@', ':changed@') + '\n' + MOBILE && global.location.hash === '',
+        JSON.stringify(lastSentOf(relinked.sent, 'accounts')));
+
+  const junk = load({ hash: '#account=nonsense', storage: { 'websip-server.accounts': MOBILE } });
+  await sleep(120);
+  deliver(HELLO);
+  await sleep(60);
+  check('a link that holds no account changes nothing',
+        junk.storage['websip-server.accounts'] === MOBILE && global.location.hash === '',
+        JSON.stringify(junk.storage['websip-server.accounts']));
 
   console.log(failures ? '\n' + failures + ' failure(s)' : '\nall checks passed');
   process.exit(failures ? 1 : 0);
