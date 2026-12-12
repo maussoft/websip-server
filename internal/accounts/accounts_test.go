@@ -2,160 +2,83 @@ package accounts
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"io"
-	"net/http"
-	"net/http/httptest"
+	"log/slog"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/mevdschee/websip-server/internal/users"
 )
 
-const line = `"482913" <sip:482913:hunter2@ws.belfabriek.app>;regint=300;audio_codecs=opus`
-
-func serve(t *testing.T, h http.HandlerFunc) *Minter {
-	t.Helper()
-	s := httptest.NewServer(h)
-	t.Cleanup(s.Close)
-	return New(s.URL)
+func bench(max, perMinute int) (*Minter, *users.Store) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store := users.New("phones.test", max, log)
+	return New(store, Config{
+		Domain: "phones.test", Transport: "udp", Outbound: "sip:127.0.0.1:5060",
+		PerMinute: perMinute, Log: log,
+	}), store
 }
 
-func mint(t *testing.T, m *Minter, name string) (string, error) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return m.Mint(ctx, name, "")
-}
-
-func TestMintAsksTheRightQuestionAndReadsTheAnswer(t *testing.T) {
-	var gotPath, gotMethod, gotName string
-	m := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		gotPath, gotMethod = r.URL.Path, r.Method
-		var body struct {
-			Name string `json:"name"`
-		}
-		raw, _ := io.ReadAll(r.Body)
-		json.Unmarshal(raw, &body)
-		gotName = body.Name
-		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(map[string]string{"account": line, "extension": "482913"})
-	})
-
-	got, err := mint(t, m, "Front desk")
+func TestTheAccountLineIsUsableAsItStands(t *testing.T) {
+	l, store := bench(0, 10)
+	got, err := l.Mint(context.Background(), "Front desk", "192.0.2.1")
 	if err != nil {
-		t.Fatalf("mint: %v", err)
+		t.Fatal(err)
 	}
-	if got != line {
-		t.Errorf("got %q, want %q", got, line)
-	}
-	if gotMethod != "POST" || gotPath != "/api/accounts" {
-		t.Errorf("asked %s %s", gotMethod, gotPath)
-	}
-	if gotName != "Front desk" {
-		t.Errorf("the name went over as %q", gotName)
+	u := store.Snapshot()[0]
+	want := `"Front desk" <sip:` + u.Extension + ":" + u.Password +
+		`@phones.test>;regint=300;outbound="sip:127.0.0.1:5060";audio_codecs=opus`
+	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
 
-func TestATrailingSlashOnTheBaseUrlIsNotTwoSlashes(t *testing.T) {
-	var gotPath string
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		json.NewEncoder(w).Encode(map[string]string{"account": line})
-	}))
-	defer s.Close()
-
-	if _, err := mint(t, New(s.URL+"/"), ""); err != nil {
-		t.Fatalf("mint: %v", err)
+func TestOneAddressCannotUseUpEverybodysLimit(t *testing.T) {
+	l, store := bench(0, 2)
+	ask := func(from string) error {
+		_, err := l.Mint(context.Background(), "", from)
+		return err
 	}
-	if gotPath != "/api/accounts" {
-		t.Errorf("asked for %q", gotPath)
+	for i := 0; i < 2; i++ {
+		if err := ask("192.0.2.1"); err != nil {
+			t.Fatal(err)
+		}
 	}
-}
-
-func TestARefusalIsReportedWithWhatItSaid(t *testing.T) {
-	m := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusTooManyRequests)
-		json.NewEncoder(w).Encode(map[string]string{
-			"error": "accounts are being minted too fast from this address",
-		})
-	})
-	_, err := mint(t, m, "")
-	if err == nil {
-		t.Fatal("a refusal came back as success")
+	if err := ask("192.0.2.1"); !errors.Is(err, ErrTooFast) {
+		t.Errorf("the third ask got %v, want %v", err, ErrTooFast)
 	}
-	if !strings.Contains(err.Error(), "too fast") {
-		t.Errorf("the error does not say what the server said: %v", err)
+	if err := ask("192.0.2.2"); err != nil {
+		t.Errorf("somebody else was refused: %v", err)
+	}
+	if store.Count() != 3 {
+		t.Errorf("%d accounts, want 3", store.Count())
 	}
 }
 
-func TestARefusalWithNothingToSayStillReportsTheStatus(t *testing.T) {
-	m := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-		io.WriteString(w, "<html>a proxy got in the way</html>")
-	})
-	_, err := mint(t, m, "")
-	if err == nil || !strings.Contains(err.Error(), "502") {
-		t.Errorf("a bad gateway came back as %v", err)
+func TestAnIPv6NetworkIsCountedAsOneAddress(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		same bool
+	}{
+		{"2001:db8:1:2::1", "2001:db8:1:2:ffff::9", true},
+		{"2001:db8:1:2::1", "2001:db8:1:3::1", false},
+		{"::ffff:192.0.2.1", "192.0.2.1", true},
+		{"192.0.2.1", "192.0.2.2", false},
+	} {
+		if got := limitKey(c.a) == limitKey(c.b); got != c.same {
+			t.Errorf("%s and %s counted as the same: %v", c.a, c.b, got)
+		}
 	}
 }
 
-func TestAnAnswerWithNoAccountInItIsAnError(t *testing.T) {
-	// Better to say so than to configure a telephone with an empty line and
-	// leave somebody wondering why it never registers.
-	m := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]string{"extension": "482913"})
-	})
-	if _, err := mint(t, m, ""); err == nil {
-		t.Fatal("an answer with no account line was accepted")
+func TestAFullSwitchboardSaysSo(t *testing.T) {
+	l, _ := bench(1, 10)
+	if _, err := l.Mint(context.Background(), "", "192.0.2.1"); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestAnAccountLineWithANewlineIsRefused(t *testing.T) {
-	// The line becomes one line of a configuration file. One that carries its
-	// own newlines would quietly become several accounts, which is a way for
-	// whatever is on the other end of this to configure a telephone with more
-	// than it asked for.
-	m := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]string{
-			"account": line + "\n" + `"other" <sip:1:2@elsewhere>`,
-		})
-	})
-	if _, err := mint(t, m, ""); err == nil {
-		t.Fatal("an account line carrying a second account was accepted")
+	_, err := l.Mint(context.Background(), "", "192.0.2.1")
+	if err == nil || !strings.Contains(err.Error(), "room") {
+		t.Errorf("got %v", err)
 	}
-}
-
-func TestAServerThatIsNotThereIsReportedRatherThanWaitedOn(t *testing.T) {
-	s := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	url := s.URL
-	s.Close() // nothing is listening there now
-
-	_, err := mint(t, New(url), "")
-	if err == nil {
-		t.Fatal("a server that is not running answered")
-	}
-	if !strings.Contains(err.Error(), "not answering") {
-		t.Errorf("the error does not say what happened: %v", err)
-	}
-}
-
-func TestAHugeAnswerDoesNotGetReadForever(t *testing.T) {
-	m := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// A megabyte of nothing, from something that is not the account
-		// service any more.
-		io.CopyN(w, zeroes{}, 1<<20)
-	})
-	if _, err := mint(t, m, ""); err == nil {
-		t.Fatal("a megabyte of rubbish was read as an account")
-	}
-}
-
-type zeroes struct{}
-
-func (zeroes) Read(p []byte) (int, error) {
-	for i := range p {
-		p[i] = ' '
-	}
-	return len(p), nil
 }

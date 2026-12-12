@@ -7,13 +7,10 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/mevdschee/websip-server/internal/accounts"
-	"github.com/mevdschee/websip-server/internal/baresip"
-	"github.com/mevdschee/websip-server/internal/state"
 	"github.com/mevdschee/websip-server/internal/switchboard"
 	"github.com/mevdschee/websip-server/internal/switchboard/sdp"
 	"github.com/mevdschee/websip-server/internal/switchboard/sip"
@@ -31,10 +28,8 @@ type exchangeConfig struct {
 	maxAccounts int
 	mintRate    int
 	opus        sdp.Options
-	// saved is the state file as it was found, and importFrom the directory of
-	// a websip-accounts server to take over, if there is one.
-	saved      state.Contents
-	importFrom string
+	// saved is the switchboard's part of the state file, empty on a first run.
+	saved json.RawMessage
 	// save writes the state file, for an account that is about to be given out.
 	save func() error
 }
@@ -43,14 +38,11 @@ type exchangeConfig struct {
 // telephones in this process reach it over SIP on the loopback, exactly as
 // they would reach anybody else's, and know nothing else about it.
 type exchange struct {
-	minter *accounts.Local
+	minter *accounts.Minter
 	users  *users.Store
 	board  *switchboard.Switchboard
 	tp     *sip.Transport
-	// imported is whether a websip-accounts server was taken over, now or in
-	// an earlier run.
-	imported bool
-	log      *slog.Logger
+	log    *slog.Logger
 
 	quit chan struct{}
 	done sync.WaitGroup
@@ -58,10 +50,6 @@ type exchange struct {
 
 // kept is the switchboard's part of the state file.
 type kept struct {
-	// Imported is set once the accounts of a websip-accounts server have been
-	// taken over. It stops a flag left in a unit file from bringing back, at
-	// every start, accounts that have been deleted since.
-	Imported      bool                       `json:"imported,omitempty"`
 	Users         []*users.User              `json:"users"`
 	Registrations []switchboard.SavedBinding `json:"registrations,omitempty"`
 }
@@ -78,7 +66,7 @@ func startExchange(cfg exchangeConfig, log *slog.Logger) (*exchange, error) {
 		Domain: cfg.domain, Users: store, Opus: cfg.opus, Log: log,
 	})
 
-	was, err := accountsFrom(cfg, log)
+	was, err := readKept(cfg.saved)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +86,7 @@ func startExchange(cfg exchangeConfig, log *slog.Logger) (*exchange, error) {
 
 	x := &exchange{
 		users: store, board: board, tp: tp, log: log, quit: make(chan struct{}),
-		minter: accounts.NewLocal(store, accounts.LocalConfig{
+		minter: accounts.New(store, accounts.Config{
 			Domain:    cfg.domain,
 			Transport: "udp",
 			// The domain says who an account is, and need not resolve to this
@@ -108,7 +96,6 @@ func startExchange(cfg exchangeConfig, log *slog.Logger) (*exchange, error) {
 			Save:      cfg.save,
 			Log:       log,
 		}),
-		imported: was.Imported,
 	}
 	x.done.Add(1)
 	go x.sweep()
@@ -152,96 +139,31 @@ func (x *exchange) stats() map[string]int {
 // snapshot is the switchboard's part of the state file.
 func (x *exchange) snapshot() (json.RawMessage, error) {
 	return json.Marshal(kept{
-		Imported:      x.imported,
 		Users:         x.users.Snapshot(),
 		Registrations: x.board.Registrar().Snapshot(),
 	})
 }
 
-// accountsFrom works out which accounts the switchboard starts with. Anything
-// doubtful is an error rather than a shorter list, because starting without
-// somebody's account and then writing that down is how it is lost.
-func accountsFrom(cfg exchangeConfig, log *slog.Logger) (kept, error) {
+// readKept reads the switchboard's part of the state file. Anything doubtful is
+// an error rather than a shorter list, because starting without somebody's
+// account and then writing that down is how it is lost.
+func readKept(raw json.RawMessage) (kept, error) {
 	var was kept
-	if len(cfg.saved.Switchboard) > 0 {
-		if err := json.Unmarshal(cfg.saved.Switchboard, &was); err != nil {
-			return kept{}, fmt.Errorf("the accounts in the state file are not readable: %w", err)
-		}
-		if err := checkUsers(was.Users); err != nil {
-			return kept{}, fmt.Errorf("the accounts in the state file: %w", err)
-		}
+	if len(raw) == 0 {
+		return was, nil
 	}
-	switch {
-	case cfg.importFrom != "" && was.Imported:
-		log.Info("the websip-accounts server was already taken over, so -import-accounts can go")
-	case cfg.importFrom != "":
-		if err := takeOver(&was, cfg.importFrom); err != nil {
-			return kept{}, fmt.Errorf("taking over the accounts in %s: %w", cfg.importFrom, err)
-		}
-		log.Info("took over the accounts of a websip-accounts server",
-			"from", cfg.importFrom, "accounts", len(was.Users))
-	case len(cfg.saved.Switchboard) == 0:
-		// The first run with a switchboard of our own. If the phones already
-		// have numbers on this domain then somebody else handed those out.
-		if n := strangers(cfg); n > 0 {
-			return kept{}, fmt.Errorf("%d saved accounts are on %s already and this switchboard "+
-				"has no record of them: take over the server that handed them out with "+
-				"-import-accounts, or go on using it with -mint", n, cfg.domain)
-		}
+	if err := json.Unmarshal(raw, &was); err != nil {
+		return kept{}, fmt.Errorf("the accounts in the state file are not readable: %w", err)
 	}
-	return was, nil
-}
-
-// takeOver adds the accounts of a websip-accounts server to was. Its
-// registrations are left behind: they were for telephones in the process this
-// one replaces, and those register again by themselves.
-func takeOver(was *kept, dir string) error {
-	plain, err := state.ReadAccountsServer(dir)
-	if err != nil {
-		return err
-	}
-	var old struct {
-		Version int           `json:"version"`
-		Users   []*users.User `json:"users"`
-	}
-	if err := json.Unmarshal(plain, &old); err != nil {
-		return err
-	}
-	if old.Version != 1 {
-		return fmt.Errorf("it is version %d, and this build reads 1", old.Version)
-	}
-	all := append(append([]*users.User(nil), was.Users...), old.Users...)
-	if err := checkUsers(all); err != nil {
-		return err
-	}
-	was.Users, was.Imported = all, true
-	return nil
-}
-
-// checkUsers refuses a list that the user store would quietly shorten.
-func checkUsers(list []*users.User) error {
 	seen := map[string]bool{}
-	for _, u := range list {
+	for _, u := range was.Users {
 		switch {
 		case u == nil || !users.ValidExtension(u.Extension) || u.Password == "":
-			return errors.New("one of the accounts is not a usable one")
+			return kept{}, errors.New("one of the accounts in the state file is not a usable one")
 		case seen[u.Extension]:
-			return fmt.Errorf("%s is there twice", u.Extension)
+			return kept{}, fmt.Errorf("%s is in the state file twice", u.Extension)
 		}
 		seen[u.Extension] = true
 	}
-	return nil
-}
-
-// strangers counts the accounts on our domain that the saved phones hold.
-func strangers(cfg exchangeConfig) int {
-	n := 0
-	for _, p := range cfg.saved.Phones {
-		for _, r := range baresip.ParseAll(p.Accounts) {
-			if r.Err == nil && strings.EqualFold(r.Account.Domain, cfg.domain) {
-				n++
-			}
-		}
-	}
-	return n
+	return was, nil
 }

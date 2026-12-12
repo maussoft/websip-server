@@ -36,7 +36,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mevdschee/websip-server/internal/accounts"
 	"github.com/mevdschee/websip-server/internal/phone"
 	"github.com/mevdschee/websip-server/internal/push"
 	"github.com/mevdschee/websip-server/internal/state"
@@ -89,8 +88,6 @@ func main() {
 	mintRate := flag.Int("mint-rate", 10, "how many accounts one address may be given per minute")
 	opusBitrate := flag.Int("opus-bitrate", 12000, "Opus bitrate the switchboard asks for in a call, in bits per second")
 	opusRate := flag.Int("opus-rate", 8000, "sample rate the switchboard asks for in a call, in hertz; 8000 is narrowband speech")
-	importFrom := flag.String("import-accounts", "", "directory holding the state.json and state.key of a websip-accounts server, whose accounts are taken over the first time this runs; the files are only read")
-	mintFrom := flag.String("mint", "", "base url of a separate websip-accounts server, such as http://127.0.0.1:8081, to use instead of our own switchboard")
 	sipPark := flag.Duration("sip-park", 180*24*time.Hour, "how long to keep the accounts registered after their page closes, so a call can still wake it")
 	sipRing := flag.Duration("sip-ring", 30*time.Second, "how long to hold an incoming call ringing while a notified phone wakes up")
 	pushEnabled := flag.Bool("push", true, "let a browser subscribe to be notified when its telephone rings")
@@ -147,16 +144,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	ownBoard := *ownSwitchboard && *mintFrom == ""
-	if *importFrom != "" && !ownBoard {
-		log.Error("-import-accounts is for our own switchboard, which -mint and -switchboard=false turn off")
-		os.Exit(1)
-	}
-	saved, err := load(stateFile, ownBoard, log)
+	saved, err := stateFile.Load()
 	if err != nil {
-		log.Error("cannot read the state, and it holds accounts nobody else has, so nothing "+
-			"was touched; put back the state.key it was written with, or move the file away "+
-			"to start with no accounts", "path", stateFile.Path(), "err", err)
+		// Accounts on our own switchboard exist nowhere but in this file, so it
+		// is not for this program to decide to go on without it.
+		log.Error("cannot read the state, so nothing was touched; put back the state.key it "+
+			"was written with, or move the file away to start with no accounts",
+			"path", stateFile.Path(), "err", err)
 		os.Exit(1)
 	}
 
@@ -167,19 +161,14 @@ func main() {
 	var minter phone.Minter
 	var board *exchange
 	var keeper *state.Keeper
-	switch {
-	case *mintFrom != "":
-		m := accounts.New(*mintFrom)
-		minter = m
-		log.Info("using a separate account server, so our own switchboard is off", "from", m.Where())
-	case ownBoard:
+	if *ownSwitchboard {
 		// Before any phone is brought back, so that the first thing a restored
 		// phone does, which is register, finds somebody answering.
 		board, err = startExchange(exchangeConfig{
 			domain: *domain, addr: *sipAddr, maxAccounts: *maxExtensions, mintRate: *mintRate,
-			opus:       sdp.Options{PlaybackRate: *opusRate, Bitrate: *opusBitrate, FEC: true},
-			importFrom: *importFrom, saved: saved,
-			save: func() error { return keeper.Write() },
+			opus:  sdp.Options{PlaybackRate: *opusRate, Bitrate: *opusBitrate, FEC: true},
+			saved: saved.Switchboard,
+			save:  func() error { return keeper.Write() },
 		}, log)
 		if err != nil {
 			log.Error("the switchboard cannot run; pass -switchboard=false to do without it", "err", err)
@@ -371,35 +360,6 @@ func collect(phones *phone.Manager, ringer *push.Ringer, board *exchange, idle j
 		}
 	}
 	return c, nil
-}
-
-// load reads what the last run was holding.
-//
-// A file it cannot read is moved aside when there are only phones to lose,
-// since each of them comes back with a visit. Accounts do not, so a server
-// with a switchboard of its own gets the error instead and has to stop.
-func load(f *state.File, accounts bool, log *slog.Logger) (state.Contents, error) {
-	saved, err := f.Load()
-	if err == nil {
-		return saved, nil
-	}
-	if accounts {
-		return state.Contents{}, err
-	}
-	// Do not write over it. A file this build cannot read is nearly always
-	// one a later build wrote, and going back to an older binary for an
-	// afternoon should not destroy what the newer one was holding. It is
-	// moved aside so the next write has somewhere to go and the old one is
-	// still there to go back to.
-	aside := f.Path() + ".unreadable"
-	if renameErr := os.Rename(f.Path(), aside); renameErr != nil {
-		log.Error("could not read the state file and could not move it aside",
-			"path", f.Path(), "err", err, "move", renameErr)
-	} else {
-		log.Error("could not read the state file, so it was moved aside and this "+
-			"run starts fresh", "path", f.Path(), "moved_to", aside, "err", err)
-	}
-	return state.Contents{}, nil
 }
 
 // restore puts back what the last run was holding.

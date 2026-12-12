@@ -186,30 +186,8 @@ Apache adds by itself; from anywhere else that header is ignored.
 Its accounts are in `state.json` with everything else, and an account is
 written there before it is handed out. Unlike the rest of the state they cannot
 be had back by opening the page again, so back that file up, together with
-`state.key`. For the same reason a server with a switchboard does not start
-when it cannot read the file, rather than starting without anybody's account.
-
-### Coming from websip-accounts
-
-[deploy/SWITCHOVER.md](deploy/SWITCHOVER.md) has the commands for doing this
-under systemd, and for going back.
-
-`-import-accounts` names a directory with the `state.json` and `state.key` of a
-websip-accounts server, and takes its accounts over the first time it runs.
-Stop the old server first, so that the file is complete and the SIP port is
-free, and keep `-domain` what it was. The old files are only read. Anything
-wrong with them stops the server with nothing changed. Once the accounts are
-in, the flag does nothing and can be removed.
-
-A server that finds accounts on its domain that it never handed out does not
-start either, since that means this step was skipped.
-
-`-mint` points at a separate websip-accounts server instead, and turns our own
-switchboard off, for installations that still run one.
-
-Going back to a build from before the switchboard is safe for the accounts: it
-moves the file aside to `state.json.unreadable`, and putting it back under its
-own name is enough when coming forward again.
+`state.key`. For the same reason the server does not start when it
+cannot read the file, rather than starting without anybody's account.
 
 ## Surviving a restart
 
@@ -265,10 +243,9 @@ Lose the key and the state goes with it. That is the point of a key. For
 accounts from elsewhere the cost is one visit from each browser; the accounts on
 our own switchboard are gone for good.
 
-Without a switchboard, a file this build cannot read, whether because the key
-changed or because a later build wrote it, is moved aside to `state.json.unreadable` rather than
-written over. Going back to an older binary for an afternoon should not destroy
-what the newer one was holding.
+A file this build cannot read, whether because the key is not the right one or
+because another version wrote it, stops the server from starting and is left as
+it is. Put the key back, or move the file away to start with nothing.
 
 What comes back is what would have been there anyway. A phone is restored into
 exactly the state a parked one is in: registered, with no page attached, and

@@ -1,11 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,7 +17,6 @@ import (
 	"time"
 
 	"github.com/mevdschee/websip-server/internal/phone"
-	"github.com/mevdschee/websip-server/internal/state"
 	"github.com/mevdschee/websip-server/internal/switchboard/sdp"
 	"github.com/mevdschee/websip-server/internal/ws"
 )
@@ -195,14 +190,12 @@ func TestAnAccountSurvivesARestartOfEverything(t *testing.T) {
 	}
 	x.stop()
 
-	saved, err := load(f, true, testLog())
+	saved, err := f.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The phones are left out: that they hold an account here is the next
-	// test's business.
 	next := testConfig()
-	next.saved.Switchboard = saved.Switchboard
+	next.saved = saved.Switchboard
 	x = testExchange(t, next)
 	base, phones = exchangeServer(t, x, 42600)
 	t.Cleanup(x.stop)
@@ -247,99 +240,17 @@ func TestAccountsAreCarriedThroughByAServerThatDoesNotUseThem(t *testing.T) {
 	}
 }
 
-func TestAnUnreadableStateFileStopsAServerWithAccounts(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	os.WriteFile(path, []byte("not ours"), 0o600)
-	if _, err := load(openStateAt(t, path), true, testLog()); err == nil {
-		t.Error("it carried on")
-	}
-	if b, _ := os.ReadFile(path); string(b) != "not ours" {
-		t.Errorf("the file was touched: %q", b)
-	}
-}
-
-// ------------------------------------------------- taking over the old one --
-
-// oldServer writes what a websip-accounts server leaves behind.
-func oldServer(t *testing.T, contents string) (dir string) {
-	t.Helper()
-	dir = t.TempDir()
-	key := bytes.Repeat([]byte{7}, 32)
-	block, _ := aes.NewCipher(key)
-	aead, _ := cipher.NewGCM(block)
-	magic, nonce := []byte("WSACCTSTA1"), make([]byte, 12)
-	sealed := aead.Seal(append(append([]byte(nil), magic...), nonce...), nonce, []byte(contents), magic)
-	os.WriteFile(filepath.Join(dir, "state.json"), sealed, 0o600)
-	os.WriteFile(filepath.Join(dir, "state.key"), []byte(base64.StdEncoding.EncodeToString(key)+"\n"), 0o600)
-	return dir
-}
-
-const oldAccounts = `{"version":1,"users":[
-	{"extension":"482913","name":"Front desk","password":"hunter2hunter2","created":"2026-01-02T03:04:05Z"}]}`
-
-func TestTheOldAccountsAreTakenOverOnce(t *testing.T) {
-	cfg := testConfig()
-	cfg.importFrom = oldServer(t, oldAccounts)
-	before, _ := os.ReadFile(filepath.Join(cfg.importFrom, "state.json"))
-	// A phone that already has the account is how it nearly always is.
-	cfg.saved.Phones = []state.Phone{{Accounts: `<sip:482913:hunter2hunter2@phones.test>`}}
-
-	x := testExchange(t, cfg)
-	u, ok := x.users.Lookup("482913")
-	if !ok || u.Password != "hunter2hunter2" || u.Name != "Front desk" {
-		t.Fatalf("came over as %+v", u)
-	}
-	if after, _ := os.ReadFile(filepath.Join(cfg.importFrom, "state.json")); !bytes.Equal(before, after) {
-		t.Error("the old file was changed")
-	}
-
-	// The flag is still in the unit file at the next start, and an account
-	// deleted in between stays deleted.
-	x.users.Delete("482913")
-	section, err := x.snapshot()
-	x.stop()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.saved.Switchboard = section
-	x = testExchange(t, cfg)
-	defer x.stop()
-	if x.users.Count() != 0 {
-		t.Error("the second start brought a deleted account back")
-	}
-}
-
-func TestATakeOverThatIsNotCompleteDoesNotStart(t *testing.T) {
-	for name, spoil := range map[string]func(cfg *exchangeConfig){
-		"no file": func(c *exchangeConfig) { os.Remove(filepath.Join(c.importFrom, "state.json")) },
-		"no key":  func(c *exchangeConfig) { os.Remove(filepath.Join(c.importFrom, "state.key")) },
-		"the wrong key": func(c *exchangeConfig) {
-			os.WriteFile(filepath.Join(c.importFrom, "state.key"),
-				[]byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), 0o600)
-		},
-		"a later version": func(c *exchangeConfig) { c.importFrom = oldServer(t, `{"version":2,"users":[]}`) },
-		"an impossible account": func(c *exchangeConfig) {
-			c.importFrom = oldServer(t, `{"version":1,"users":[{"extension":"12","password":"x"}]}`)
-		},
-		"a number already handed out here": func(c *exchangeConfig) {
-			c.saved.Switchboard = json.RawMessage(`{"users":[{"extension":"482913","password":"other"}]}`)
-		},
-		"forgetting to": func(c *exchangeConfig) {
-			c.importFrom = ""
-			c.saved.Phones = []state.Phone{{Accounts: `<sip:482913:hunter2hunter2@phones.test>`}}
-		},
+func TestADoubtfulListOfAccountsIsRefused(t *testing.T) {
+	for name, raw := range map[string]string{
+		"not a list":            `{"users":7}`,
+		"an impossible account": `{"users":[{"extension":"12","password":"x"}]}`,
+		"no password":           `{"users":[{"extension":"482913"}]}`,
+		"nothing at all":        `{"users":[null]}`,
+		"the same number twice": `{"users":[{"extension":"482913","password":"a"},{"extension":"482913","password":"b"}]}`,
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Setenv(state.KeyEnv, "")
-			cfg := testConfig()
-			cfg.importFrom = oldServer(t, oldAccounts)
-			spoil(&cfg)
-			if _, err := accountsFrom(cfg, testLog()); err == nil {
-				t.Error("it went ahead")
-			} else {
-				t.Log(err)
-			}
-		})
+		if _, err := readKept(json.RawMessage(raw)); err == nil {
+			t.Errorf("%s: it went ahead", name)
+		}
 	}
 }
 

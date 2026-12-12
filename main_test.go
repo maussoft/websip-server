@@ -913,10 +913,10 @@ func TestAPhoneWithNoSubscriptionIsNotBroughtBack(t *testing.T) {
 	}
 }
 
-// loaded is what a server without a switchboard finds in the file.
+// loaded is the phones in the file.
 func loaded(t *testing.T, f *state.File) []state.Phone {
 	t.Helper()
-	saved, err := load(f, false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	saved, err := f.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -948,39 +948,4 @@ func newRingerFor(t *testing.T) *push.Ringer {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	return push.NewRinger(push.NewSender(key, "", &http.Client{}),
 		push.NewStore(8, 4), 30*time.Second, quiet)
-}
-
-// A state file this build cannot read is nearly always one a later build
-// wrote. Writing over it would mean that going back to an older binary for an
-// afternoon destroyed what the newer one was holding, so it is moved aside
-// instead and the old one is still there to go back to.
-func TestAnUnreadableStateFileIsMovedAsideNotOverwritten(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	const fromTheFuture = `{"version":99,"phones":[{"id":"whatever"}]}`
-	if err := os.WriteFile(path, []byte(fromTheFuture), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	f := openStateAt(t, path)
-	next := phone.New(phone.Config{RTPLow: 42480, RTPHigh: 42500, Logger: quiet})
-	t.Cleanup(next.Shutdown)
-	restore(loaded(t, f), next, nil, quiet)
-
-	// The one this build wrote over the top of it would have been empty.
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Errorf("the unreadable file is still in the way: %v", err)
-	}
-	kept, err := os.ReadFile(path + ".unreadable")
-	if err != nil {
-		t.Fatalf("it was not moved aside: %v", err)
-	}
-	if string(kept) != fromTheFuture {
-		t.Errorf("what was moved aside is not what was there: %s", kept)
-	}
-	// And the file it could not read left nothing behind in the server.
-	if got := next.Snapshot(); len(got) != 0 {
-		t.Errorf("it restored something out of a file it could not read: %+v", got)
-	}
 }

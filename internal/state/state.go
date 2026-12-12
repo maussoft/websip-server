@@ -53,18 +53,9 @@ import (
 	"github.com/mevdschee/websip-server/internal/push"
 )
 
-// version is the shape of what is inside. A file from a future build is left
-// alone rather than half read: coming back to an older binary should cost the
-// notifications until everybody visits again, not the file.
-//
-// A file with a switchboard in it is version 2. A build that only knows version
-// 1 would read the phones out of it, not notice the accounts, and write them
-// away five minutes later. A file without one is still written as version 1,
-// so that going back costs nothing when there is nothing to lose.
-const (
-	version            = 1
-	versionSwitchboard = 2
-)
+// version is the shape of what is inside. Any other is refused rather than
+// half read.
+const version = 2
 
 // magic marks an encrypted file and says which format it is, so that one
 // written by a later build is refused rather than decrypted into nonsense. It
@@ -150,9 +141,9 @@ func (f *File) Load() (Contents, error) {
 	if err := json.Unmarshal(plain, &c); err != nil {
 		return Contents{}, fmt.Errorf("state: %s is not readable: %w", f.path, err)
 	}
-	if c.Version != version && c.Version != versionSwitchboard {
-		return Contents{}, fmt.Errorf("state: %s was written by version %d, this build reads up to %d",
-			f.path, c.Version, versionSwitchboard)
+	if c.Version != version {
+		return Contents{}, fmt.Errorf("state: %s was written by version %d, this build reads %d",
+			f.path, c.Version, version)
 	}
 	return Contents{Phones: c.Phones, Switchboard: c.Switchboard}, nil
 }
@@ -167,12 +158,8 @@ func (f *File) Save(c Contents) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	v := version
-	if len(c.Switchboard) > 0 {
-		v = versionSwitchboard
-	}
 	b, err := json.MarshalIndent(contents{
-		Version:     v,
+		Version:     version,
 		Written:     time.Now().UTC().Format(time.RFC3339),
 		Phones:      c.Phones,
 		Switchboard: c.Switchboard,
@@ -232,14 +219,6 @@ func (f *File) seal(plain []byte) ([]byte, error) {
 // a later build, and a file somebody edited are three different conversations.
 func (f *File) open(b []byte) ([]byte, error) {
 	if !bytes.HasPrefix(b, magic) {
-		if len(b) > 0 && b[0] == '{' {
-			// Written before this was encrypted. It is read once and the next
-			// write seals it, so an upgrade costs nothing and the plaintext
-			// stops existing at the next tick.
-			f.log.Warn("the state file is not encrypted; it will be on the next write",
-				"path", f.path)
-			return b, nil
-		}
 		return nil, fmt.Errorf("state: %s is not a state file this build wrote", f.path)
 	}
 	rest := b[len(magic):]
