@@ -191,6 +191,9 @@ when it cannot read the file, rather than starting without anybody's account.
 
 ### Coming from websip-accounts
 
+[deploy/SWITCHOVER.md](deploy/SWITCHOVER.md) has the commands for doing this
+under systemd, and for going back.
+
 `-import-accounts` names a directory with the `state.json` and `state.key` of a
 websip-accounts server, and takes its accounts over the first time it runs.
 Stop the old server first, so that the file is complete and the SIP port is
@@ -295,7 +298,7 @@ Build for the server's architecture, from this directory:
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
         -o websip-server .
 
-Copy it and the two files in `deploy/` to the machine:
+Copy it, the unit and the vhost in `deploy/` to the machine:
 
     scp websip-server root@ws.belfabriek.app:/usr/local/bin/
     scp deploy/websip-server.service root@ws.belfabriek.app:/etc/systemd/system/
@@ -319,8 +322,9 @@ out of the state file in the unit's `StateDirectory`, which is also where the
 signing key lives: replace that key and every browser that had subscribed goes
 quiet until it visits again.
 
-Without a writable `StateDirectory` the server says so at startup and runs on,
-losing the accounts on every restart until a browser opens the page again.
+The server needs a writable `StateDirectory`. Without one it does not start, or,
+if there is a key but the file cannot be written, it runs and gives nobody an
+account.
 
 Without a writable `StateDirectory` the log says `notifications are off: no
 usable push key` and the telephone runs on without them, which is the point: an
