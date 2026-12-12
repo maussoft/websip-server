@@ -1,0 +1,302 @@
+# The websip protocol
+
+A proposal, not yet what the code does. It describes how a client talks to the
+server once SIP is no longer used inside it. SIP stays at one edge, as the way
+to reach the telephone network through somebody's own provider.
+
+    browser --+                    +-- browser
+              +-- WebSocket: core -+
+    browser --+                    +-- SIP client -- provider -- telephone network
+
+Two rules keep it simple:
+
+- The core knows numbers and calls between two ends. It knows nothing
+  about SIP, and everything between websip users works with no SIP in sight.
+- The server passes things on. Message text and file contents are never
+  stored, logged or traced.
+
+## Numbers
+
+An account is a six digit **number** and a **key**, 144 random bits that the
+server hands out once. The server keeps only a SHA-256 hash of the key. That is
+enough for a key this long, and it means the state file no longer holds
+anything one can log in with. (It can today, because SIP needs the password
+itself.)
+
+An account is logged in on one **device** at a time, a device being one browser
+or app with a random id it made itself. Logging in on another moves the account
+there.
+
+## The connection
+
+One WebSocket at `/ws`. Text frames are JSON control messages, and binary
+frames are call audio. Files use a connection of their own, so that they cannot
+hold up a call.
+
+Every message has a `type`. One the client wants an answer to has an `id` as
+well, and is answered by exactly one of:
+
+    {"type": "ok", "re": 7, ...}
+    {"type": "error", "re": 7, "code": "busy", "text": "..."}
+
+`code` is for the program and `text` is for a person. The codes are listed at
+the end.
+
+There is one version of the protocol. The server sends it on connecting, and a
+client that has another one reloads itself. Older versions are not supported.
+
+### Logging in
+
+    server  {"type": "hello", "version": 1}
+
+    client  {"type": "create", "id": 1, "device": "9f2c..."}
+    server  {"type": "ok", "re": 1, "number": "482913", "key": "Vzg-9oHG..."}
+
+    client  {"type": "login", "id": 1, "number": "482913", "key": "...", "device": "9f2c..."}
+    server  {"type": "ok", "re": 1, "name": "Front desk", "line": null, "call": null, "blocked": []}
+
+`create` logs in as well. It is limited per address, and is where verifying an
+email address comes in later. The account is on disk before the key is sent.
+
+Nothing else is accepted before logging in. The key is never in a URL, where it
+would end up in an access log. Failed logins are limited per address, and an
+unknown number gets the same answer as a wrong key. They are not limited per
+number: the key is too long to guess, and such a limit would let anybody lock
+somebody else out.
+
+A device that logs in while it still has an older connection replaces it. That
+is what a phone changing networks looks like. `call` is then the call it was
+on, which carries on.
+
+### Moving to another device
+
+An account belongs to the device that logged in last, also while that one is
+not connected. Another device with the right key gets the error `elsewhere`,
+and the client asks whether to move the account. If so it logs in again with
+`"move": true`. The server ends a running call, forgets the notification
+subscription of the old device, and tells it if it is connected:
+
+    server  {"type": "moved"}
+
+If it is not, it gets `elsewhere` when it next logs in. Either way it does not
+try again by itself, or the two would keep taking the account from each other. Open chats and contacts stay behind on the
+old device, since the server has neither.
+
+    {"type": "name", "id": 2, "name": "Front desk"}     what others see
+    {"type": "delete", "id": 3, "key": "..."}           the account and all that goes with it
+    {"type": "block", "id": 4, "number": "100789"}
+    {"type": "unblock", "id": 5, "number": "100789"}
+
+### Blocking
+
+Anybody who knows a number can call it and write to it, as with a telephone,
+until they are blocked. Somebody who is blocked is not told. To them the other
+is offline: calls end with `no-answer` after the usual time, and messages go on
+waiting. The blocked person causes no notifications.
+
+The server keeps the list, because it has to act on it when the device is not
+there. `login` returns it as `blocked`. It works on websip numbers, not on
+callers from outside.
+
+## Presence
+
+A number is online when its device is connected. Being
+reachable by push notification does not count.
+
+    client  {"type": "watch", "numbers": ["100123", "100456"]}
+    server  {"type": "presence", "number": "100123", "online": true}
+
+`watch` is the whole contact list, sent after logging in and when it changes.
+The server holds it in memory while the device is connected. Somebody who is
+blocked always sees the other as offline.
+
+Presence is only shown to people who have each other in their lists. Anybody
+else appears offline, with no way to tell the difference. Otherwise a script
+could follow when every number on the server is awake.
+
+## Calls
+
+A number has one call at a time.
+
+    caller  {"type": "call", "id": 4, "to": "100456"}
+    server  {"type": "ok", "re": 4, "call": "c81f"}
+
+    callee  {"type": "incoming", "call": "c81f", "from": "482913", "name": "Front desk"}
+    callee  {"type": "answer", "id": 9, "call": "c81f"}
+
+    both    {"type": "call-state", "call": "c81f", "state": "up", "codec": "opus"}
+    either  {"type": "hangup", "id": 5, "call": "c81f"}
+    both    {"type": "call-state", "call": "c81f", "state": "ended", "reason": "hangup"}
+
+`state` is `waking` (nobody connected, a notification is on its way),
+`ringing`, `up` or `ended`. `reason` is `hangup`, `declined`, `busy`,
+`no-answer`, `moved` (to another device) or `failed`.
+
+`{"type": "decline", "id": 6, "call": "c81f"}` declines. If the device is not
+connected, or does not react, the server sends a notification and keeps the call
+ringing for 30 seconds, after which it ends with `no-answer`. A device that logs
+in during that time gets `incoming` as usual.
+
+If a connection drops, the call waits 20 seconds for the device to come back.
+
+### Audio
+
+As it is today:
+
+    byte  0     1 Opus, 2 G.711 mu-law, 3 G.711 A-law
+    bytes 1-4   sequence number, big endian
+    bytes 5..   the payload
+
+Between websip users it is always Opus, wideband, and the server passes it from
+one WebSocket to the other without looking inside. G.711 only occurs on outside
+calls, and the browser converts it. Audio that a slow connection cannot take is
+dropped and never queued, so that delay cannot build up.
+
+## Chat
+
+    sender    {"type": "message", "to": "100456", "msg": "m1", "text": "hello"}
+    receiver  {"type": "message", "from": "482913", "name": "Front desk", "msg": "m1", "text": "hello"}
+    receiver  {"type": "received", "to": "482913", "msg": "m1"}
+    sender    {"type": "received", "from": "100456", "msg": "m1"}
+
+`msg` is chosen by the sender. A message is delivered when the receiving client
+says so, not when the server has passed it on. A client that sees the same
+`msg` from the same person twice confirms it again and shows it once. Text is at
+most 4000 bytes.
+
+If nobody is there, the server does not keep the message:
+
+    server  {"type": "waiting", "to": "100456", "msg": "m1"}
+    server  {"type": "ready", "number": "100456"}
+
+It remembers, in memory, only that this device has something for that number. It
+sends a notification saying who wrote, without any text, and says `ready` when
+the number comes online. The client then sends its waiting messages again.
+Closing the chat sends `{"type": "forget", "to": "100456"}`, and the server
+drops even that.
+
+`{"type": "typing", "to": "100456"}` is passed on and never answered.
+
+Closing a chat is local. The other side is not told.
+
+## Files
+
+    sender    {"type": "file-offer", "to": "100456", "file": "f1", "name": "report.pdf", "size": 1048576, "pub": "..."}
+    receiver  {"type": "file-accept", "to": "482913", "file": "f1", "pub": "..."}
+    server    {"type": "file-go", "file": "f1", "token": "..."}        to both
+
+An offer waits for an offline receiver the way a message does. Either side can
+send `file-cancel` at any time, and closing the chat does so.
+
+After `file-go` each side opens `/file` and sends its token as the first
+message. The token works once and for one minute. What follows is binary
+messages of at most 64 KiB. The server reads one only when it has passed on the
+previous one, so a slow receiver slows the sender down and nothing piles up.
+
+Each side makes a new X25519 key pair per file, with `pub` the public half. The
+pieces are encrypted with AES-256-GCM under a key derived from both, numbered,
+and the last one marked, so that missing, swapped or cut off pieces are noticed.
+
+The server cannot read what passes through. It does hand over the public keys,
+though, so a server that set out to could put itself in between. The client must
+not claim more than that.
+
+## The outside line
+
+Somebody with a SIP account at a provider can attach it to their number:
+
+    client  {"type": "line-set", "id": 6, "account": "\"Jan\" <sip:1001:secret@provider.example;transport=tcp>"}
+    server  {"type": "ok", "re": 6}
+    server  {"type": "line", "address": "sip:1001@provider.example", "state": "registered"}
+
+    client  {"type": "line-remove", "id": 7}
+
+`state` is `registering`, `registered` or `failed`, with the provider's words in
+`detail`.
+
+The line is written the way baresip writes it, which people can paste from a
+softphone. The server stores it with the account, encrypted, because a SIP
+provider needs the password itself. It is never sent back to the client. A
+number has at most one line for now.
+
+The line belongs to the number, so it moves along to another device. The server
+registers it while the device is connected or can be woken by a notification, as
+now. Otherwise callers would hear ringing that nobody can answer.
+
+An outside call is an ordinary call with `via` added:
+
+    {"type": "call", "id": 8, "to": "+31201234567", "via": "line"}
+    {"type": "incoming", "call": "d410", "from": "+31612345678", "via": "line"}
+
+`via` is never guessed. Six digits can be a local telephone number too, so the
+client asks or shows which one it is going to use. The call is on the user's
+own account and at their own cost. Keypad tones are
+`{"type": "digits", "call": "d410", "digits": "1#"}`.
+
+Outside calls are encrypted as far as the server and no further, and the client
+shows that.
+
+### What has to be guarded
+
+A line makes the server connect to an address somebody typed in. It therefore:
+
+- refuses loopback, private and link local addresses, judged on the address the
+  name resolves to and not on the name. An administrator with a PBX on their own
+  network can allow it with a flag
+- tries a wrong password three times and then waits, as it does now
+- limits how often a line can be changed
+- writes no SIP traffic to the log. The trace in the page shows only that
+  user's own line
+
+## Inside the server
+
+A call has two ends, and the core sees only this:
+
+    type End interface {
+        Ring(from Caller)
+        Answered(codec Codec)
+        Audio(frame []byte)
+        Digits(digits string)
+        Ended(reason Reason)
+    }
+
+A number is one kind of end and an outside line is the
+other. The line uses today's `internal/sip`, `internal/sdp`, `internal/rtp` and
+`internal/baresip`. Nothing else may import those. `internal/switchboard`
+disappears.
+
+A server started with `-outside=false` has no lines and opens no UDP ports.
+
+## What the server stores
+
+    number, hash of the key, name, created, the day it was last seen
+    the id of the device it is logged in on, and its notification subscription
+    the numbers it has blocked
+    the outside line, if there is one
+    later: the verified email address
+
+All of it is encrypted on disk and goes when the account is deleted. Contacts,
+presence, messages, calls and files are not stored.
+
+## Error codes
+
+    login       unknown number or wrong key
+    elsewhere   the account is in use on another device
+    limit       too often, try again later
+    full        the server has no room for another account
+    version     the client has to reload
+    number      there is no such number
+    busy        the number has a call already
+    no-line     there is no outside line, or it is not registered
+    line        the SIP account cannot be used, with the reason in text
+    invalid     the message is not one this protocol has
+    failed      something went wrong on the server
+
+## Decided for now
+
+- Calls and messages are not encrypted end to end yet. The server does not keep
+  or log them, but it could read them, and the client must not suggest
+  otherwise. They can be encrypted the way files are once the rest works.
+- `number` tells a caller that a number does not exist, because a typing error
+  deserves a clear answer. The server limits how many unknown numbers one
+  account may try.
