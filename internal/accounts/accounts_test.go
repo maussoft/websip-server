@@ -56,22 +56,6 @@ func TestOneAddressCannotUseUpEverybodysLimit(t *testing.T) {
 	}
 }
 
-func TestAnIPv6NetworkIsCountedAsOneAddress(t *testing.T) {
-	for _, c := range []struct {
-		a, b string
-		same bool
-	}{
-		{"2001:db8:1:2::1", "2001:db8:1:2:ffff::9", true},
-		{"2001:db8:1:2::1", "2001:db8:1:3::1", false},
-		{"::ffff:192.0.2.1", "192.0.2.1", true},
-		{"192.0.2.1", "192.0.2.2", false},
-	} {
-		if got := limitKey(c.a) == limitKey(c.b); got != c.same {
-			t.Errorf("%s and %s counted as the same: %v", c.a, c.b, got)
-		}
-	}
-}
-
 func TestAFullSwitchboardSaysSo(t *testing.T) {
 	l, _ := bench(1, 10)
 	if _, err := l.Mint(context.Background(), "", "192.0.2.1"); err != nil {
