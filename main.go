@@ -89,6 +89,7 @@ func main() {
 	mintRate := flag.Int("mint-rate", 10, "how many accounts one address may be given per minute")
 	opusBitrate := flag.Int("opus-bitrate", 12000, "Opus bitrate the switchboard asks for in a call, in bits per second")
 	opusRate := flag.Int("opus-rate", 8000, "sample rate the switchboard asks for in a call, in hertz; 8000 is narrowband speech")
+	importFrom := flag.String("import-accounts", "", "directory holding the state.json and state.key of a websip-accounts server, whose accounts are taken over the first time this runs; the files are only read")
 	mintFrom := flag.String("mint", "", "base url of a separate websip-accounts server, such as http://127.0.0.1:8081, to use instead of our own switchboard")
 	sipPark := flag.Duration("sip-park", 180*24*time.Hour, "how long to keep the accounts registered after their page closes, so a call can still wake it")
 	sipRing := flag.Duration("sip-ring", 30*time.Second, "how long to hold an incoming call ringing while a notified phone wakes up")
@@ -146,24 +147,39 @@ func main() {
 		os.Exit(1)
 	}
 
+	ownBoard := *ownSwitchboard && *mintFrom == ""
+	if *importFrom != "" && !ownBoard {
+		log.Error("-import-accounts is for our own switchboard, which -mint and -switchboard=false turn off")
+		os.Exit(1)
+	}
+	saved, err := load(stateFile, ownBoard, log)
+	if err != nil {
+		log.Error("cannot read the state, and it holds accounts nobody else has, so nothing "+
+			"was touched; put back the state.key it was written with, or move the file away "+
+			"to start with no accounts", "path", stateFile.Path(), "err", err)
+		os.Exit(1)
+	}
+
 	// Somewhere to get an account for a browser that has never had one. It is
 	// left as a nil interface rather than a nil pointer when there is nowhere
 	// to ask, because a typed nil in an interface is not nil and would be
 	// called.
 	var minter phone.Minter
 	var board *exchange
+	var keeper *state.Keeper
 	switch {
 	case *mintFrom != "":
 		m := accounts.New(*mintFrom)
 		minter = m
 		log.Info("using a separate account server, so our own switchboard is off", "from", m.Where())
-	case *ownSwitchboard:
+	case ownBoard:
 		// Before any phone is brought back, so that the first thing a restored
 		// phone does, which is register, finds somebody answering.
 		board, err = startExchange(exchangeConfig{
 			domain: *domain, addr: *sipAddr, maxAccounts: *maxExtensions, mintRate: *mintRate,
-			opus: sdp.Options{PlaybackRate: *opusRate, Bitrate: *opusBitrate, FEC: true},
-			path: defaultSwitchboardPath(), keyPath: defaultKeyStatePath(),
+			opus:       sdp.Options{PlaybackRate: *opusRate, Bitrate: *opusBitrate, FEC: true},
+			importFrom: *importFrom, saved: saved,
+			save: func() error { return keeper.Write() },
 		}, log)
 		if err != nil {
 			log.Error("the switchboard cannot run; pass -switchboard=false to do without it", "err", err)
@@ -200,19 +216,19 @@ func main() {
 		ringer.Store().WhenEmpty(phones.Unsubscribed)
 	}
 
-	restore(stateFile, phones, ringer, log)
+	restore(saved.Phones, phones, ringer, log)
+	keeper = state.NewKeeper(stateFile, func() (state.Contents, error) {
+		return collect(phones, ringer, board, saved.Switchboard)
+	}, state.Every, log)
 	// Write once now rather than leaving the first attempt five minutes away:
 	// a directory this cannot write to should be a line in the log at startup,
 	// not a surprise after the next reboot.
-	if err := stateFile.Save(collect(phones, ringer)); err != nil {
+	if err := keeper.Write(); err != nil {
 		log.Error("cannot write the state file, so a restart will silence every phone",
 			"path", stateFile.Path(), "err", err)
 		log.Error("give the service somewhere to write it, with StateDirectory= in the " +
 			"systemd unit, or run it from a directory it owns")
 	}
-	keeper := state.NewKeeper(stateFile, func() []state.Phone {
-		return collect(phones, ringer)
-	}, state.Every, log)
 	log.Info("keeping state", "path", stateFile.Path(), "every", state.Every)
 
 	upgrader := &ws.Upgrader{
@@ -296,6 +312,7 @@ func main() {
 	// Write before unregistering, because Shutdown empties the manager and
 	// there would be nothing left to write down afterwards.
 	keeper.Stop()
+	last, lastErr := collect(phones, ringer, board, saved.Switchboard)
 	// Unregister next. A registrar that is not told keeps sending calls at a
 	// process that has gone, and the caller hears nothing at all.
 	phones.Shutdown()
@@ -303,6 +320,18 @@ func main() {
 	// of them have just said goodbye to.
 	if board != nil {
 		board.stop()
+		// And once more, now that the phones in here have signed off. Their
+		// ports are gone, and a registration for one would send the first
+		// callers after a restart to nobody.
+		if lastErr == nil {
+			last.Switchboard, lastErr = board.snapshot()
+		}
+		if lastErr == nil {
+			lastErr = stateFile.Save(last)
+		}
+		if lastErr != nil {
+			log.Error("could not write the state file", "path", stateFile.Path(), "err", lastErr)
+		}
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -319,9 +348,10 @@ func displayHost(addr string) string {
 	return addr
 }
 
-// collect is everything worth surviving a restart, gathered from the two
-// places that hold it.
-func collect(phones *phone.Manager, ringer *push.Ringer) []state.Phone {
+// collect is everything worth surviving a restart, gathered from the places
+// that hold it. Without a switchboard of our own, what one left in the file
+// earlier is passed through as it was.
+func collect(phones *phone.Manager, ringer *push.Ringer, board *exchange, idle json.RawMessage) (state.Contents, error) {
 	var subs map[string][]push.Subscription
 	if ringer != nil {
 		subs = ringer.Store().All()
@@ -333,7 +363,43 @@ func collect(phones *phone.Manager, ringer *push.Ringer) []state.Phone {
 			ID: s.ID, Accounts: s.Accounts, Seen: s.Seen, Subs: subs[s.ID],
 		})
 	}
-	return out
+	c := state.Contents{Phones: out, Switchboard: idle}
+	if board != nil {
+		var err error
+		if c.Switchboard, err = board.snapshot(); err != nil {
+			return state.Contents{}, err
+		}
+	}
+	return c, nil
+}
+
+// load reads what the last run was holding.
+//
+// A file it cannot read is moved aside when there are only phones to lose,
+// since each of them comes back with a visit. Accounts do not, so a server
+// with a switchboard of its own gets the error instead and has to stop.
+func load(f *state.File, accounts bool, log *slog.Logger) (state.Contents, error) {
+	saved, err := f.Load()
+	if err == nil {
+		return saved, nil
+	}
+	if accounts {
+		return state.Contents{}, err
+	}
+	// Do not write over it. A file this build cannot read is nearly always
+	// one a later build wrote, and going back to an older binary for an
+	// afternoon should not destroy what the newer one was holding. It is
+	// moved aside so the next write has somewhere to go and the old one is
+	// still there to go back to.
+	aside := f.Path() + ".unreadable"
+	if renameErr := os.Rename(f.Path(), aside); renameErr != nil {
+		log.Error("could not read the state file and could not move it aside",
+			"path", f.Path(), "err", err, "move", renameErr)
+	} else {
+		log.Error("could not read the state file, so it was moved aside and this "+
+			"run starts fresh", "path", f.Path(), "moved_to", aside, "err", err)
+	}
+	return state.Contents{}, nil
 }
 
 // restore puts back what the last run was holding.
@@ -343,24 +409,7 @@ func collect(phones *phone.Manager, ringer *push.Ringer) []state.Phone {
 // for a browser that cannot be woken only means a caller waits on it. That is
 // the same rule a page closing goes through, which is the point. A restart
 // should look, from the outside, like nothing happened.
-func restore(f *state.File, phones *phone.Manager, ringer *push.Ringer, log *slog.Logger) {
-	saved, err := f.Load()
-	if err != nil {
-		// Do not write over it. A file this build cannot read is nearly always
-		// one a later build wrote, and going back to an older binary for an
-		// afternoon should not destroy what the newer one was holding. It is
-		// moved aside so the next write has somewhere to go and the old one is
-		// still there to go back to.
-		aside := f.Path() + ".unreadable"
-		if err := os.Rename(f.Path(), aside); err != nil {
-			log.Error("could not read the state file and could not move it aside",
-				"path", f.Path(), "err", err)
-		} else {
-			log.Error("could not read the state file, so it was moved aside and this "+
-				"run starts fresh", "path", f.Path(), "moved_to", aside, "err", err)
-		}
-		return
-	}
+func restore(saved []state.Phone, phones *phone.Manager, ringer *push.Ringer, log *slog.Logger) {
 	if len(saved) == 0 {
 		return
 	}
@@ -388,7 +437,7 @@ func restore(f *state.File, phones *phone.Manager, ringer *push.Ringer, log *slo
 			skipped++
 		}
 	}
-	log.Info("read the state file", "path", f.Path(), "phones", back, "skipped", skipped)
+	log.Info("brought back the phones from the state file", "phones", back, "skipped", skipped)
 }
 
 // parsePortRange reads a "low-high" pair of UDP ports for call audio.

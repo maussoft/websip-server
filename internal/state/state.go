@@ -56,7 +56,15 @@ import (
 // version is the shape of what is inside. A file from a future build is left
 // alone rather than half read: coming back to an older binary should cost the
 // notifications until everybody visits again, not the file.
-const version = 1
+//
+// A file with a switchboard in it is version 2. A build that only knows version
+// 1 would read the phones out of it, not notice the accounts, and write them
+// away five minutes later. A file without one is still written as version 1,
+// so that going back costs nothing when there is nothing to lose.
+const (
+	version            = 1
+	versionSwitchboard = 2
+)
 
 // magic marks an encrypted file and says which format it is, so that one
 // written by a later build is refused rather than decrypted into nonsense. It
@@ -76,10 +84,20 @@ type Phone struct {
 	Subs     []push.Subscription `json:"subscriptions,omitempty"`
 }
 
+// Contents is everything that is kept.
+type Contents struct {
+	Phones []Phone
+	// Switchboard belongs to our own switchboard, which is the only thing that
+	// knows what is in it. A server running without one has to hand back what
+	// it was given: these are accounts, and nobody else has the passwords.
+	Switchboard json.RawMessage
+}
+
 type contents struct {
-	Version int     `json:"version"`
-	Written string  `json:"written"`
-	Phones  []Phone `json:"phones"`
+	Version     int             `json:"version"`
+	Written     string          `json:"written"`
+	Phones      []Phone         `json:"phones"`
+	Switchboard json.RawMessage `json:"switchboard,omitempty"`
 }
 
 // File is the state on disk, encrypted under key.
@@ -113,30 +131,30 @@ func (f *File) Path() string { return f.path }
 
 // Load reads what was there. A file that is not there at all is a first run
 // rather than a problem.
-func (f *File) Load() ([]Phone, error) {
+func (f *File) Load() (Contents, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	b, err := os.ReadFile(f.path)
 	if os.IsNotExist(err) {
-		return nil, nil
+		return Contents{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return Contents{}, err
 	}
 	plain, err := f.open(b)
 	if err != nil {
-		return nil, err
+		return Contents{}, err
 	}
 	var c contents
 	if err := json.Unmarshal(plain, &c); err != nil {
-		return nil, fmt.Errorf("state: %s is not readable: %w", f.path, err)
+		return Contents{}, fmt.Errorf("state: %s is not readable: %w", f.path, err)
 	}
-	if c.Version != version {
-		return nil, fmt.Errorf("state: %s was written by version %d, this build reads %d",
-			f.path, c.Version, version)
+	if c.Version != version && c.Version != versionSwitchboard {
+		return Contents{}, fmt.Errorf("state: %s was written by version %d, this build reads up to %d",
+			f.path, c.Version, versionSwitchboard)
 	}
-	return c.Phones, nil
+	return Contents{Phones: c.Phones, Switchboard: c.Switchboard}, nil
 }
 
 // Save replaces the file, or leaves the old one exactly as it was.
@@ -145,14 +163,19 @@ func (f *File) Load() ([]Phone, error) {
 // which on any filesystem this runs on is atomic. Writing in place would mean
 // a machine that lost power mid-write came back to half a file, and half a
 // file here is every telephone silent rather than the last few minutes lost.
-func (f *File) Save(phones []Phone) error {
+func (f *File) Save(c Contents) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	v := version
+	if len(c.Switchboard) > 0 {
+		v = versionSwitchboard
+	}
 	b, err := json.MarshalIndent(contents{
-		Version: version,
-		Written: time.Now().UTC().Format(time.RFC3339),
-		Phones:  phones,
+		Version:     v,
+		Written:     time.Now().UTC().Format(time.RFC3339),
+		Phones:      c.Phones,
+		Switchboard: c.Switchboard,
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -226,7 +249,7 @@ func (f *File) open(b []byte) ([]byte, error) {
 	plain, err := f.aead.Open(nil, rest[:nonceSize], rest[nonceSize:], magic)
 	if err != nil {
 		return nil, fmt.Errorf("state: %s will not decrypt, so either the key has "+
-			"changed or the file has: %w", f.path, errors.Unwrap(err))
+			"changed or the file has", f.path)
 	}
 	return plain, nil
 }
@@ -240,12 +263,21 @@ func (f *File) open(b []byte) ([]byte, error) {
 // it should be on one machine as against another.
 const Every = 5 * time.Minute
 
-// Keeper writes the file on a timer, and once more on the way out.
+// ErrStopped reports a write asked for after the last one.
+var ErrStopped = errors.New("state: the server is stopping")
+
+// Keeper writes the file on a timer, when asked to, and once more on the way
+// out.
 type Keeper struct {
 	f       *File
-	collect func() []Phone
+	collect func() (Contents, error)
 	every   time.Duration
 	log     *slog.Logger
+
+	// mu is held from collecting to having written. Otherwise of two writes at
+	// once the one that looked first could land last, and undo the other.
+	mu      sync.Mutex
+	stopped bool
 
 	quit chan struct{}
 	done chan struct{}
@@ -253,7 +285,7 @@ type Keeper struct {
 
 // NewKeeper starts the writer. collect is asked for everything worth keeping,
 // on the keeper's own goroutine, so it must not block.
-func NewKeeper(f *File, collect func() []Phone, every time.Duration, log *slog.Logger) *Keeper {
+func NewKeeper(f *File, collect func() (Contents, error), every time.Duration, log *slog.Logger) *Keeper {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -278,22 +310,43 @@ func (k *Keeper) run() {
 		case <-k.quit:
 			return
 		case <-t.C:
-			k.write()
+			k.try()
 		}
 	}
 }
 
-func (k *Keeper) write() {
-	if err := k.f.Save(k.collect()); err != nil {
+// Write writes the file now, for what cannot wait for the timer.
+func (k *Keeper) Write() error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.stopped {
+		return ErrStopped
+	}
+	return k.save()
+}
+
+func (k *Keeper) save() error {
+	c, err := k.collect()
+	if err != nil {
+		return err
+	}
+	return k.f.Save(c)
+}
+
+func (k *Keeper) try() {
+	if err := k.Write(); err != nil {
 		k.log.Error("could not write the state file", "path", k.f.Path(), "err", err)
 	}
 }
 
 // Stop writes once more and waits for it. What is in memory at shutdown is
 // newer than anything on disk, and a clean stop is the one moment that is
-// certain to be worth keeping.
+// certain to be worth keeping. Nothing is written through the keeper after it.
 func (k *Keeper) Stop() {
 	close(k.quit)
 	<-k.done
-	k.write()
+	k.try()
+	k.mu.Lock()
+	k.stopped = true
+	k.mu.Unlock()
 }

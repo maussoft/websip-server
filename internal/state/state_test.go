@@ -3,11 +3,14 @@ package state
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,10 +57,11 @@ func sample() []Phone {
 func TestItComesBackTheWayItWentIn(t *testing.T) {
 	f := open(t, filepath.Join(t.TempDir(), "state.json"), testKey(1))
 	want := sample()
-	if err := f.Save(want); err != nil {
+	if err := f.Save(Contents{Phones: want}); err != nil {
 		t.Fatalf("save: %v", err)
 	}
-	got, err := f.Load()
+	loaded, err := f.Load()
+	got := loaded.Phones
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -80,7 +84,7 @@ func TestItComesBackTheWayItWentIn(t *testing.T) {
 func TestTheFileGivesNothingAway(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	f := open(t, path, testKey(1))
-	if err := f.Save(sample()); err != nil {
+	if err := f.Save(Contents{Phones: sample()}); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)
@@ -110,13 +114,14 @@ func TestTheFileGivesNothingAway(t *testing.T) {
 // fail rather than produce something.
 func TestTheWrongKeyWillNotOpenIt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
-	if err := open(t, path, testKey(1)).Save(sample()); err != nil {
+	if err := open(t, path, testKey(1)).Save(Contents{Phones: sample()}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := open(t, path, testKey(9)).Load(); err == nil {
 		t.Fatal("another key opened it")
 	}
-	got, err := open(t, path, testKey(1)).Load()
+	loaded, err := open(t, path, testKey(1)).Load()
+	got := loaded.Phones
 	if err != nil || len(got) != 1 {
 		t.Fatalf("the right key gave %v, %v", got, err)
 	}
@@ -127,7 +132,7 @@ func TestTheWrongKeyWillNotOpenIt(t *testing.T) {
 func TestAnAlteredFileIsRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	f := open(t, path, testKey(1))
-	if err := f.Save(sample()); err != nil {
+	if err := f.Save(Contents{Phones: sample()}); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(path)
@@ -151,11 +156,11 @@ func TestAnAlteredFileIsRefused(t *testing.T) {
 func TestEveryWriteLooksDifferent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	f := open(t, path, testKey(1))
-	if err := f.Save(sample()); err != nil {
+	if err := f.Save(Contents{Phones: sample()}); err != nil {
 		t.Fatal(err)
 	}
 	first, _ := os.ReadFile(path)
-	if err := f.Save(sample()); err != nil {
+	if err := f.Save(Contents{Phones: sample()}); err != nil {
 		t.Fatal(err)
 	}
 	second, _ := os.ReadFile(path)
@@ -177,14 +182,15 @@ func TestAPlaintextFileIsReadAndThenSealed(t *testing.T) {
 	}
 
 	f := open(t, path, testKey(1))
-	got, err := f.Load()
+	loaded, err := f.Load()
+	got := loaded.Phones
 	if err != nil {
 		t.Fatalf("an older file was not readable: %v", err)
 	}
 	if len(got) != 1 || got[0].Accounts != sample()[0].Accounts {
 		t.Fatalf("it read %+v", got)
 	}
-	if err := f.Save(got); err != nil {
+	if err := f.Save(loaded); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(path)
@@ -200,7 +206,8 @@ func TestAPlaintextFileIsReadAndThenSealed(t *testing.T) {
 // A file that is not there is a first run, not a failure.
 func TestAMissingFileIsAFirstRun(t *testing.T) {
 	f := open(t, filepath.Join(t.TempDir(), "nothing.json"), testKey(1))
-	got, err := f.Load()
+	loaded, err := f.Load()
+	got := loaded.Phones
 	if err != nil || got != nil {
 		t.Errorf("load gave %v, %v", got, err)
 	}
@@ -212,7 +219,7 @@ func TestSaveReplacesOrLeavesAlone(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
 	f := open(t, path, testKey(1))
-	if err := f.Save(sample()); err != nil {
+	if err := f.Save(Contents{Phones: sample()}); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(path)
@@ -227,7 +234,7 @@ func TestSaveReplacesOrLeavesAlone(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(dir, 0o700) })
 
-	if err := f.Save(nil); err == nil {
+	if err := f.Save(Contents{}); err == nil {
 		t.Error("saving into an unwritable directory reported success")
 	}
 	after, err := os.ReadFile(path)
@@ -248,7 +255,7 @@ func TestSaveReplacesOrLeavesAlone(t *testing.T) {
 // half read, so going back to an older binary costs a visit and not the file.
 func TestAFileFromAnotherVersionIsRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
-	b, _ := json.Marshal(map[string]any{"version": version + 1, "phones": sample()})
+	b, _ := json.Marshal(map[string]any{"version": versionSwitchboard + 1, "phones": sample()})
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -274,9 +281,9 @@ func TestTheKeeperWritesOnATimerAndOnceAtTheEnd(t *testing.T) {
 
 	// Counted from the keeper's own goroutine and read from this one.
 	var asked atomic.Int32
-	k := NewKeeper(f, func() []Phone {
+	k := NewKeeper(f, func() (Contents, error) {
 		asked.Add(1)
-		return sample()
+		return Contents{Phones: sample()}, nil
 	}, 30*time.Millisecond, quiet())
 
 	time.Sleep(200 * time.Millisecond)
@@ -284,7 +291,8 @@ func TestTheKeeperWritesOnATimerAndOnceAtTheEnd(t *testing.T) {
 	if ticks < 2 {
 		t.Fatalf("the timer produced %d writes in seven of its intervals", ticks)
 	}
-	got, err := f.Load()
+	loaded, err := f.Load()
+	got := loaded.Phones
 	if err != nil || len(got) != 1 {
 		t.Fatalf("while running: %v, %v", got, err)
 	}
@@ -305,5 +313,71 @@ func TestTheKeeperWritesOnATimerAndOnceAtTheEnd(t *testing.T) {
 func TestTheCadenceIsFiveMinutes(t *testing.T) {
 	if Every != 5*time.Minute {
 		t.Errorf("the state is written every %v", Every)
+	}
+}
+
+// A build from before there was a switchboard refuses version 2 and moves it
+// aside. Had it been written as version 1, that build would have read the
+// phones, not noticed the accounts, and written them away.
+func TestOnlyAFileWithAccountsInItIsTheNewVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	f := open(t, path, testKey(1))
+	for _, c := range []struct {
+		board string
+		want  int
+	}{{"", 1}, {`{"users":[]}`, 2}} {
+		if err := f.Save(Contents{Phones: sample(), Switchboard: json.RawMessage(c.board)}); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := os.ReadFile(path)
+		plain, err := f.open(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ Version int }
+		json.Unmarshal(plain, &got)
+		if got.Version != c.want {
+			t.Errorf("with switchboard %q it is version %d, want %d", c.board, got.Version, c.want)
+		}
+		if _, err := f.Load(); err != nil {
+			t.Errorf("it cannot read its own file back: %v", err)
+		}
+	}
+}
+
+// Of two writes at once, the one that looked first must not land last.
+func TestAWriteNeverUndoesANewerOne(t *testing.T) {
+	f := open(t, filepath.Join(t.TempDir(), "state.json"), testKey(1))
+	var made atomic.Int64
+	k := NewKeeper(f, func() (Contents, error) {
+		n := made.Load()
+		time.Sleep(time.Millisecond)
+		return Contents{Switchboard: json.RawMessage(strconv.FormatInt(n, 10))}, nil
+	}, time.Hour, quiet())
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mine := made.Add(1)
+			if err := k.Write(); err != nil {
+				t.Error(err)
+				return
+			}
+			got, err := f.Load()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if n, _ := strconv.ParseInt(string(got.Switchboard), 10, 64); n < mine {
+				t.Errorf("%d was written, and the file says %d", mine, n)
+			}
+		}()
+	}
+	wg.Wait()
+	k.Stop()
+	if err := k.Write(); !errors.Is(err, ErrStopped) {
+		t.Errorf("writing after the end got %v", err)
 	}
 }

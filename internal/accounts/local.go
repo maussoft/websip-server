@@ -15,6 +15,9 @@ import (
 // allowed to.
 var ErrTooFast = errors.New("accounts are being handed out too fast to this address, try again in a minute")
 
+// ErrNotSaved reports an account that was made and could not be kept.
+var ErrNotSaved = errors.New("the new account could not be saved")
+
 // LocalConfig is what goes into an account line, and how fast one address may
 // have them.
 type LocalConfig struct {
@@ -26,7 +29,11 @@ type LocalConfig struct {
 	// is asked who they are, so this and the limit on how many there can be
 	// are all that stands between a stranger and every number there is.
 	PerMinute int
-	Log       *slog.Logger
+	// Save writes the accounts down. One is only handed out once it has been,
+	// because the browser keeps what it is given and never asks again: a crash
+	// before the next write would leave it with a number that does not exist.
+	Save func() error
+	Log  *slog.Logger
 }
 
 // Local hands out accounts on the switchboard in this process.
@@ -59,6 +66,13 @@ func (l *Local) Mint(_ context.Context, name, from string) (string, error) {
 	u, err := l.users.Mint(name)
 	if err != nil {
 		return "", err
+	}
+	if l.cfg.Save != nil {
+		if err := l.cfg.Save(); err != nil {
+			l.users.Delete(u.Extension)
+			l.cfg.Log.Error("an account could not be written down, so it was not handed out", "err", err)
+			return "", ErrNotSaved
+		}
 	}
 	// Who it went to is left out on purpose. The address of somebody's browser
 	// beside their number is not something a log needs to hold.

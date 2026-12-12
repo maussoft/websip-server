@@ -1,7 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -10,34 +16,39 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/mevdschee/websip-server/internal/phone"
+	"github.com/mevdschee/websip-server/internal/state"
 	"github.com/mevdschee/websip-server/internal/switchboard/sdp"
 	"github.com/mevdschee/websip-server/internal/ws"
 )
 
-// testExchange starts a switchboard on a free port, keeping its state in dir.
-// It listens on UDP and TCP on one number, and a number free on the first may
-// be taken on the second, so it tries a few.
-func testExchange(t *testing.T, dir string) *exchange {
-	t.Helper()
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+func testLog() *slog.Logger {
 	if testing.Verbose() {
-		log = slog.New(slog.NewTextHandler(os.Stderr, nil))
+		return slog.New(slog.NewTextHandler(os.Stderr, nil))
 	}
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func testConfig() exchangeConfig {
+	return exchangeConfig{
+		domain: "phones.test", addr: "127.0.0.1:0", mintRate: 10,
+		opus: sdp.Options{PlaybackRate: 8000, Bitrate: 12000, FEC: true},
+	}
+}
+
+// testExchange starts a switchboard on a free port. It listens on UDP and TCP
+// on one number, and a number free on the first may be taken on the second, so
+// it tries a few.
+func testExchange(t *testing.T, cfg exchangeConfig) *exchange {
+	t.Helper()
 	var err error
 	for i := 0; i < 10; i++ {
 		var x *exchange
-		x, err = startExchange(exchangeConfig{
-			domain: "phones.test", addr: "127.0.0.1:0", mintRate: 10,
-			opus: sdp.Options{PlaybackRate: 8000, Bitrate: 12000, FEC: true},
-			path: filepath.Join(dir, "switchboard.json"), keyPath: filepath.Join(dir, "state.key"),
-		}, log)
-		if err == nil {
+		if x, err = startExchange(cfg, testLog()); err == nil {
 			return x
 		}
 	}
@@ -113,7 +124,7 @@ const otherPhone = "fedcba9876543210fedcba9876543210"
 // The whole program in one test: two browsers that have never been here are
 // each given a number, and one calls the other.
 func TestTwoNewcomersCanCallEachOther(t *testing.T) {
-	x := testExchange(t, t.TempDir())
+	x := testExchange(t, testConfig())
 	base, phones := exchangeServer(t, x, 42500)
 	t.Cleanup(x.stop)
 	t.Cleanup(phones.Shutdown)
@@ -158,28 +169,41 @@ func TestTwoNewcomersCanCallEachOther(t *testing.T) {
 }
 
 // An account outlives the process, and a phone stopping says goodbye to the
-// switchboard while there is still one to hear it.
+// switchboard while there is still one to hear it. What was handed out is on
+// disk before the browser has it, so this holds for a crash as well.
 func TestAnAccountSurvivesARestartOfEverything(t *testing.T) {
-	dir := t.TempDir()
-	x := testExchange(t, dir)
-	base, phones := exchangeServer(t, x, 42550)
+	f := openStateAt(t, filepath.Join(t.TempDir(), "state.json"))
+	var x *exchange
+	var phones *phone.Manager
+	cfg := testConfig()
+	cfg.save = func() error {
+		c, err := collect(phones, nil, x, nil)
+		if err != nil {
+			return err
+		}
+		return f.Save(c)
+	}
+	x = testExchange(t, cfg)
+	base, m := exchangeServer(t, x, 42550)
+	phones = m
 	_, number, _ := newcomer(t, base, testPhone)
 
+	// From here on nothing is saved: this is the crash.
 	phones.Shutdown()
 	if n := x.board.Registrar().Count(); n != 0 {
 		t.Errorf("%d registrations left after the phones were shut down", n)
 	}
 	x.stop()
 
-	raw, err := os.ReadFile(filepath.Join(dir, "switchboard.json"))
+	saved, err := load(f, true, testLog())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), number) {
-		t.Error("the file has a number in it in plain sight")
-	}
-
-	x = testExchange(t, dir)
+	// The phones are left out: that they hold an account here is the next
+	// test's business.
+	next := testConfig()
+	next.saved.Switchboard = saved.Switchboard
+	x = testExchange(t, next)
 	base, phones = exchangeServer(t, x, 42600)
 	t.Cleanup(x.stop)
 	t.Cleanup(phones.Shutdown)
@@ -189,12 +213,134 @@ func TestAnAccountSurvivesARestartOfEverything(t *testing.T) {
 	}
 	// The port is a new one in this test, so the line is written afresh. The
 	// number and the password are the ones from before.
-	advert := x.tp.Advertise()
 	c := dial(t, base, "/ws?p="+testPhone)
 	c.expect("hello")
 	c.say(map[string]any{"type": "accounts",
-		"config": u.AccountLine("phones.test", "udp", "sip:"+advert.HostPort(), 300)})
+		"config": u.AccountLine("phones.test", "udp", "sip:"+x.tp.Advertise().HostPort(), 300)})
 	c.registered()
+}
+
+func TestAnAccountThatCannotBeSavedIsNotHandedOut(t *testing.T) {
+	cfg := testConfig()
+	cfg.save = func() error { return errors.New("disk full") }
+	x := testExchange(t, cfg)
+	defer x.stop()
+	if line, err := x.minter.Mint(context.Background(), "", "192.0.2.1"); err == nil {
+		t.Errorf("handed out %q", line)
+	}
+	if n := x.users.Count(); n != 0 {
+		t.Errorf("%d accounts are left behind", n)
+	}
+}
+
+// Without a switchboard of our own the accounts in the file are not ours to
+// lose either.
+func TestAccountsAreCarriedThroughByAServerThatDoesNotUseThem(t *testing.T) {
+	_, _, phones := newServer(t, nil)
+	idle := json.RawMessage(`{"users":[{"extension":"123456"}]}`)
+	c, err := collect(phones, nil, nil, idle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(c.Switchboard) != string(idle) {
+		t.Errorf("came back as %s", c.Switchboard)
+	}
+}
+
+func TestAnUnreadableStateFileStopsAServerWithAccounts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	os.WriteFile(path, []byte("not ours"), 0o600)
+	if _, err := load(openStateAt(t, path), true, testLog()); err == nil {
+		t.Error("it carried on")
+	}
+	if b, _ := os.ReadFile(path); string(b) != "not ours" {
+		t.Errorf("the file was touched: %q", b)
+	}
+}
+
+// ------------------------------------------------- taking over the old one --
+
+// oldServer writes what a websip-accounts server leaves behind.
+func oldServer(t *testing.T, contents string) (dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	key := bytes.Repeat([]byte{7}, 32)
+	block, _ := aes.NewCipher(key)
+	aead, _ := cipher.NewGCM(block)
+	magic, nonce := []byte("WSACCTSTA1"), make([]byte, 12)
+	sealed := aead.Seal(append(append([]byte(nil), magic...), nonce...), nonce, []byte(contents), magic)
+	os.WriteFile(filepath.Join(dir, "state.json"), sealed, 0o600)
+	os.WriteFile(filepath.Join(dir, "state.key"), []byte(base64.StdEncoding.EncodeToString(key)+"\n"), 0o600)
+	return dir
+}
+
+const oldAccounts = `{"version":1,"users":[
+	{"extension":"482913","name":"Front desk","password":"hunter2hunter2","created":"2026-01-02T03:04:05Z"}]}`
+
+func TestTheOldAccountsAreTakenOverOnce(t *testing.T) {
+	cfg := testConfig()
+	cfg.importFrom = oldServer(t, oldAccounts)
+	before, _ := os.ReadFile(filepath.Join(cfg.importFrom, "state.json"))
+	// A phone that already has the account is how it nearly always is.
+	cfg.saved.Phones = []state.Phone{{Accounts: `<sip:482913:hunter2hunter2@phones.test>`}}
+
+	x := testExchange(t, cfg)
+	u, ok := x.users.Lookup("482913")
+	if !ok || u.Password != "hunter2hunter2" || u.Name != "Front desk" {
+		t.Fatalf("came over as %+v", u)
+	}
+	if after, _ := os.ReadFile(filepath.Join(cfg.importFrom, "state.json")); !bytes.Equal(before, after) {
+		t.Error("the old file was changed")
+	}
+
+	// The flag is still in the unit file at the next start, and an account
+	// deleted in between stays deleted.
+	x.users.Delete("482913")
+	section, err := x.snapshot()
+	x.stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.saved.Switchboard = section
+	x = testExchange(t, cfg)
+	defer x.stop()
+	if x.users.Count() != 0 {
+		t.Error("the second start brought a deleted account back")
+	}
+}
+
+func TestATakeOverThatIsNotCompleteDoesNotStart(t *testing.T) {
+	for name, spoil := range map[string]func(cfg *exchangeConfig){
+		"no file": func(c *exchangeConfig) { os.Remove(filepath.Join(c.importFrom, "state.json")) },
+		"no key":  func(c *exchangeConfig) { os.Remove(filepath.Join(c.importFrom, "state.key")) },
+		"the wrong key": func(c *exchangeConfig) {
+			os.WriteFile(filepath.Join(c.importFrom, "state.key"),
+				[]byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), 0o600)
+		},
+		"a later version": func(c *exchangeConfig) { c.importFrom = oldServer(t, `{"version":2,"users":[]}`) },
+		"an impossible account": func(c *exchangeConfig) {
+			c.importFrom = oldServer(t, `{"version":1,"users":[{"extension":"12","password":"x"}]}`)
+		},
+		"a number already handed out here": func(c *exchangeConfig) {
+			c.saved.Switchboard = json.RawMessage(`{"users":[{"extension":"482913","password":"other"}]}`)
+		},
+		"forgetting to": func(c *exchangeConfig) {
+			c.importFrom = ""
+			c.saved.Phones = []state.Phone{{Accounts: `<sip:482913:hunter2hunter2@phones.test>`}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(state.KeyEnv, "")
+			cfg := testConfig()
+			cfg.importFrom = oldServer(t, oldAccounts)
+			spoil(&cfg)
+			if _, err := accountsFrom(cfg, testLog()); err == nil {
+				t.Error("it went ahead")
+			} else {
+				t.Log(err)
+			}
+		})
+	}
 }
 
 func TestAPortInUseIsAnErrorRatherThanASilentSwitchboard(t *testing.T) {
@@ -203,12 +349,9 @@ func TestAPortInUseIsAnErrorRatherThanASilentSwitchboard(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer taken.Close()
-	dir := t.TempDir()
-	x, err := startExchange(exchangeConfig{
-		domain: "phones.test", addr: taken.LocalAddr().String(),
-		opus: sdp.Options{Bitrate: 12000},
-		path: filepath.Join(dir, "switchboard.json"), keyPath: filepath.Join(dir, "state.key"),
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	cfg := testConfig()
+	cfg.addr = taken.LocalAddr().String()
+	x, err := startExchange(cfg, testLog())
 	if err == nil {
 		x.stop()
 		t.Fatal("started on a port somebody else has")
