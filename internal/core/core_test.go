@@ -21,23 +21,34 @@ const (
 type client struct {
 	t      *testing.T
 	in     chan []byte // what it says
+	speak  chan []byte // and in audio
 	out    chan []byte // what it is told
+	hear   chan []byte // and in audio
 	gone   chan struct{}
 	once   sync.Once
 	nextID int
 }
 
-func (c *client) Read() ([]byte, error) {
+func (c *client) Read() (bool, []byte, error) {
 	select {
 	case b := <-c.in:
-		return b, nil
+		return false, b, nil
+	case b := <-c.speak:
+		return true, b, nil
 	case <-c.gone:
-		return nil, io.EOF
+		return false, nil, io.EOF
 	}
 }
-func (c *client) Write(b []byte) error { c.out <- b; return nil }
-func (c *client) Ping() error          { return nil }
-func (c *client) Close(string)         { c.once.Do(func() { close(c.gone) }) }
+func (c *client) Write(binary bool, b []byte) error {
+	if binary {
+		c.hear <- b
+	} else {
+		c.out <- b
+	}
+	return nil
+}
+func (c *client) Ping() error  { return nil }
+func (c *client) Close(string) { c.once.Do(func() { close(c.gone) }) }
 
 // next is the next thing the client is told.
 func (c *client) next() map[string]any {
@@ -124,7 +135,8 @@ func newBench(t *testing.T, tune func(*Config)) *bench {
 
 func (b *bench) connectFrom(from string) *client {
 	b.t.Helper()
-	c := &client{t: b.t, in: make(chan []byte), out: make(chan []byte, 64), gone: make(chan struct{})}
+	c := &client{t: b.t, in: make(chan []byte), speak: make(chan []byte),
+		out: make(chan []byte, 64), hear: make(chan []byte, 64), gone: make(chan struct{})}
 	go b.Serve(c, from)
 	b.t.Cleanup(func() { c.Close("") })
 	if got := c.next(); got["type"] != "hello" || got["version"] != float64(Version) {

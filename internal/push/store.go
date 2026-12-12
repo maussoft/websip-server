@@ -130,6 +130,13 @@ func (s *Store) Remove(phone, endpoint string) {
 	}
 }
 
+// Forget drops everything about a phone.
+func (s *Store) Forget(phone string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.phones, phone)
+}
+
 // List returns a copy of a phone's subscriptions, so the caller can take its
 // time over the network without holding the lock.
 func (s *Store) List(phone string) []Subscription {
@@ -239,6 +246,10 @@ func (r *Ringer) PublicKey() string { return r.sender.Key().Public() }
 
 // Subscribed reports whether a phone has anybody listening for it.
 func (r *Ringer) Subscribed(phone string) bool { return r.store.Has(phone) }
+
+// Forget stops a phone from being notified, because it is not somebody's phone
+// any more.
+func (r *Ringer) Forget(phone string) { r.store.Forget(phone) }
 
 // Ring notifies every browser subscribed to a phone and reports how many it
 // went to. Zero means there is nothing out there to wake, which is what tells

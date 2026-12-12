@@ -47,7 +47,7 @@ client that has another one reloads itself. Older versions are not supported.
 
 ### Logging in
 
-    server  {"type": "hello", "version": 1}
+    server  {"type": "hello", "version": 1, "audio": {"frameMs": 20, "bitrate": 24000}}
 
     client  {"type": "create", "id": 1, "device": "9f2c..."}
     server  {"type": "ok", "re": 1, "number": "482913", "key": "Vzg-9oHG..."}
@@ -66,7 +66,11 @@ somebody else out.
 
 A device that logs in while it still has an older connection replaces it. That
 is what a phone changing networks looks like. `call` is then the call it was
-on, which carries on.
+on, which carries on:
+
+    {"call": "c81f", "state": "up", "number": "100456", "name": "Jan", "incoming": false}
+
+An incoming call that is still ringing comes as `incoming`, after the answer.
 
 ### Moving to another device
 
@@ -100,15 +104,15 @@ callers from outside.
 
 ## Presence
 
-A number is online when its device is connected. Being
-reachable by push notification does not count.
+A number is online when its device is connected. Being reachable by push
+notification does not count. Whoever has not been mentioned is offline.
 
     client  {"type": "watch", "numbers": ["100123", "100456"]}
     server  {"type": "presence", "number": "100123", "online": true}
 
 `watch` is the whole contact list, sent after logging in and when it changes.
-The server holds it in memory while the device is connected. Somebody who is
-blocked always sees the other as offline.
+The server holds it in memory while the device is connected, for at most 1000
+numbers. Somebody who is blocked always sees the other as offline.
 
 Presence is only shown to people who have each other in their lists. Anybody
 else appears offline, with no way to tell the difference. Otherwise a script
@@ -124,20 +128,24 @@ A number has one call at a time.
     callee  {"type": "incoming", "call": "c81f", "from": "482913", "name": "Front desk"}
     callee  {"type": "answer", "id": 9, "call": "c81f"}
 
-    both    {"type": "call-state", "call": "c81f", "state": "up", "codec": "opus"}
+    caller  {"type": "call-state", "call": "c81f", "state": "ringing"}
+    both    {"type": "call-state", "call": "c81f", "state": "up", "codec": "opus", "name": "Jan"}
     either  {"type": "hangup", "id": 5, "call": "c81f"}
     both    {"type": "call-state", "call": "c81f", "state": "ended", "reason": "hangup"}
 
-`state` is `waking` (nobody connected, a notification is on its way),
-`ringing`, `up` or `ended`. `reason` is `hangup`, `declined`, `busy`,
-`no-answer`, `moved` (to another device) or `failed`.
+`state` is `ringing`, `up` or `ended`. `reason` is `hangup`, `declined`, `busy`,
+`no-answer`, `moved` (to another device) or `failed` (a connection was lost).
 
-`{"type": "decline", "id": 6, "call": "c81f"}` declines. If the device is not
-connected, or does not react, the server sends a notification and keeps the call
-ringing for 30 seconds, after which it ends with `no-answer`. A device that logs
-in during that time gets `incoming` as usual.
+`{"type": "decline", "id": 6, "call": "c81f"}` declines. Every incoming call
+also sends a notification, because a device that is connected may still be
+asleep. It rings for 30 seconds and then ends with `no-answer`. A device that
+logs in during that time gets `incoming` as usual.
+
+The caller sees `ringing` whether or not anybody is there. Saying more would
+tell strangers, and people who are blocked, who is online.
 
 If a connection drops, the call waits 20 seconds for the device to come back.
+When it does, the other side gets `up` once more.
 
 ### Audio
 
@@ -151,6 +159,17 @@ Between websip users it is always Opus, wideband, and the server passes it from
 one WebSocket to the other without looking inside. G.711 only occurs on outside
 calls, and the browser converts it. Audio that a slow connection cannot take is
 dropped and never queued, so that delay cannot build up.
+
+Numbering may start again after an `up`, since a client that was reloaded does
+not know where it was.
+
+## Notifications
+
+A subscription belongs to a device and is sent to `POST /api/push/subscribe`
+with the device id, and not over the WebSocket. A browser may replace its
+subscription while no page is open, and the service worker that hears of it has
+no key to log in with. That makes the device id something to keep private, and
+it is never shown to others.
 
 ## Chat
 
@@ -286,7 +305,8 @@ presence, messages, calls and files are not stored.
     full        the server has no room for another account
     version     the client has to reload
     number      there is no such number
-    busy        the number has a call already
+    busy        you are in a call already
+    no-call     that call is over
     no-line     there is no outside line, or it is not registered
     line        the SIP account cannot be used, with the reason in text
     invalid     the message is not one this protocol has

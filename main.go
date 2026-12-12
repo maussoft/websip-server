@@ -36,6 +36,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mevdschee/websip-server/internal/core"
 	"github.com/mevdschee/websip-server/internal/phone"
 	"github.com/mevdschee/websip-server/internal/push"
 	"github.com/mevdschee/websip-server/internal/state"
@@ -177,6 +178,23 @@ func main() {
 		minter = board.minter
 	}
 
+	// The accounts of the new protocol. See PROTOCOL.md.
+	people := core.NewAccounts(*maxExtensions, func() error { return keeper.Write() })
+	if err := restoreCore(saved.Core, people, ringer); err != nil {
+		log.Error("cannot use the accounts in the state, so nothing was touched",
+			"path", stateFile.Path(), "err", err)
+		os.Exit(1)
+	}
+	var notifier core.Notifier
+	if ringer != nil {
+		notifier = ringer
+	}
+	hub := core.NewHub(core.Config{
+		Accounts: people, Notifier: notifier,
+		Audio:           core.Audio{FrameMs: *frameMs, Bitrate: *bitrate},
+		CreatePerMinute: *mintRate, RingFor: *sipRing, Log: log,
+	})
+
 	phones := phone.New(phone.Config{
 		Audio: phone.AudioConfig{
 			SampleRate: 48000,
@@ -207,7 +225,11 @@ func main() {
 
 	restore(saved.Phones, phones, ringer, log)
 	keeper = state.NewKeeper(stateFile, func() (state.Contents, error) {
-		return collect(phones, ringer, board, saved.Switchboard)
+		c, err := collect(phones, ringer, board, saved.Switchboard)
+		if err == nil {
+			c.Core, err = saveCore(people, ringer)
+		}
+		return c, err
 	}, state.Every, log)
 	// Write once now rather than leaving the first attempt five minutes away:
 	// a directory this cannot write to should be a line in the log at startup,
@@ -239,6 +261,7 @@ func main() {
 	log.Info("serving web assets", "build", build, "revision", revision())
 
 	mux := routes(serverDeps{
+		hub:      hub,
 		phones:   phones,
 		upgrader: upgrader,
 		webFS:    webFS,
@@ -301,7 +324,11 @@ func main() {
 	// Write before unregistering, because Shutdown empties the manager and
 	// there would be nothing left to write down afterwards.
 	keeper.Stop()
+	hub.Close()
 	last, lastErr := collect(phones, ringer, board, saved.Switchboard)
+	if lastErr == nil {
+		last.Core, lastErr = saveCore(people, ringer)
+	}
 	// Unregister next. A registrar that is not told keeps sending calls at a
 	// process that has gone, and the caller hears nothing at all.
 	phones.Shutdown()
@@ -515,6 +542,7 @@ func revision() string {
 // serverDeps is everything the HTTP routes need, gathered so tests can build
 // the same handler main does.
 type serverDeps struct {
+	hub      *core.Hub
 	phones   *phone.Manager
 	upgrader *ws.Upgrader
 	webFS    fs.FS
@@ -718,8 +746,11 @@ func routes(d serverDeps) *http.ServeMux {
 	// The one socket. Accounts, registrations, the SIP log, the caller id and
 	// the audio all travel on it.
 	mux.HandleFunc("GET /ws", func(w http.ResponseWriter, r *http.Request) {
+		// For as long as both are here, a phone id in the address means the
+		// protocol that is on its way out.
+		old := r.URL.Query().Has("p")
 		id := r.URL.Query().Get("p")
-		if !validPhoneID(id) {
+		if old && !validPhoneID(id) {
 			http.Error(w, "that is not a phone", http.StatusBadRequest)
 			return
 		}
@@ -736,6 +767,10 @@ func routes(d serverDeps) *http.ServeMux {
 					"with ProxyPass /ws/ matches nothing and falls through to the " +
 					"catch-all")
 			}
+			return
+		}
+		if !old {
+			d.hub.Serve(socket{conn}, browserAddr(r))
 			return
 		}
 		d.phones.Serve(id, phone.OverWebSocket(conn), browserAddr(r))
@@ -761,6 +796,7 @@ func routes(d serverDeps) *http.ServeMux {
 			phones, subs := d.ringer.Store().Count()
 			out["push"] = map[string]int{"phones": phones, "subscriptions": subs}
 		}
+		out["core"] = d.hub.Stats()
 		if d.board != nil {
 			out["switchboard"] = d.board.stats()
 		}

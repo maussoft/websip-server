@@ -16,7 +16,13 @@ type session struct {
 	// number is set once, on the reading goroutine and under hub.mu.
 	number string
 
+	// watch is the contact list, and shown who in it this client was last told
+	// is online. Both are under hub.mu.
+	watch map[string]bool
+	shown map[string]bool
+
 	out       chan outgoing
+	audio     chan []byte
 	closed    chan struct{}
 	closeOnce sync.Once
 }
@@ -51,11 +57,33 @@ func (s *session) queue(o outgoing) {
 	}
 }
 
+// close does not wait for the connection to be closed. It may be called with
+// the hub locked, and a client that has stopped reading can hold up a write for
+// seconds.
 func (s *session) close(reason string) {
 	s.closeOnce.Do(func() {
 		close(s.closed)
-		s.conn.Close(reason)
+		go s.conn.Close(reason)
 	})
+}
+
+// sendAudio queues a frame. When the queue is full the oldest one goes: audio
+// that is late is worth less than audio that is not, and waiting would put
+// delay into the call that never leaves it again.
+func (s *session) sendAudio(frame []byte) {
+	for {
+		select {
+		case s.audio <- frame:
+			return
+		case <-s.closed:
+			return
+		default:
+		}
+		select {
+		case <-s.audio:
+		default:
+		}
+	}
 }
 
 // answer replies to a request: ok with whatever goes with it, or an error.
@@ -89,7 +117,9 @@ func (s *session) write(ping time.Duration) {
 				s.close(o.reason)
 				return
 			}
-			err = s.conn.Write(o.data)
+			err = s.conn.Write(false, o.data)
+		case frame := <-s.audio:
+			err = s.conn.Write(true, frame)
 		case <-t.C:
 			err = s.conn.Ping()
 		case <-s.closed:

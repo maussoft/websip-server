@@ -159,16 +159,16 @@ func (s *Accounts) Check(number, key string) (Account, error) {
 }
 
 // Login checks the key and puts the account on a device. If it is on another
-// one that takes move. moved reports whether it was.
-func (s *Accounts) Login(number, key, device string, move bool) (a Account, moved bool, err error) {
+// one that takes move, and from is then the device it was on.
+func (s *Accounts) Login(number, key, device string, move bool) (a Account, from string, err error) {
 	if _, err := s.Check(number, key); err != nil {
-		return Account{}, false, err
+		return Account{}, "", err
 	}
 	s.changing.Lock()
 	defer s.changing.Unlock()
 	a, ok := s.Get(number)
 	if !ok {
-		return Account{}, false, errLogin // deleted since
+		return Account{}, "", errLogin // deleted since
 	}
 	if a.Device == device {
 		if day := today(); !a.Seen.Equal(day) {
@@ -176,16 +176,17 @@ func (s *Accounts) Login(number, key, device string, move bool) (a Account, move
 			a.Seen = day
 			s.put(number, &a)
 		}
-		return a.copy(), false, nil
+		return a.copy(), "", nil
 	}
 	if !move {
-		return Account{}, false, errElsewhere
+		return Account{}, "", errElsewhere
 	}
+	from = a.Device
 	a.Device, a.Seen = device, today()
 	if err := s.replace(number, &a); err != nil {
-		return Account{}, false, err
+		return Account{}, "", err
 	}
-	return a.copy(), true, nil
+	return a.copy(), from, nil
 }
 
 // Rename sets the name others see. An empty one leaves just the number.

@@ -82,6 +82,8 @@ type Contents struct {
 	// knows what is in it. A server running without one has to hand back what
 	// it was given: these are accounts, and nobody else has the passwords.
 	Switchboard json.RawMessage
+	// Core is the accounts of the new protocol, with how to notify them.
+	Core json.RawMessage
 }
 
 type contents struct {
@@ -89,6 +91,7 @@ type contents struct {
 	Written     string          `json:"written"`
 	Phones      []Phone         `json:"phones"`
 	Switchboard json.RawMessage `json:"switchboard,omitempty"`
+	Core        json.RawMessage `json:"core,omitempty"`
 }
 
 // File is the state on disk, encrypted under key.
@@ -145,7 +148,7 @@ func (f *File) Load() (Contents, error) {
 		return Contents{}, fmt.Errorf("state: %s was written by version %d, this build reads %d",
 			f.path, c.Version, version)
 	}
-	return Contents{Phones: c.Phones, Switchboard: c.Switchboard}, nil
+	return Contents{Phones: c.Phones, Switchboard: c.Switchboard, Core: c.Core}, nil
 }
 
 // Save replaces the file, or leaves the old one exactly as it was.
@@ -163,6 +166,7 @@ func (f *File) Save(c Contents) error {
 		Written:     time.Now().UTC().Format(time.RFC3339),
 		Phones:      c.Phones,
 		Switchboard: c.Switchboard,
+		Core:        c.Core,
 	}, "", "  ")
 	if err != nil {
 		return err

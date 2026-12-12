@@ -20,6 +20,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/mevdschee/websip-server/internal/core"
 	"github.com/mevdschee/websip-server/internal/phone"
 	"github.com/mevdschee/websip-server/internal/push"
 	"github.com/mevdschee/websip-server/internal/state"
@@ -218,6 +219,7 @@ func newServer(t *testing.T, ringer *push.Ringer) (string, *push.Ringer, *phone.
 	t.Cleanup(phones.Shutdown)
 	assets := fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}}
 	mux := routes(serverDeps{
+		hub:      core.NewHub(core.Config{Accounts: core.NewAccounts(0, nil), Log: quiet}),
 		phones:   phones,
 		upgrader: &ws.Upgrader{MaxMessageSize: 8 << 10, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second},
 		webFS:    assets,

@@ -16,6 +16,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/mevdschee/websip-server/internal/core"
 	"github.com/mevdschee/websip-server/internal/phone"
 	"github.com/mevdschee/websip-server/internal/switchboard/sdp"
 	"github.com/mevdschee/websip-server/internal/ws"
@@ -59,6 +60,7 @@ func exchangeServer(t *testing.T, x *exchange, rtpLow int) (string, *phone.Manag
 		Minter: x.minter, Logger: x.log,
 	})
 	srv := httptest.NewServer(routes(serverDeps{
+		hub:      core.NewHub(core.Config{Accounts: core.NewAccounts(0, nil), Log: x.log}),
 		phones:   phones,
 		upgrader: &ws.Upgrader{MaxMessageSize: 8 << 10, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second},
 		webFS:    fstest.MapFS{}, board: x, log: x.log,
