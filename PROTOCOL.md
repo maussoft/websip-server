@@ -17,11 +17,14 @@ Two rules keep it simple:
 
 ## Numbers
 
-An account is a six digit **number** and a **key**, 144 random bits that the
-server hands out once. The server keeps only a SHA-256 hash of the key. That is
-enough for a key this long, and it means the state file no longer holds
-anything one can log in with. (It can today, because SIP needs the password
-itself.)
+An account is a six digit **number**, the **email address** it was made with,
+and a **key**, 144 random bits that the server hands out once. The server keeps
+only a SHA-256 hash of the key. That is enough for a key this long, and it means
+the state file no longer holds anything one can log in with. (It can today,
+because SIP needs the password itself.)
+
+An email address has one number. It is there to get an account and to get it
+back, and nobody but its owner is ever shown it.
 
 An account is logged in on one **device** at a time, a device being one browser
 or app with a random id it made itself. Logging in on another moves the account
@@ -49,20 +52,16 @@ client that has another one reloads itself. Older versions are not supported.
 
     server  {"type": "hello", "version": 1, "audio": {"frameMs": 20, "bitrate": 24000}}
 
-    client  {"type": "create", "id": 1, "device": "9f2c..."}
-    server  {"type": "ok", "re": 1, "number": "482913", "key": "Vzg-9oHG..."}
-
     client  {"type": "login", "id": 1, "number": "482913", "key": "...", "device": "9f2c..."}
-    server  {"type": "ok", "re": 1, "name": "Front desk", "line": null, "call": null, "blocked": []}
+    server  {"type": "ok", "re": 1, "email": "mara@example.com", "name": "Front desk", "line": null, "call": null, "blocked": []}
 
-`create` logs in as well. It is limited per address, and is where verifying an
-email address comes in later. The account is on disk before the key is sent.
+A device without a key gets one by confirming an email address, described
+below. Nothing but `login`, `email` and `confirm` is accepted before logging in.
 
-Nothing else is accepted before logging in. The key is never in a URL, where it
-would end up in an access log. Failed logins are limited per address, and an
-unknown number gets the same answer as a wrong key. They are not limited per
-number: the key is too long to guess, and such a limit would let anybody lock
-somebody else out.
+The key is never in a URL, where it would end up in an access log. Failed logins
+are limited per network address, and an unknown number gets the same answer as a
+wrong key. They are not limited per number: the key is too long to guess, and
+such a limit would let anybody lock somebody else out.
 
 A device that logs in while it still has an older connection replaces it. That
 is what a phone changing networks looks like. `call` is then the call it was
@@ -71,6 +70,59 @@ on, which carries on:
     {"call": "c81f", "state": "up", "number": "100456", "name": "Jan", "incoming": false}
 
 An incoming call that is still ringing comes as `incoming`, after the answer.
+
+### Confirming an email address
+
+    client  {"type": "email", "id": 1, "email": "mara@example.com", "device": "9f2c..."}
+    server  {"type": "ok", "re": 1}
+
+    client  {"type": "confirm", "id": 2, "email": "mara@example.com", "code": "KTRWMB", "device": "9f2c..."}
+    server  {"type": "ok", "re": 2, "new": true, "number": "482913", "key": "Vzg-9oHG...", ...}
+
+`email` sends a code to the address. The answer is the same whether or not the
+address has a number, so that nobody can find out who is here. `ok` means that
+the mail was handed over, not that it arrived.
+
+The code is six letters, A to Z, in either case. They are letters so that nobody
+takes the code for their number. The mail has the code and no link, because a
+link could open in another browser than the one that is waiting for it.
+
+A code belongs to the address and the device that asked for it, so that a
+stranger who asks for one cannot use up somebody else's attempts. It works once,
+for 15 minutes and for five attempts, and asking again replaces it. A wrong one
+is answered with how many attempts are left:
+
+    server  {"type": "error", "re": 2, "code": "code", "left": 3, "text": "..."}
+
+With `left` at 0 the code is gone, as it is when it has expired or never
+existed. The server keeps codes in memory only. After a restart people ask for
+a new one.
+
+`confirm` logs in as well, and its answer has everything that of `login` has. If
+the address has no number yet it gets one, and `new` is true. The account is on
+disk before the key is sent.
+
+Requests for a code are limited per email address and per network address, and
+so are new accounts per network address. Email addresses are compared without
+regard to case.
+
+### Getting a number back
+
+If the address has a number already, `confirm` gives that number with a new
+key, and `new` is false. The old key stops working, since the server cannot
+hand it out again and it may be in the wrong hands.
+
+If the account is on another device, the client has to ask first:
+
+    server  {"type": "error", "re": 2, "code": "elsewhere", "number": "482913", "text": "..."}
+    client  {"type": "confirm", "id": 3, "email": "mara@example.com", "code": "KTRWMB", "device": "9f2c...", "move": true}
+
+Only a right code gets this answer. It does not use up the code or an attempt,
+and until the `move` nothing changes for the other device. What happens then is
+described next, except that the old device, if it was not connected, gets `login`
+instead of `elsewhere` when it comes back, because its key is no longer valid.
+
+Name, blocked numbers and outside line come along. Contacts do not.
 
 ### Moving to another device
 
@@ -288,18 +340,20 @@ A server started with `-outside=false` has no lines and opens no UDP ports.
 
 ## What the server stores
 
-    number, hash of the key, name, created, the day it was last seen
+    number, email address, hash of the key, name, created, the day it was last seen
     the id of the device it is logged in on, and its notification subscription
     the numbers it has blocked
     the outside line, if there is one
-    later: the verified email address
 
-All of it is encrypted on disk and goes when the account is deleted. Contacts,
-presence, messages, calls and files are not stored.
+All of it is encrypted on disk and goes when the account is deleted. The email
+address can then be used for a new number. Contacts, presence, messages, calls
+and files are not stored.
 
 ## Error codes
 
     login       unknown number or wrong key
+    code        wrong or expired code, with the attempts left in left
+    mail        the mail could not be sent
     elsewhere   the account is in use on another device
     limit       too often, try again later
     full        the server has no room for another account
@@ -320,3 +374,6 @@ presence, messages, calls and files are not stored.
 - `number` tells a caller that a number does not exist, because a typing error
   deserves a clear answer. The server limits how many unknown numbers one
   account may try.
+- Getting a number back by email keeps the outside line. Whoever can read
+  somebody's mail can therefore also call at their cost. Losing the line with
+  every lost device would be worse for everybody else.
