@@ -175,7 +175,9 @@ type browser struct {
 	ctrl  chan []byte
 
 	closeOnce sync.Once
-	closed    chan struct{}
+	// from is the address this browser is at. See Manager.Serve.
+	from   string
+	closed chan struct{}
 
 	txPackets atomic.Uint64
 	txBytes   atomic.Uint64
@@ -329,7 +331,7 @@ func (b *browser) onControl(data []byte) {
 			// A telephone that has turned up with nothing on it. There is a
 			// page on the other end of this socket waiting to be told what it
 			// is, so this is the moment to get it a number.
-			b.dev.mint()
+			b.dev.mint(b.from)
 		}
 	case "dial":
 		b.dev.dial(msg.Account, msg.Target)

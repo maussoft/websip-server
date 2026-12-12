@@ -202,11 +202,11 @@ func (d *Device) dial(accountID, target string) {
 		return
 	}
 	a := d.account(accountID)
-	if a == nil || !a.ln.usable() {
+	if a == nil || !a.ln.Load().usable() {
 		d.note("there is no account here that can place a call")
 		return
 	}
-	l := a.ln
+	l := a.ln.Load()
 	d.mu.Lock()
 	onCall := d.call != nil
 	d.mu.Unlock()
@@ -293,12 +293,12 @@ func (d *Device) ringing() *call {
 	accounts := append([]*acct(nil), d.accounts...)
 	d.mu.Unlock()
 	for _, a := range accounts {
-		if a.ln == nil {
+		if a.ln.Load() == nil {
 			continue
 		}
-		a.ln.mu.Lock()
-		c := a.ln.call
-		a.ln.mu.Unlock()
+		a.ln.Load().mu.Lock()
+		c := a.ln.Load().call
+		a.ln.Load().mu.Unlock()
 		if c == nil || c.device() != nil {
 			continue
 		}

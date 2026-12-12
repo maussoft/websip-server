@@ -1,0 +1,138 @@
+package accounts
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/netip"
+	"sync"
+	"time"
+
+	"github.com/mevdschee/websip-server/internal/users"
+)
+
+// ErrTooFast reports an address that is asking for accounts faster than it is
+// allowed to.
+var ErrTooFast = errors.New("accounts are being handed out too fast to this address, try again in a minute")
+
+// LocalConfig is what goes into an account line, and how fast one address may
+// have them.
+type LocalConfig struct {
+	Domain    string
+	Transport string
+	Outbound  string
+	Regint    int
+	// PerMinute is how many accounts one address may have in a minute. Nobody
+	// is asked who they are, so this and the limit on how many there can be
+	// are all that stands between a stranger and every number there is.
+	PerMinute int
+	Log       *slog.Logger
+}
+
+// Local hands out accounts on the switchboard in this process.
+type Local struct {
+	users  *users.Store
+	cfg    LocalConfig
+	limits *limiter
+}
+
+// NewLocal makes one on the given users.
+func NewLocal(store *users.Store, cfg LocalConfig) *Local {
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	if cfg.PerMinute <= 0 {
+		cfg.PerMinute = 10
+	}
+	if cfg.Regint <= 0 {
+		cfg.Regint = 300
+	}
+	return &Local{users: store, cfg: cfg, limits: newLimiter(cfg.PerMinute)}
+}
+
+// Mint makes one account and returns it as a baresip line. This is the only
+// place a password is ever given out.
+func (l *Local) Mint(_ context.Context, name, from string) (string, error) {
+	if !l.limits.allow(limitKey(from)) {
+		return "", ErrTooFast
+	}
+	u, err := l.users.Mint(name)
+	if err != nil {
+		return "", err
+	}
+	// Who it went to is left out on purpose. The address of somebody's browser
+	// beside their number is not something a log needs to hold.
+	l.cfg.Log.Info("account minted", "extension", u.Extension)
+	return u.AccountLine(l.cfg.Domain, l.cfg.Transport, l.cfg.Outbound, l.cfg.Regint), nil
+}
+
+// limitKey is what an address is counted as. An IPv6 customer is given at
+// least a /64, so counting single addresses there would be counting nothing.
+func limitKey(from string) string {
+	a, err := netip.ParseAddr(from)
+	if err != nil {
+		return from
+	}
+	a = a.Unmap().WithZone("")
+	if a.Is4() {
+		return a.String()
+	}
+	p, err := a.Prefix(64)
+	if err != nil {
+		return from
+	}
+	return p.String()
+}
+
+// ---------------------------------------------------------------- limiting ---
+
+// limiter is a bucket per address that refills over a minute.
+type limiter struct {
+	perMinute int
+	mu        sync.Mutex
+	buckets   map[string]*bucket
+	swept     time.Time
+}
+
+type bucket struct {
+	tokens float64
+	seen   time.Time
+}
+
+func newLimiter(perMinute int) *limiter {
+	return &limiter{perMinute: perMinute, buckets: map[string]*bucket{}, swept: time.Now()}
+}
+
+func (l *limiter) allow(source string) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sweep(now)
+	b, ok := l.buckets[source]
+	if !ok {
+		b = &bucket{tokens: float64(l.perMinute), seen: now}
+		l.buckets[source] = b
+	}
+	refill := now.Sub(b.seen).Minutes() * float64(l.perMinute)
+	b.tokens = min(b.tokens+refill, float64(l.perMinute))
+	b.seen = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// sweep forgets the addresses that have gone quiet, so the map is bounded by
+// how many are asking now rather than by how many ever have.
+func (l *limiter) sweep(now time.Time) {
+	if now.Sub(l.swept) < 5*time.Minute {
+		return
+	}
+	l.swept = now
+	for source, b := range l.buckets {
+		if now.Sub(b.seen) > 5*time.Minute {
+			delete(l.buckets, source)
+		}
+	}
+}

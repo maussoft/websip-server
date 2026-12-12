@@ -27,6 +27,9 @@ type line struct {
 	reg     sip.RegState
 	detail  string
 	stopped bool
+	// gone is closed when stop has finished, so that a second caller waits for
+	// the unregistering too rather than returning while it is under way.
+	gone    chan struct{}
 	members []*Device
 	call    *call
 	pending *pending
@@ -41,7 +44,7 @@ type line struct {
 
 func newLine(m *Manager, key string, acct baresip.Account) *line {
 	return &line{
-		m: m, key: key, acct: acct, reg: sip.RegOff,
+		m: m, key: key, acct: acct, reg: sip.RegOff, gone: make(chan struct{}),
 		log: m.log.With("account", acct.Label()),
 	}
 }
@@ -150,14 +153,14 @@ func (a *acct) info() AccountInfo {
 			Server: serverOf(a.parsed), Config: a.config, Enabled: false,
 			State: "off", Detail: "switched off on this phone",
 		}
-	case a.ln == nil:
+	case a.ln.Load() == nil:
 		return AccountInfo{
 			ID: a.id, Line: a.num, Name: a.parsed.Label(), Address: a.parsed.Address(),
 			Server: serverOf(a.parsed), Config: a.config, Enabled: true, State: "off",
 		}
 	}
-	state, detail := a.ln.state()
-	shared := a.ln.shared()
+	state, detail := a.ln.Load().state()
+	shared := a.ln.Load().shared()
 	if shared < 2 {
 		shared = 0
 	}
@@ -186,6 +189,10 @@ func (l *line) start() {
 	}, l, l.log)
 
 	l.mu.Lock()
+	if l.stopped {
+		l.mu.Unlock()
+		return
+	}
 	l.ph, l.reg, l.detail = ph, sip.RegRegistering, ""
 	l.mu.Unlock()
 
@@ -207,9 +214,11 @@ func (l *line) stop() {
 	l.mu.Lock()
 	if l.stopped {
 		l.mu.Unlock()
+		<-l.gone
 		return
 	}
 	l.stopped = true
+	defer close(l.gone)
 	ph, held, call := l.ph, l.pending, l.call
 	l.ph, l.pending, l.call = nil, nil, nil
 	if l.park != nil {

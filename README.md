@@ -14,7 +14,8 @@ packet is well formed and hands the bytes to the other side untouched.
 
     go run .
 
-Then open http://localhost:8080/ and paste an account into it.
+Then open http://localhost:8080/. A browser with no account is given one on the
+switchboard described below, or you can paste in one of your own.
 
 Microphones and WebCodecs are only available in a secure context. `localhost`
 counts; a hostname that happens to resolve to 127.0.0.1 does not, so testing on
@@ -164,6 +165,31 @@ back.
 
 `-max-accounts` is how many one browser may configure. Ten is the default;
 lines past the limit are left out and the page says how many.
+
+## The switchboard
+
+The server has a switchboard of its own, so a browser that arrives with nothing
+is given a six digit number and can call any other number here. It answers SIP
+on `127.0.0.1:5060` (`-sip`), and the telephones in this process register with
+it over the loopback the way they would with any other provider.
+`-switchboard=false` leaves it out, for a server that only uses accounts from
+elsewhere.
+
+`-domain` is the SIP domain the accounts belong to. Changing it changes who
+every account is, so decide it once. `-max-extensions` (1000) is how many
+accounts there can be, and `-mint-rate` (10) how many one address may be given
+in a minute. An IPv6 /64 counts as one address. Behind a proxy on the same
+machine the address comes from the last entry in `X-Forwarded-For`, which
+Apache adds by itself; from anywhere else that header is ignored.
+`-opus-bitrate` (12000) and `-opus-rate` (8000) are what it asks calls to use.
+
+Its accounts are in `switchboard.json`, beside `state.json` and encrypted with
+the same key. Unlike the rest of the state they cannot be had back by opening
+the page again, so this is the file to back up, together with `state.key`.
+
+`-mint` points at a separate websip-accounts server instead, and turns our own
+switchboard off. It is there for installations that still run one. Accounts are
+not yet carried over from it.
 
 ## Surviving a restart
 
@@ -338,6 +364,10 @@ written.
     internal/rtp         the audio of a telephone call, and its keypad tones
     internal/phone       the telephone: a browser, its accounts, and its one call
     internal/push        Web Push, so a call can ring a page nobody has open
+    exchange.go          our own switchboard, wired up
+    internal/switchboard the registrar and the proxy, with a SIP stack of its own
+    internal/users       who has a number on it
+    internal/accounts    getting a number for a browser that has none
     web/                 the page
     web/sw.js            the service worker, which is the ring with no page
     web/telephony.js     G.711 and the resampling either side of it
@@ -722,8 +752,7 @@ server behind a firewall you control needs the `-sip-rtp` range opened.
 
 There is no TLS and no SRTP, so a provider that insists on encrypted signalling
 or encrypted media will not work. There is no transfer, no hold, no conference
-and no voicemail, and no calls between two browsers: a call here is always
-between a page and a telephone network.
+and no voicemail.
 
 Any browser that can open this page can ask the server to register somewhere.
 That is the point of the feature, and it is also a thing worth knowing before

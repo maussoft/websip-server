@@ -40,6 +40,7 @@ import (
 	"github.com/mevdschee/websip-server/internal/phone"
 	"github.com/mevdschee/websip-server/internal/push"
 	"github.com/mevdschee/websip-server/internal/state"
+	"github.com/mevdschee/websip-server/internal/switchboard/sdp"
 	"github.com/mevdschee/websip-server/internal/ws"
 )
 
@@ -81,7 +82,14 @@ func main() {
 	frameMs := flag.Int("frame-ms", 20, "Opus frame duration in milliseconds")
 	sipPorts := flag.String("sip-rtp", "40000-40200", "UDP port range for call audio")
 	sipHost := flag.String("sip-host", "", "public address to advertise to the SIP server, when it cannot be worked out")
-	mintFrom := flag.String("mint", "", "base url of a websip-accounts server to get an account from when a browser arrives with none, such as http://127.0.0.1:8081; empty means a browser with no account simply has none")
+	ownSwitchboard := flag.Bool("switchboard", true, "run a switchboard of our own, which gives a browser with no account a number and puts calls through between them")
+	domain := flag.String("domain", "ws.belfabriek.app", "the SIP domain the switchboard's accounts belong to; changing it changes who every account is")
+	sipAddr := flag.String("sip", "127.0.0.1:5060", "address the switchboard answers SIP on, UDP and TCP both")
+	maxExtensions := flag.Int("max-extensions", 1000, "how many accounts the switchboard may hand out in total, 0 for no limit")
+	mintRate := flag.Int("mint-rate", 10, "how many accounts one address may be given per minute")
+	opusBitrate := flag.Int("opus-bitrate", 12000, "Opus bitrate the switchboard asks for in a call, in bits per second")
+	opusRate := flag.Int("opus-rate", 8000, "sample rate the switchboard asks for in a call, in hertz; 8000 is narrowband speech")
+	mintFrom := flag.String("mint", "", "base url of a separate websip-accounts server, such as http://127.0.0.1:8081, to use instead of our own switchboard")
 	sipPark := flag.Duration("sip-park", 180*24*time.Hour, "how long to keep the accounts registered after their page closes, so a call can still wake it")
 	sipRing := flag.Duration("sip-ring", 30*time.Second, "how long to hold an incoming call ringing while a notified phone wakes up")
 	pushEnabled := flag.Bool("push", true, "let a browser subscribe to be notified when its telephone rings")
@@ -143,10 +151,25 @@ func main() {
 	// to ask, because a typed nil in an interface is not nil and would be
 	// called.
 	var minter phone.Minter
-	if *mintFrom != "" {
+	var board *exchange
+	switch {
+	case *mintFrom != "":
 		m := accounts.New(*mintFrom)
 		minter = m
-		log.Info("accounts can be minted", "from", m.Where())
+		log.Info("using a separate account server, so our own switchboard is off", "from", m.Where())
+	case *ownSwitchboard:
+		// Before any phone is brought back, so that the first thing a restored
+		// phone does, which is register, finds somebody answering.
+		board, err = startExchange(exchangeConfig{
+			domain: *domain, addr: *sipAddr, maxAccounts: *maxExtensions, mintRate: *mintRate,
+			opus: sdp.Options{PlaybackRate: *opusRate, Bitrate: *opusBitrate, FEC: true},
+			path: defaultSwitchboardPath(), keyPath: defaultKeyStatePath(),
+		}, log)
+		if err != nil {
+			log.Error("the switchboard cannot run; pass -switchboard=false to do without it", "err", err)
+			os.Exit(1)
+		}
+		minter = board.minter
 	}
 
 	phones := phone.New(phone.Config{
@@ -217,6 +240,7 @@ func main() {
 		dev:      *dev,
 		page:     page,
 		ringer:   ringer,
+		board:    board,
 		build:    build,
 		log:      log,
 	})
@@ -275,6 +299,11 @@ func main() {
 	// Unregister next. A registrar that is not told keeps sending calls at a
 	// process that has gone, and the caller hears nothing at all.
 	phones.Shutdown()
+	// The switchboard goes after the phones, because it is the registrar most
+	// of them have just said goodbye to.
+	if board != nil {
+		board.stop()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
@@ -483,6 +512,7 @@ type serverDeps struct {
 	dev      bool
 	page     []byte
 	ringer   *push.Ringer
+	board    *exchange // nil without a switchboard of our own
 	build    string
 	log      *slog.Logger
 }
@@ -608,6 +638,29 @@ func siteOrigin(r *http.Request) string {
 	return scheme + "://" + r.Host
 }
 
+// browserAddr is the address a request came from. Behind a proxy on this
+// machine that is the last entry in X-Forwarded-For, which is the one the proxy
+// wrote itself; anything before it is whatever the browser claimed. From
+// anywhere else the header is not believed at all.
+func browserAddr(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return host
+	}
+	lines := r.Header.Values("X-Forwarded-For")
+	if len(lines) == 0 {
+		return host
+	}
+	hops := strings.Split(lines[len(lines)-1], ",")
+	if ip := net.ParseIP(strings.TrimSpace(hops[len(hops)-1])); ip != nil {
+		return ip.String()
+	}
+	return host
+}
+
 // overTLS reports whether the browser is talking https, which behind a proxy
 // only the forwarded header can say.
 func overTLS(r *http.Request) bool {
@@ -676,7 +729,7 @@ func routes(d serverDeps) *http.ServeMux {
 			}
 			return
 		}
-		d.phones.Serve(id, phone.OverWebSocket(conn))
+		d.phones.Serve(id, phone.OverWebSocket(conn), browserAddr(r))
 	})
 
 	// What is actually running here. One curl, and no more guessing at whether
@@ -698,6 +751,9 @@ func routes(d serverDeps) *http.ServeMux {
 		if d.ringer != nil {
 			phones, subs := d.ringer.Store().Count()
 			out["push"] = map[string]int{"phones": phones, "subscriptions": subs}
+		}
+		if d.board != nil {
+			out["switchboard"] = d.board.stats()
 		}
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")

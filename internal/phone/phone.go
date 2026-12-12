@@ -77,8 +77,9 @@ type Config struct {
 // number for a browser that turned up without one.
 type Minter interface {
 	// Mint returns one account as a baresip line. The name is the caller id
-	// to put on it, and may be empty.
-	Mint(ctx context.Context, name string) (string, error)
+	// to put on it, and may be empty. from is the address of the browser it
+	// is for, which is what a limit on handing them out has to go by.
+	Mint(ctx context.Context, name, from string) (string, error)
 }
 
 // Pusher is the notification service seen from here.
@@ -106,6 +107,9 @@ type Manager struct {
 	mu      sync.Mutex
 	devices map[string]*Device
 	lines   map[string]*line
+	// closed is set once by Shutdown. An account still being minted or started
+	// at that moment must not put a registration up that nobody will take down.
+	closed bool
 }
 
 // New creates a manager. Nothing registers anywhere until a browser asks.
@@ -147,8 +151,17 @@ func (m *Manager) MaxAccounts() int { return m.cfg.MaxAccounts }
 // moves from wifi to mobile data reconnects long before the server has
 // noticed the old connection is dead, and with the id it takes its own phone
 // back, accounts and all, instead of arriving as a stranger.
-func (m *Manager) Serve(id string, conn Conn) {
+//
+// from is the address the browser is at, as near as can be told. It is what
+// new accounts are rationed by, and it is not always the far end of the
+// connection, because there may be a proxy there.
+func (m *Manager) Serve(id string, conn Conn, from string) {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		conn.Close(CloseGone, "this server is going away")
+		return
+	}
 	dev := m.devices[id]
 	if dev == nil {
 		if m.cfg.MaxPhones > 0 && len(m.devices) >= m.cfg.MaxPhones {
@@ -162,6 +175,7 @@ func (m *Manager) Serve(id string, conn Conn) {
 	m.mu.Unlock()
 
 	b := newBrowser(dev, conn)
+	b.from = from
 	dev.attach(b)
 	go b.writeControl(m.cfg.PingInterval)
 	go b.writeAudio()
@@ -173,6 +187,7 @@ func (m *Manager) Serve(id string, conn Conn) {
 // process that is going away.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
+	m.closed = true
 	devices := make([]*Device, 0, len(m.devices))
 	for _, d := range m.devices {
 		devices = append(devices, d)
@@ -278,7 +293,10 @@ type acct struct {
 	parsed  baresip.Account
 	err     error // the line did not read, so nothing was started
 	enabled bool  // a line commented out is an account switched off
-	ln      *line // the shared registration, while this account is up
+	// ln is the shared registration, while this account is up. It is atomic
+	// because it is filled in as each account joins, by when the line may
+	// already be reporting on itself and the phone may be being given up.
+	ln atomic.Pointer[line]
 }
 
 // label is what this browser calls the account. It is the display name, or
@@ -357,8 +375,8 @@ func (d *Device) attach(b *browser) {
 	// A call held ringing while the handsets were woken is why this one came
 	// back at all, so it is put in front of the page as soon as there is one.
 	for _, a := range accounts {
-		if a.ln != nil {
-			a.ln.resume()
+		if a.ln.Load() != nil {
+			a.ln.Load().resume()
 		}
 	}
 }
@@ -428,8 +446,8 @@ func (d *Device) forget() {
 		call.hangup("the phone is going away")
 	}
 	for _, a := range accounts {
-		if a.ln != nil {
-			a.ln.leave(d)
+		if a.ln.Load() != nil {
+			a.ln.Load().leave(d)
 		}
 	}
 }
@@ -470,8 +488,8 @@ func (d *Device) configure(text string) (empty bool) {
 	// registration rather than dropping and remaking it.
 	held := map[string]*acct{}
 	for _, a := range d.accounts {
-		if a.ln != nil {
-			held[a.ln.key] = a
+		if a.ln.Load() != nil {
+			held[a.ln.Load().key] = a
 		}
 	}
 	var next []*acct
@@ -482,7 +500,7 @@ func (d *Device) configure(text string) (empty bool) {
 		}
 		if r.Err == nil && r.Enabled {
 			if was, ok := held[r.Account.Identity()]; ok {
-				a.ln = was.ln
+				a.ln.Store(was.ln.Load())
 				delete(held, r.Account.Identity())
 			}
 		}
@@ -496,7 +514,7 @@ func (d *Device) configure(text string) (empty bool) {
 	// registration briefly with nobody on it.
 	for _, a := range held {
 		d.trace.event(a.label(), "this phone is no longer on this account")
-		a.ln.leave(d)
+		a.ln.Load().leave(d)
 	}
 	for _, a := range next {
 		switch {
@@ -504,8 +522,8 @@ func (d *Device) configure(text string) (empty bool) {
 			d.trace.event(a.label(), "this line could not be read: "+a.err.Error())
 		case !a.enabled:
 			d.trace.event(a.label(), "switched off on this phone")
-		case a.ln == nil:
-			a.ln = d.m.join(d, a.parsed)
+		case a.ln.Load() == nil:
+			a.ln.Store(d.m.join(d, a.parsed))
 		}
 	}
 	if over > 0 {
@@ -525,7 +543,7 @@ func (d *Device) configure(text string) (empty bool) {
 // It runs on a goroutine of its own because the caller is the socket's read
 // loop, and a telephone should not stop reading its own messages while an
 // account server that may not be running is given five seconds to answer.
-func (d *Device) mint() {
+func (d *Device) mint(from string) {
 	if d.m.cfg.Minter == nil {
 		return
 	}
@@ -538,7 +556,7 @@ func (d *Device) mint() {
 		defer d.minting.Store(false)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		line, err := d.m.cfg.Minter.Mint(ctx, "")
+		line, err := d.m.cfg.Minter.Mint(ctx, "", from)
 		if err != nil {
 			d.log.Warn("could not get an account for a telephone that has none", "err", err)
 			d.note("this telephone has no account, and one could not be got: " + err.Error())
@@ -640,11 +658,16 @@ func (m *Manager) Restore(s Saved) bool {
 }
 
 // join puts a browser on the registration for an account, starting one if this
-// is the first browser to ask for it.
+// is the first browser to ask for it. It returns nil once the server is shutting
+// down.
 func (m *Manager) join(d *Device, acct baresip.Account) *line {
 	key := acct.Identity()
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
 	l := m.lines[key]
 	fresh := l == nil
 	if fresh {
@@ -731,14 +754,14 @@ func (d *Device) account(id string) *acct {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, a := range d.accounts {
-		if a.id == id && a.ln != nil {
+		if a.id == id && a.ln.Load() != nil {
 			return a
 		}
 	}
 	// A page that has not been told the list yet, or an id that has gone: the
 	// first account that can place a call is a better answer than none.
 	for _, a := range d.accounts {
-		if a.ln != nil {
+		if a.ln.Load() != nil {
 			return a
 		}
 	}
@@ -750,7 +773,7 @@ func (d *Device) acctFor(l *line) *acct {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, a := range d.accounts {
-		if a.ln == l {
+		if a.ln.Load() == l {
 			return a
 		}
 	}

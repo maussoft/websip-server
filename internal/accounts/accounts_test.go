@@ -24,7 +24,7 @@ func mint(t *testing.T, m *Minter, name string) (string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return m.Mint(ctx, name)
+	return m.Mint(ctx, name, "")
 }
 
 func TestMintAsksTheRightQuestionAndReadsTheAnswer(t *testing.T) {
