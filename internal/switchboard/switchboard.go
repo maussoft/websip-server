@@ -323,7 +323,7 @@ func (s *Switchboard) reply(m *sip.Message, to sip.Addr, status int, reason stri
 	for _, f := range extra {
 		res.Header.Add(f.Name, f.Value)
 	}
-	res.Header.Add("Server", "websip-accounts")
+	res.Header.Add("Server", "websip-server")
 	res.SetBody("", nil)
 	if m.Method == "INVITE" && status >= 300 {
 		// The caller will acknowledge this, and that ACK stops here. Writing
@@ -353,7 +353,7 @@ func (s *Switchboard) challenge(m *sip.Message, from sip.Addr, status int, stale
 // warn is the header that says why a call was refused, in words. A 488 with
 // nothing on it is indistinguishable from a bug at the other end.
 func warn(text string) sip.Field {
-	return sip.Field{Name: "Warning", Value: `399 websip-accounts "` + text + `"`}
+	return sip.Field{Name: "Warning", Value: `399 websip-server "` + text + `"`}
 }
 
 // ------------------------------------------------------------- registering ---

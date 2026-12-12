@@ -169,9 +169,9 @@ func TestEveryWriteLooksDifferent(t *testing.T) {
 	}
 }
 
-// A file from before this was encrypted is read once and sealed on the next
-// write, so an upgrade costs nothing and the plaintext stops existing.
-func TestAPlaintextFileIsReadAndThenSealed(t *testing.T) {
+// Everything this writes is sealed, so contents in plain sight were put there
+// by somebody else.
+func TestAPlaintextFileIsRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	plain, err := json.Marshal(contents{Version: version, Phones: sample()})
 	if err != nil {
@@ -180,25 +180,8 @@ func TestAPlaintextFileIsReadAndThenSealed(t *testing.T) {
 	if err := os.WriteFile(path, plain, 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	f := open(t, path, testKey(1))
-	loaded, err := f.Load()
-	got := loaded.Phones
-	if err != nil {
-		t.Fatalf("an older file was not readable: %v", err)
-	}
-	if len(got) != 1 || got[0].Accounts != sample()[0].Accounts {
-		t.Fatalf("it read %+v", got)
-	}
-	if err := f.Save(loaded); err != nil {
-		t.Fatal(err)
-	}
-	b, _ := os.ReadFile(path)
-	if !bytes.HasPrefix(b, magic) {
-		t.Error("the next write did not seal it")
-	}
-	if strings.Contains(string(b), "secret") {
-		t.Error("the password is still in the file")
+	if _, err := open(t, path, testKey(1)).Load(); err == nil {
+		t.Error("a file that was never sealed was read anyway")
 	}
 }
 
@@ -254,22 +237,33 @@ func TestSaveReplacesOrLeavesAlone(t *testing.T) {
 // A file from a build that writes a different shape is left alone rather than
 // half read, so going back to an older binary costs a visit and not the file.
 func TestAFileFromAnotherVersionIsRefused(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	b, _ := json.Marshal(map[string]any{"version": versionSwitchboard + 1, "phones": sample()})
-	if err := os.WriteFile(path, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := open(t, path, testKey(1)).Load(); err == nil {
-		t.Error("a file from another version was read anyway")
+	for _, v := range []int{version - 1, version + 1} {
+		b, _ := json.Marshal(map[string]any{"version": v, "phones": sample()})
+		if err := loadSealed(t, b); err == nil || !strings.Contains(err.Error(), "version") {
+			t.Errorf("version %d got %v", v, err)
+		}
 	}
 }
 
 func TestNonsenseIsRefused(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	os.WriteFile(path, []byte("{not json"), 0o600)
-	if _, err := open(t, path, testKey(1)).Load(); err == nil {
+	if err := loadSealed(t, []byte("{not json")); err == nil {
 		t.Error("a file that is not json was read anyway")
 	}
+}
+
+// loadSealed loads a file with these contents under the right key.
+func loadSealed(t *testing.T, plain []byte) error {
+	t.Helper()
+	f := open(t, filepath.Join(t.TempDir(), "state.json"), testKey(1))
+	b, err := f.seal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.Path(), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.Load()
+	return err
 }
 
 // The keeper writes on its timer, so a crash costs what arrived since the last
@@ -313,35 +307,6 @@ func TestTheKeeperWritesOnATimerAndOnceAtTheEnd(t *testing.T) {
 func TestTheCadenceIsFiveMinutes(t *testing.T) {
 	if Every != 5*time.Minute {
 		t.Errorf("the state is written every %v", Every)
-	}
-}
-
-// A build from before there was a switchboard refuses version 2 and moves it
-// aside. Had it been written as version 1, that build would have read the
-// phones, not noticed the accounts, and written them away.
-func TestOnlyAFileWithAccountsInItIsTheNewVersion(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	f := open(t, path, testKey(1))
-	for _, c := range []struct {
-		board string
-		want  int
-	}{{"", 1}, {`{"users":[]}`, 2}} {
-		if err := f.Save(Contents{Phones: sample(), Switchboard: json.RawMessage(c.board)}); err != nil {
-			t.Fatal(err)
-		}
-		b, _ := os.ReadFile(path)
-		plain, err := f.open(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var got struct{ Version int }
-		json.Unmarshal(plain, &got)
-		if got.Version != c.want {
-			t.Errorf("with switchboard %q it is version %d, want %d", c.board, got.Version, c.want)
-		}
-		if _, err := f.Load(); err != nil {
-			t.Errorf("it cannot read its own file back: %v", err)
-		}
 	}
 }
 
