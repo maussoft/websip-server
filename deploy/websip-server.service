@@ -14,7 +14,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/websip-server -addr 127.0.0.1:8080 -mint http://127.0.0.1:8081
+ExecStart=/usr/local/bin/websip-server -addr 127.0.0.1:8080
 Restart=on-failure
 RestartSec=2
 
@@ -26,8 +26,9 @@ RestartSec=2
 # and every browser that had subscribed has to subscribe again.
 #
 # state.json is the accounts and the subscriptions, so that a restart does not
-# silence every telephone until somebody opens the page again. It has the SIP
-# passwords in it, so it is encrypted with the key in state.key and written
+# silence every telephone until somebody opens the page again. The accounts on
+# our own switchboard exist nowhere else, so back it up together with state.key.
+# It has the SIP passwords in it, so it is encrypted with the key in state.key and written
 # 0600. A key beside the thing it encrypts keeps the state file safe in a
 # backup and nowhere else; to keep the key off this disk entirely, put a base64
 # 32 byte key in STATE_KEY, which systemd can supply from an encrypted
@@ -35,8 +36,8 @@ RestartSec=2
 #
 #   LoadCredentialEncrypted=state.key:/etc/credstore.encrypted/state.key
 #
-# Without a writable StateDirectory the server says so at startup and runs on,
-# losing everything on each restart.
+# Without a writable StateDirectory the server does not start, or starts and
+# cannot give anybody an account.
 #
 # Everything else is embedded in the binary or held in memory.
 StateDirectory=websip-server

@@ -1,4 +1,6 @@
-// Package accounts asks a websip-accounts server for a SIP account.
+// Package accounts gets a SIP account for a browser that has none, either from
+// the switchboard in this process (Local) or from a separate websip-accounts
+// server (Minter).
 //
 // It exists because a telephone that has never been set up has nobody to ask.
 // The page opens, there is nothing in this browser's local storage, and
@@ -47,8 +49,10 @@ func (m *Minter) Where() string { return m.base }
 // Mint asks for one account and returns it as a baresip line.
 //
 // The name is what goes out as the caller id on calls this account places. An
-// empty one is allowed and leaves the account known by its own number.
-func (m *Minter) Mint(ctx context.Context, name string) (string, error) {
+// empty one is allowed and leaves the account known by its own number. The
+// address of the browser is not passed on: that server limits by who connects
+// to it, which is always this one.
+func (m *Minter) Mint(ctx context.Context, name, _ string) (string, error) {
 	body, err := json.Marshal(struct {
 		Name string `json:"name,omitempty"`
 	}{Name: name})

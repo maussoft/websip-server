@@ -196,7 +196,11 @@ type Phone struct {
 	events    chan func()
 	quit      chan struct{}
 	closeOnce sync.Once
-	started   bool
+	// life covers starting and stopping, which may come from different
+	// goroutines and in either order. A phone once stopped never starts.
+	life    sync.Mutex
+	started bool
+	stopped bool
 }
 
 // clientTx is a request we sent and are waiting on.
@@ -310,6 +314,14 @@ func (p *Phone) Start() error {
 	if err != nil {
 		return err
 	}
+	// Opening the transport can take seconds, and the phone may have been
+	// stopped in the meantime.
+	p.life.Lock()
+	defer p.life.Unlock()
+	if p.stopped {
+		tp.Close()
+		return errors.New("sip: the phone was stopped before it started")
+	}
 	p.tp = tp
 	if p.trace != nil {
 		p.tp = traced{Transport: tp, trace: p.trace}
@@ -325,7 +337,11 @@ func (p *Phone) Start() error {
 // unregistration to be sent, because a registrar that is not told keeps
 // sending calls at a phone that is gone.
 func (p *Phone) Stop() {
-	if !p.started {
+	p.life.Lock()
+	p.stopped = true
+	started := p.started
+	p.life.Unlock()
+	if !started {
 		return
 	}
 	done := make(chan struct{})

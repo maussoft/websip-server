@@ -313,7 +313,7 @@ func accountLine(pbx *testPBX, name string) string {
 func (bn *bench) open() *fakeBrowser {
 	bn.t.Helper()
 	b := newFakeBrowser()
-	go bn.m.Serve(bn.id, b)
+	go bn.m.Serve(bn.id, b, "127.0.0.1")
 	b.await(bn.t, "hello", nil, 3*time.Second)
 	return b
 }
@@ -348,7 +348,7 @@ func (m *Manager) registrations() int {
 func (bn *bench) join(id, name string) *fakeBrowser {
 	bn.t.Helper()
 	b := newFakeBrowser()
-	go bn.m.Serve(id, b)
+	go bn.m.Serve(id, b, "127.0.0.1")
 	b.await(bn.t, "hello", nil, 3*time.Second)
 	// The same credentials, named differently, which is the case that has to
 	// share a registration rather than split it.

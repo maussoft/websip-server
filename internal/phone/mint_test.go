@@ -26,7 +26,7 @@ type fakeMinter struct {
 	once  sync.Once
 }
 
-func (f *fakeMinter) Mint(ctx context.Context, name string) (string, error) {
+func (f *fakeMinter) Mint(ctx context.Context, name, _ string) (string, error) {
 	f.mu.Lock()
 	f.calls++
 	f.names = append(f.names, name)
@@ -81,7 +81,7 @@ func mintBench(t *testing.T, rtpLow int, minter Minter) (*Manager, *testPBX) {
 func openPhone(t *testing.T, m *Manager, id string) *fakeBrowser {
 	t.Helper()
 	b := newFakeBrowser()
-	go m.Serve(id, b)
+	go m.Serve(id, b, "127.0.0.1")
 	b.await(t, "hello", nil, 3*time.Second)
 	return b
 }

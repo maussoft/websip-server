@@ -14,7 +14,8 @@ packet is well formed and hands the bytes to the other side untouched.
 
     go run .
 
-Then open http://localhost:8080/ and paste an account into it.
+Then open http://localhost:8080/. A browser with no account is given one on the
+switchboard described below, or you can paste in one of your own.
 
 Microphones and WebCodecs are only available in a secure context. `localhost`
 counts; a hostname that happens to resolve to 127.0.0.1 does not, so testing on
@@ -165,6 +166,51 @@ back.
 `-max-accounts` is how many one browser may configure. Ten is the default;
 lines past the limit are left out and the page says how many.
 
+## The switchboard
+
+The server has a switchboard of its own, so a browser that arrives with nothing
+is given a six digit number and can call any other number here. It answers SIP
+on `127.0.0.1:5060` (`-sip`), and the telephones in this process register with
+it over the loopback the way they would with any other provider.
+`-switchboard=false` leaves it out, for a server that only uses accounts from
+elsewhere.
+
+`-domain` is the SIP domain the accounts belong to. Changing it changes who
+every account is, so decide it once. `-max-extensions` (1000) is how many
+accounts there can be, and `-mint-rate` (10) how many one address may be given
+in a minute. An IPv6 /64 counts as one address. Behind a proxy on the same
+machine the address comes from the last entry in `X-Forwarded-For`, which
+Apache adds by itself; from anywhere else that header is ignored.
+`-opus-bitrate` (12000) and `-opus-rate` (8000) are what it asks calls to use.
+
+Its accounts are in `state.json` with everything else, and an account is
+written there before it is handed out. Unlike the rest of the state they cannot
+be had back by opening the page again, so back that file up, together with
+`state.key`. For the same reason a server with a switchboard does not start
+when it cannot read the file, rather than starting without anybody's account.
+
+### Coming from websip-accounts
+
+[deploy/SWITCHOVER.md](deploy/SWITCHOVER.md) has the commands for doing this
+under systemd, and for going back.
+
+`-import-accounts` names a directory with the `state.json` and `state.key` of a
+websip-accounts server, and takes its accounts over the first time it runs.
+Stop the old server first, so that the file is complete and the SIP port is
+free, and keep `-domain` what it was. The old files are only read. Anything
+wrong with them stops the server with nothing changed. Once the accounts are
+in, the flag does nothing and can be removed.
+
+A server that finds accounts on its domain that it never handed out does not
+start either, since that means this step was skipped.
+
+`-mint` points at a separate websip-accounts server instead, and turns our own
+switchboard off, for installations that still run one.
+
+Going back to a build from before the switchboard is safe for the accounts: it
+moves the file aside to `state.json.unreadable`, and putting it back under its
+own name is enough when coming forward again.
+
 ## Surviving a restart
 
 Without help everything above is memory: the accounts, the registrations
@@ -215,11 +261,12 @@ first run and written to `state.key`, mode 0600. Set `STATE_KEY` to a base64
 Being an AEAD it also means a state file somebody has edited is refused rather
 than half believed, which a plain file could not tell you.
 
-Lose the key and the state goes with it. That is the point of a key, and the
-cost is one visit from each browser rather than anything permanent.
+Lose the key and the state goes with it. That is the point of a key. For
+accounts from elsewhere the cost is one visit from each browser; the accounts on
+our own switchboard are gone for good.
 
-A file this build cannot read, whether because the key changed or because a
-later build wrote it, is moved aside to `state.json.unreadable` rather than
+Without a switchboard, a file this build cannot read, whether because the key
+changed or because a later build wrote it, is moved aside to `state.json.unreadable` rather than
 written over. Going back to an older binary for an afternoon should not destroy
 what the newer one was holding.
 
@@ -251,7 +298,7 @@ Build for the server's architecture, from this directory:
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
         -o websip-server .
 
-Copy it and the two files in `deploy/` to the machine:
+Copy it, the unit and the vhost in `deploy/` to the machine:
 
     scp websip-server root@ws.belfabriek.app:/usr/local/bin/
     scp deploy/websip-server.service root@ws.belfabriek.app:/etc/systemd/system/
@@ -275,8 +322,9 @@ out of the state file in the unit's `StateDirectory`, which is also where the
 signing key lives: replace that key and every browser that had subscribed goes
 quiet until it visits again.
 
-Without a writable `StateDirectory` the server says so at startup and runs on,
-losing the accounts on every restart until a browser opens the page again.
+The server needs a writable `StateDirectory`. Without one it does not start, or,
+if there is a key but the file cannot be written, it runs and gives nobody an
+account.
 
 Without a writable `StateDirectory` the log says `notifications are off: no
 usable push key` and the telephone runs on without them, which is the point: an
@@ -338,6 +386,10 @@ written.
     internal/rtp         the audio of a telephone call, and its keypad tones
     internal/phone       the telephone: a browser, its accounts, and its one call
     internal/push        Web Push, so a call can ring a page nobody has open
+    exchange.go          our own switchboard, wired up
+    internal/switchboard the registrar and the proxy, with a SIP stack of its own
+    internal/users       who has a number on it
+    internal/accounts    getting a number for a browser that has none
     web/                 the page
     web/sw.js            the service worker, which is the ring with no page
     web/telephony.js     G.711 and the resampling either side of it
@@ -722,8 +774,7 @@ server behind a firewall you control needs the `-sip-rtp` range opened.
 
 There is no TLS and no SRTP, so a provider that insists on encrypted signalling
 or encrypted media will not work. There is no transfer, no hold, no conference
-and no voicemail, and no calls between two browsers: a call here is always
-between a page and a telephone network.
+and no voicemail.
 
 Any browser that can open this page can ask the server to register somewhere.
 That is the point of the feature, and it is also a thing worth knowing before

@@ -840,7 +840,11 @@ func TestStateSurvivesARestart(t *testing.T) {
 	c.expect("accounts")
 
 	f := openStateAt(t, path)
-	if err := f.Save(collect(phones, ringer)); err != nil {
+	c1, err := collect(phones, ringer, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Save(c1); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 
@@ -866,7 +870,7 @@ func TestStateSurvivesARestart(t *testing.T) {
 	})
 	t.Cleanup(next.Shutdown)
 
-	restore(f, next, ringer, quiet)
+	restore(loaded(t, f), next, ringer, quiet)
 
 	got := next.Snapshot()
 	if len(got) != 1 {
@@ -889,11 +893,11 @@ func TestAPhoneWithNoSubscriptionIsNotBroughtBack(t *testing.T) {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	f := openStateAt(t, path)
-	if err := f.Save([]state.Phone{{
+	if err := f.Save(state.Contents{Phones: []state.Phone{{
 		ID:       testPhone,
 		Accounts: `"Front desk" <sip:1001:secret@127.0.0.1:9>`,
 		Seen:     time.Now(),
-	}}); err != nil {
+	}}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -902,11 +906,21 @@ func TestAPhoneWithNoSubscriptionIsNotBroughtBack(t *testing.T) {
 		Pusher: newRingerFor(t), Logger: quiet,
 	})
 	t.Cleanup(next.Shutdown)
-	restore(f, next, newRingerFor(t), quiet)
+	restore(loaded(t, f), next, newRingerFor(t), quiet)
 
 	if got := next.Snapshot(); len(got) != 0 {
 		t.Errorf("it came back anyway: %+v", got)
 	}
+}
+
+// loaded is what a server without a switchboard finds in the file.
+func loaded(t *testing.T, f *state.File) []state.Phone {
+	t.Helper()
+	saved, err := load(f, false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return saved.Phones
 }
 
 // openStateAt is a state file under a key of the test's own, so nothing here
@@ -952,7 +966,7 @@ func TestAnUnreadableStateFileIsMovedAsideNotOverwritten(t *testing.T) {
 	f := openStateAt(t, path)
 	next := phone.New(phone.Config{RTPLow: 42480, RTPHigh: 42500, Logger: quiet})
 	t.Cleanup(next.Shutdown)
-	restore(f, next, nil, quiet)
+	restore(loaded(t, f), next, nil, quiet)
 
 	// The one this build wrote over the top of it would have been empty.
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
