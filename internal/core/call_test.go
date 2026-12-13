@@ -293,6 +293,48 @@ func TestMeasuringTheDelay(t *testing.T) {
 	p.alice.hears([]byte{frameReply, 0, 0, 0, 3})
 }
 
+func TestMutingIsToldToTheOtherSide(t *testing.T) {
+	p := newParty(t)
+	mute := func(call string, on bool) map[string]any {
+		return map[string]any{"type": "mute", "call": call, "muted": on}
+	}
+	ringing := p.alice.dial(p.bob.number)
+	p.bob.expect(map[string]any{"type": "incoming"})
+	p.alice.hint(mute(ringing, true)) // before it is answered there is nothing to mute
+	p.bob.ok(on("answer", ringing))
+	p.bob.expect(map[string]any{"state": "up", "muted": false})
+	p.alice.expect(map[string]any{"state": "up", "muted": false})
+
+	p.alice.hint(mute(ringing, true))
+	p.bob.expect(mute(ringing, true))
+	p.alice.hint(mute(ringing, true)) // twice is once
+	p.alice.hint(mute("other", false))
+	p.bob.quiet()
+
+	p.drop(p.bob)
+	call, _ := p.back(p.bob)["call"].(map[string]any)
+	if call["muted"] != true {
+		t.Errorf("came back to %v", call)
+	}
+	p.alice.expect(map[string]any{"state": "up", "muted": false})
+
+	p.drop(p.alice)
+	p.back(p.alice) // on a page that was reloaded, and is not muted any more
+	p.bob.expect(map[string]any{"state": "up", "muted": true})
+	p.alice.hint(mute(ringing, false))
+	p.bob.expect(mute(ringing, false))
+
+	for i := 0; i < 400; i++ { // over and over does not cost the other their connection
+		p.alice.hint(mute(ringing, i%2 == 0))
+	}
+	p.alice.ok(on("hangup", ringing))
+	for {
+		if m := p.bob.next(); m["type"] == "call-state" {
+			break
+		}
+	}
+}
+
 func TestBlockingSomebodyWhoIsRinging(t *testing.T) {
 	p := newParty(t)
 	p.alice.dial(p.bob.number)

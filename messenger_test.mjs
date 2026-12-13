@@ -237,6 +237,22 @@ test('what is said while muted is not sent afterwards', async () => {
   assert.equal(b.say(-30, 20), 1);
 });
 
+test('who is talking', async () => {
+  const b = await microphone();
+  const hear = (db) => b.a.play(new Float32Array(960).fill(10 ** (db / 20)), false);
+  assert.deepEqual(b.a.talking(), { me: false, them: false });
+  b.a.playback = { port: { postMessage() {} } };
+  b.say(-30, 20);
+  hear(-65);
+  assert.deepEqual(b.a.talking(), { me: true, them: false });
+  hear(-30);
+  b.a.muted = true;
+  b.say(-30, 20);
+  assert.deepEqual(b.a.talking(), { me: false, them: true });
+  b.a.theirAt -= 300; // nothing comes in any more
+  assert.equal(b.a.talking().them, false);
+});
+
 test('what to call somebody in a sentence', async () => {
   const b = await bench();
   assert.equal(b.model.short(BOB), 'Unknown');
@@ -337,6 +353,29 @@ test('a call outlives its connection', async () => {
   await b.model.login();
   assert.equal(b.model.call, null);
   assert.deepEqual(b.labels(), ['Call lost']);
+});
+
+test('who is muted', async () => {
+  const b = await bench();
+  const up = { call: 'c1', state: 'up', number: BOB, name: 'Bob', incoming: true };
+  b.model.message({ type: 'incoming', call: 'c1', from: BOB, name: 'Bob' });
+  b.model.message({ type: 'call-state', call: 'c1', state: 'up', name: 'Bob' });
+  assert.equal(b.model.call.themMuted, false);
+  b.model.message({ type: 'mute', call: 'c1', muted: true });
+  b.model.message({ type: 'mute', call: 'other', muted: false });
+  assert.equal(b.model.call.themMuted, true);
+  b.model.mute(true);
+  assert.deepEqual(b.told.at(-1), { type: 'mute', call: 'c1', muted: true });
+  b.model.message({ type: 'call-state', call: 'c1', state: 'up', muted: false }); // they came back
+  assert.equal(b.model.call.themMuted, false);
+
+  b.model.lost();
+  b.model.mute(false); // which the server does not hear
+  b.told.length = 0;
+  b.answers.login = { ...entry, call: { ...up, muted: true } };
+  await b.model.login();
+  assert.equal(b.model.call.themMuted, true);
+  assert.deepEqual(b.told.filter((m) => m.type === 'mute'), [{ type: 'mute', call: 'c1', muted: false }]);
 });
 
 test('a page that was reloaded finds its call', async () => {

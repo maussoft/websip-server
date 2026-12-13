@@ -41,6 +41,13 @@ export function canCall() {
     typeof AudioDecoder !== 'undefined';
 }
 
+// decibels is how loud a frame is.
+function decibels(pcm) {
+  let sum = 0;
+  for (const v of pcm) sum += v * v;
+  return 10 * Math.log10(sum / pcm.length + 1e-10);
+}
+
 // Voice tells speech from a quiet microphone. What counts as quiet follows the
 // noise in the room: a fixed level would let a fan through, or cut off somebody
 // who speaks softly. When in doubt it is speech.
@@ -82,11 +89,12 @@ export class CallAudio {
     this.stream = this.ctx = this.encoder = this.decoder = this.playback = null;
     this.txSeq = 0;
     this.micAt = 0;
-    this.loud = 0; // how loud the microphone is, from 0 to 1
-    this.loudAt = 0;
+    this.micHeardAt = 0; // one that was pulled out gives nothing any more
     this.codec = 'opus';
     this.pauses = false; // whether silence may be left out
     this.voice = null;
+    this.theirVoice = null;
+    this.theirAt = 0; // when the other side was last heard
     this.held = []; // the last frames that were not sent, for when a sound follows
     this.narrow = {}; // a G.711 converter for each law and direction
     this.restarted();
@@ -234,9 +242,9 @@ export class CallAudio {
   captured(pcm) {
     const timestamp = this.micAt;
     this.micAt += this.settings.frameMs * 1000;
-    const db = this.meter(pcm);
+    this.micHeardAt = performance.now();
     if (!this.voice) this.voice = new Voice(this.settings.frameMs);
-    const speaking = this.voice.speaking(db);
+    const speaking = this.voice.speaking(decibels(pcm));
     if (!this.up || this.muted) {
       // What was said while muted is not to be heard afterwards.
       this.held = [];
@@ -266,23 +274,14 @@ export class CallAudio {
     data.close();
   }
 
-  // meter goes up at once and comes down slowly, so that there is something to
-  // see. Loudness is heard in decibels: -60 is a quiet room, and -10 is as loud
-  // as speech gets. It returns the decibels.
-  meter(pcm) {
-    let sum = 0;
-    for (const v of pcm) sum += v * v;
-    const db = 10 * Math.log10(sum / pcm.length + 1e-10);
-    const loud = Math.min(1, Math.max(0, (db + 60) / 50));
-    this.loud = Math.max(loud, this.loud - this.settings.frameMs / 400);
-    this.loudAt = performance.now();
-    return db;
-  }
-
-  // level is how loud what is being sent is, from 0 to 1. A microphone that was
-  // pulled out gives nothing any more, and not silence.
-  level() {
-    return this.up && !this.muted && performance.now() - this.loudAt < 250 ? this.loud : 0;
+  // talking is who is. The other side is judged by its sound, because an outside
+  // line also sends silence.
+  talking() {
+    const now = performance.now();
+    return {
+      me: this.up && !this.muted && !!this.voice && this.voice.left > 0 && now - this.micHeardAt < 250,
+      them: this.up && !!this.theirVoice && this.theirVoice.left > 0 && now - this.theirAt < 250,
+    };
   }
 
   encoded(chunk) {
@@ -371,7 +370,7 @@ export class CallAudio {
     this.heard++;
     if (codec !== 'opus') {
       const pcm = this.law(codec, 'in').decode(new Uint8Array(buf, 5));
-      this.playback.port.postMessage({ pcm, gap }, [pcm.buffer]);
+      this.play(pcm, gap);
       return;
     }
     // The end of a gap is smoothed over in the jitter buffer, which the packet
@@ -391,7 +390,15 @@ export class CallAudio {
     data.copyTo(pcm, options);
     const gap = this.gaps.delete(data.timestamp);
     data.close();
-    if (this.playback) this.playback.port.postMessage({ pcm, gap }, [pcm.buffer]);
+    this.play(pcm, gap);
+  }
+
+  play(pcm, gap) {
+    if (!this.playback) return;
+    if (!this.theirVoice) this.theirVoice = new Voice(this.settings.frameMs);
+    this.theirVoice.speaking(decibels(pcm));
+    this.theirAt = performance.now();
+    this.playback.port.postMessage({ pcm, gap }, [pcm.buffer]);
   }
 
   // poor reports whether much was lost since it was last asked.

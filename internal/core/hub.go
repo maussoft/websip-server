@@ -103,6 +103,7 @@ type Hub struct {
 	unknown  *limit.Limiter // per account, for people that do not exist
 	messages *limit.Limiter // per account
 	typings  *limit.Limiter // per account
+	mutes    *limit.Limiter // per account
 	notices  *limit.Limiter // per sender and receiver
 	lineSets *limit.Limiter // per account
 
@@ -181,6 +182,7 @@ func NewHub(cfg Config) *Hub {
 		unknown:  limit.New(10),
 		messages: limit.New(60),
 		typings:  limit.New(60),
+		mutes:    limit.New(60),
 		notices:  limit.New(3),
 		lineSets: limit.Per(20, time.Hour),
 		trunks:   map[string]*trunk{},
@@ -352,6 +354,7 @@ type request struct {
 	To      string   `json:"to"`
 	Via     string   `json:"via"`
 	Call    string   `json:"call"`
+	Muted   bool     `json:"muted"`
 	Msg     string   `json:"msg"`
 	Text    string   `json:"text"`
 
@@ -423,6 +426,8 @@ func (h *Hub) handle(s *session, m *request) {
 		h.received(s, m)
 	case "typing":
 		h.typing(s, m)
+	case "mute":
+		h.mute(s, m)
 	case "forget":
 		h.forget(s, m)
 	case "digits":

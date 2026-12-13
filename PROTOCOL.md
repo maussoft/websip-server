@@ -247,7 +247,8 @@ An account has one call at a time, on one of its devices.
     callee  {"type": "answer", "id": 9, "call": "c81f"}
 
     caller  {"type": "call-state", "call": "c81f", "state": "ringing"}
-    both    {"type": "call-state", "call": "c81f", "state": "up", "codec": "opus"}
+    both    {"type": "call-state", "call": "c81f", "state": "up", "codec": "opus", "muted": false}
+    either  {"type": "mute", "call": "c81f", "muted": true}
     either  {"type": "hangup", "id": 5, "call": "c81f"}
     both    {"type": "call-state", "call": "c81f", "state": "ended", "reason": "hangup"}
 
@@ -262,6 +263,12 @@ logs in during that time gets `incoming` as usual.
 
 The caller sees `ringing` whether or not anybody is there. Saying more would
 tell strangers, and people who are blocked, who is online.
+
+A client that is muted sends no audio, and neither does one where nobody speaks.
+To tell them apart it says with `mute` when that changes. It is passed on and
+never answered. `muted` in `up`, and in the `call` that comes with `login`, is
+whether the other side is muted. A client that logs in during a call sends its
+own again, because it may have been reloaded. Outside lines have none of this.
 
 If a connection drops, the call waits 20 seconds for the device to come back.
 When it does, the other side gets `up` once more.

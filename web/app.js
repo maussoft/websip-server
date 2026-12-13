@@ -444,7 +444,8 @@ function paintPeople() {
 // inCall is whether the call is with them. Their row says so, because it is the
 // way back to the call from anywhere else.
 const inCall = (number) => !!model.call && model.call.number === number;
-const callTitle = () => ({ up: 'In call', incoming: 'Incoming call' }[model.call.state] || 'Calling');
+const callTitle = () => ({ up: 'In call', incoming: 'Incoming call' }[model.call.state] || 'Calling…');
+const callTag = () => ({ up: 'In call', incoming: 'Ringing' }[model.call.state] || 'Calling');
 
 function person(number) {
   const chat = model.chats.get(number);
@@ -455,7 +456,7 @@ function person(number) {
   },
   isOutside(number) ? icon('call') : h('i', { className: 'dot' + (model.online.has(number) ? ' on' : '') }),
   h('span', { className: 'name' }, name),
-  inCall(number) ? h('span', { className: 'calling', role: 'img', title: callTitle(), 'aria-label': callTitle() }, icon('call')) : '',
+  inCall(number) ? h('span', { className: 'calling' }, icon('call'), callTag()) : '',
   chat && chat.unread ? h('span', { className: 'count', role: 'img', 'aria-label': chat.unread + ' unread' }, String(chat.unread)) : '',
   name === model.label(number) ? '' : h('span', { className: 'num' }, model.label(number)));
   b.dataset.number = number;
@@ -776,20 +777,33 @@ function paintCall(number) {
   $('call-mute').hidden = !up || !audio.up;
   $('call-mute').setAttribute('aria-pressed', String(call.muted));
   $('call-mute').querySelector('use').setAttribute('href', call.muted ? '#i-mic-off' : '#i-mic');
-  paintLevel();
+  $('call-people').hidden = !up;
+  $('call-them-name').textContent = them;
+  paintTalking();
   $('call-speaker').hidden = !up || speakers < 2;
   $('call-sound').hidden = !up || audio.up || !!audio.starting;
   $('call-decline').hidden = $('call-answer').hidden = !incoming;
   $('call-end').hidden = incoming;
+  $('call-end').title = up ? 'End call' : 'Stop calling';
+  $('call-end').setAttribute('aria-label', $('call-end').title);
 }
 
-// paintLevel fills the microphone on the button as far as it is loud, for as
-// long as the button is there to be seen.
-let levelling = 0;
-function paintLevel() {
-  cancelAnimationFrame(levelling);
-  $('mic-level').setAttribute('y', (14 - 12 * audio.level()).toFixed(1));
-  if (audio.up && $('call-mute').offsetParent) levelling = requestAnimationFrame(paintLevel);
+// paintTag shows on the name of somebody in the call what they are doing.
+function paintTag(tag, name, state) {
+  if (tag.dataset.state === state && tag.dataset.name === name) return;
+  tag.dataset.state = state;
+  tag.dataset.name = name;
+  tag.setAttribute('aria-label', name + (state === 'quiet' ? '' : ', ' + state));
+}
+
+// paintTalking shows who is talking, for as long as the call is there to be seen.
+let painting = 0;
+function paintTalking() {
+  cancelAnimationFrame(painting);
+  const talking = audio.talking();
+  paintTag($('call-me'), 'You', model.call && model.call.muted ? 'muted' : talking.me ? 'talking' : 'quiet');
+  paintTag($('call-them'), $('call-them-name').textContent, model.call && model.call.themMuted ? 'muted' : talking.them ? 'talking' : 'quiet');
+  if (audio.up && $('call-mute').offsetParent) painting = requestAnimationFrame(paintTalking);
 }
 
 let poor = false;
@@ -882,8 +896,8 @@ $('call-decline').onclick = $('call-end').onclick = () => model.hangUp();
 $('call-sound').onclick = () => audio.start().catch((e) => toast(e.message)).then(paint);
 $('call-mute').onclick = () => {
   if (!model.call) return;
-  audio.muted = model.call.muted = !model.call.muted;
-  paint();
+  audio.muted = !model.call.muted;
+  model.mute(audio.muted);
 };
 $('call-keys').onclick = () => {
   const typed = h('div', { className: 'dialled number', role: 'status' });

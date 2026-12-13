@@ -488,6 +488,9 @@ export class Model {
       }
       case 'incoming': this.incoming(m); break;
       case 'call-state': this.callState(m); break;
+      case 'mute':
+        if (this.call && this.call.id === m.call) this.call.themMuted = !!m.muted;
+        break;
       default: return;
     }
     this.on.changed();
@@ -671,6 +674,19 @@ export class Model {
 
   // --------------------------------------------------------------- calls --
 
+  mute(muted) {
+    if (!this.call) return;
+    this.call.muted = muted;
+    this.tellMuted();
+    this.on.changed();
+  }
+
+  // tellMuted lets the other side see it. The telephone network has no way to.
+  tellMuted() {
+    const call = this.call;
+    if (call.id && !isOutside(call.number)) this.net.tell({ type: 'mute', call: call.id, muted: call.muted });
+  }
+
   // dial starts a call. The microphone has to be open already.
   dial(number) {
     const call = { id: null, number, incoming: false, state: 'dialing', since: 0, muted: false };
@@ -744,6 +760,7 @@ export class Model {
     if (m.state === 'up') {
       if (call.state !== 'up') call.since = this.now();
       call.state = 'up';
+      call.themMuted = !!m.muted;
       this.on.call('up');
       return;
     }
@@ -776,6 +793,10 @@ export class Model {
         this.chat(number).theirs = there.name || '';
       }
       this.call.codec = there.codec;
+      this.call.themMuted = !!there.muted;
+      // The server may have missed a change, and a page that was reloaded is not
+      // muted any more.
+      if (there.state === 'up') this.tellMuted();
       this.call.early = !!there.early;
       if (there.state === 'up' || there.early) this.on.call(there.state === 'up' ? 'up' : 'early');
       return;

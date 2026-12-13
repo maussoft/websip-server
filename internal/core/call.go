@@ -28,9 +28,11 @@ type call struct {
 	caller, callee string
 	// on is the device each of them is on. For the callee there is none until
 	// somebody answers, and it rings on all of them.
-	on   map[string]string
-	up   bool
-	over bool
+	on map[string]string
+	// muted is who has said that nothing is to be heard of them.
+	muted map[string]bool
+	up    bool
+	over  bool
 	// ghost is a call the callee knows nothing about, because they are busy or
 	// have blocked the caller. Only the caller is ever told about it.
 	ghost bool
@@ -73,6 +75,7 @@ func (h *Hub) connected(c *call, number string) {
 		m["codec"] = c.codec
 	} else {
 		m["codec"] = "opus"
+		m["muted"] = c.muted[c.other(number)]
 	}
 	h.tellOn(c, number, m)
 }
@@ -130,7 +133,7 @@ func (h *Hub) startCall(s *session, m *request) {
 	}
 	c := &call{
 		id: id, caller: s.number, callee: callee.Number,
-		on: map[string]string{s.number: s.device}, away: map[string]*time.Timer{},
+		on: map[string]string{s.number: s.device}, muted: map[string]bool{}, away: map[string]*time.Timer{},
 	}
 	username := h.accounts.Username(s.number)
 	if h.place(s, m.ID, c) {
@@ -212,6 +215,7 @@ func (h *Hub) describe(c *call, number string) map[string]any {
 	other := c.other(number)
 	return map[string]any{
 		"call": c.id, "state": now, "number": other, "username": h.accounts.Username(other), "incoming": number == c.callee,
+		"muted": c.muted[other],
 	}
 }
 
@@ -249,6 +253,22 @@ func (h *Hub) hangUp(s *session, m *request) {
 		return
 	}
 	h.end(c, "hangup")
+}
+
+// mute is remembered, for when the other side loses its connection, and told to
+// them. It is not answered. An outside line has nobody to tell.
+func (h *Hub) mute(s *session, m *request) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.mine(s, m.Call)
+	if c == nil || !c.up || c.out != nil || c.muted[s.number] == m.Muted {
+		return
+	}
+	c.muted[s.number] = m.Muted
+	// Whoever goes on and on would fill the queue of the other side.
+	if h.mutes.Allow(s.number) {
+		h.tellOn(c, c.other(s.number), map[string]any{"type": "mute", "call": c.id, "muted": m.Muted})
+	}
 }
 
 // mine is the call this session is on or is rung for, if it is the one it is

@@ -163,6 +163,11 @@ The other two are passed on with `from`, to whoever is there. `group-leave` goes
 other devices of the sender as well. A client ignores all three from somebody
 who is not in that group.
 
+`typing` in a group counts once for what an account may send. It works as in a
+chat between two: the client sends it at most every three seconds, and it wears
+off after five. The chat shows `Ama is typing`, `Ama and Dmitri are typing` or
+`3 people are typing`. A message from somebody ends it for them.
+
 A notification says who wrote and that it is in a group, and nothing about who
 else is in it.
 
@@ -216,14 +221,19 @@ on a small server. The limit of 8 comes from there.
     server  {"type": "ok", "re": 9, "slot": 2}
 
     all     {"type": "call-people", "call": "c81f", "people": [
-               {"number": "100482913", "username": "mara", "slot": 0},
-               {"number": "100100789", "username": "jan", "slot": 2}]}
+               {"number": "100482913", "username": "mara", "slot": 0, "muted": false},
+               {"number": "100100789", "username": "jan", "slot": 2, "muted": true}]}
+
+    member  {"type": "mute", "call": "c81f", "muted": true}
+    others  {"type": "mute", "call": "c81f", "number": "100100789", "muted": true}
 
 - It rings for everybody, on all their devices, for 30 seconds. The first who
   joins makes the call `up`, and for the others it goes on ringing.
 - `call-people` goes to every member who may know of the call, each time somebody
   joins or leaves. That is what puts `Join` in the group chat of those who are not
   in it, for as long as the call lasts.
+- `mute` is as in a call between two, and goes to everybody who is in the call.
+  Whoever joins later finds it in `call-people`.
 - `hangup` is leaving the call, and not ending it. `decline` stops the ringing for
   that account, which can still join later.
 - The call ends when one person is left and it rings for nobody. If nobody joined
@@ -304,8 +314,9 @@ audio and holds up nobody else.
 
 ### On the screen
 
-The call is a bar in the chat, as now, with the names of who is in it and a mark
-at who is talking. Closing the group chat leaves the call as well, and the client
+The call is a bar in the chat with a tag for each person in it, as in a call
+between two. The tag of who is talking is green, and the one
+of who is muted has a crossed out microphone. Closing the group chat leaves the call as well, and the client
 says so first. Muting is the same button.
 
 ## Limits and abuse

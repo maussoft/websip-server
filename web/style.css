@@ -97,7 +97,7 @@ body[data-screen=main] main { display: flex; height: 100dvh; position: relative;
 .person[aria-current=true] .name { font-weight: 600; }
 .person .num { font-family: var(--mono); color: var(--dim); }
 .person .count { border-radius: 10px; padding: 0 6px; background: var(--accent); color: #fff; font-weight: 600; display: flex; align-items: center; justify-content: center; flex: none; }
-.person .calling { width: 22px; height: 22px; border-radius: 50%; background: var(--green); color: #fff; display: flex; align-items: center; justify-content: center; flex: none; }
+.person .calling { height: 20px; padding: 0 8px; border-radius: 10px; background: var(--green-soft); color: var(--green-ink); font-size: 11px; font-weight: 600; white-space: nowrap; display: flex; align-items: center; gap: 5px; flex: none; }
 .person .calling svg { width: 12px; height: 12px; }
 .person > svg { width: 12px; height: 12px; margin: 0 -1px 0 -2px; color: var(--dim); }
 .banner { display: flex; align-items: center; gap: 14px; padding: 8px 18px; font-size: 13px; color: #2A3150; background: var(--accent-soft); flex: none; }
@@ -120,15 +120,28 @@ body[data-screen=main] main { display: flex; height: 100dvh; position: relative;
 .chat .who span { font-size: 12px; color: var(--dim); }
 
 .call-button:disabled { opacity: .4; }
-.call-bar { flex: none; background: var(--green-soft); border-bottom: 1px solid var(--green-line); display: flex; align-items: center; gap: 8px; padding: 8px 12px 8px 16px; }
-.call-bar .what { flex: 1; min-width: 0; font-size: 12px; color: var(--ink-2); }
+.call-bar { flex: none; background: var(--green-soft); border-bottom: 1px solid var(--green-line); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px 8px 16px; }
+.call-bar .what { flex: 1 1 0; min-width: 0; font-size: 12px; color: var(--ink-2); }
 .call-bar .what b { display: flex; align-items: center; gap: 8px; color: var(--green-ink); font-size: 14px; font-weight: 600; white-space: nowrap; }
 .call-bar .what b svg { width: 15px; height: 15px; }
 .call-bar .icon { border-color: var(--green-line); border-radius: 50%; }
 .call-bar .icon[aria-pressed=true] { background: var(--ink); color: #fff; }
-#mic-level { fill: #1FD65F; stroke: none; }
 .call-bar .end { background: var(--red-strong); border: 0; color: #fff; }
 .call-bar .end svg { transform: rotate(135deg); }
+.in-call { flex: 1 0 100%; min-width: 0; display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 2px; }
+.tag { max-width: 100%; height: 28px; padding: 0 11px 0 8px; border-radius: 14px; border: 1px solid var(--green-line); background: #fff; font-size: 13px; font-weight: 500; display: flex; align-items: center; gap: 6px; }
+.tag span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tag svg { display: none; width: 14px; height: 14px; color: var(--dim); }
+.tag[data-state=quiet] .quiet, .tag[data-state=talking] .talking, .tag[data-state=muted] .muted { display: block; }
+.tag .quiet { stroke-width: 3.4; }
+.tag .muted { color: var(--red); }
+.tag[data-state=talking] { background: var(--green); border-color: var(--green); color: #fff; }
+.tag .talking { color: #fff; stroke-width: 3; }
+.tag .talking path { transform-origin: 12px 12px; animation: talking .9s ease-in-out infinite; }
+.tag .talking path:nth-child(2) { animation-delay: -.3s; }
+.tag .talking path:nth-child(3) { animation-delay: -.6s; }
+@keyframes talking { 0%, 100% { transform: scaleY(.45); } 50% { transform: scaleY(1); } }
+@media (prefers-reduced-motion: reduce) { .tag .talking path { animation: none; } }
 .pill { border: 0; border-radius: 22px; color: #fff; }
 .pill.good { background: var(--green); }
 .pill.bad { background: var(--red-strong); }
