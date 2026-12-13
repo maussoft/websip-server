@@ -92,8 +92,7 @@ func (c *codes) use(who asker) {
 	delete(c.sent, who)
 }
 
-// newCode is six letters, and no digits, so that nobody takes it for their
-// number.
+// newCode is six letters, which are easy to tell apart and to type.
 func newCode() (string, error) {
 	b := make([]byte, 6)
 	for i := range b {
@@ -107,7 +106,7 @@ func newCode() (string, error) {
 }
 
 // email sends a code. Nothing in the answer, or in how it comes about, depends
-// on whether the address has a number.
+// on whether the address has an account.
 func (h *Hub) email(s *session, m *request) {
 	email, ok := cleanEmail(m.Email)
 	device := h.deviceOf(s, m)
@@ -152,11 +151,10 @@ func (h *Hub) deviceOf(s *session, m *request) string {
 	if s.number == "" {
 		return m.Device
 	}
-	a, _ := h.accounts.Get(s.number)
-	return a.Device
+	return s.device
 }
 
-// changeEmail gives the number somebody is logged in on another email address,
+// changeEmail gives the account somebody is logged in on another email address,
 // with a code that was sent there.
 func (h *Hub) changeEmail(s *session, m *request) {
 	email, ok := cleanEmail(m.Email)
@@ -166,8 +164,8 @@ func (h *Hub) changeEmail(s *session, m *request) {
 	}
 	h.entering.Lock()
 	defer h.entering.Unlock()
-	if h.session(s.number) != s {
-		s.answer(m.ID, nil, errElsewhere) // moved while this was on its way
+	if !h.present(s) {
+		s.answer(m.ID, nil, errReplaced)
 		return
 	}
 	who := asker{email, h.deviceOf(s, m)}
@@ -175,7 +173,7 @@ func (h *Hub) changeEmail(s *session, m *request) {
 		s.answer(m.ID, nil, errCode.plus("left", left))
 		return
 	}
-	// That the address has a number is only said to whoever can read its mail.
+	// That the address has an account is only said to whoever can read its mail.
 	was, err := h.accounts.SetEmail(s.number, email)
 	if err != nil {
 		s.answer(m.ID, nil, err)
@@ -186,23 +184,24 @@ func (h *Hub) changeEmail(s *session, m *request) {
 	if was == email {
 		return
 	}
+	h.changed(s)
 	h.log.Info("account given another email address", "number", s.number)
-	// The address is what gets a number back, so a change that its owner did
+	// The address is what gets an account back, so a change that its owner did
 	// not make has to reach them. Nobody waits for it.
-	number := s.number
+	number, username := s.number, h.accounts.Username(s.number)
 	go func() {
-		if err := h.cfg.Mailer.SendChanged(was, number); err != nil {
+		if err := h.cfg.Mailer.SendChanged(was, username); err != nil {
 			h.log.Error("a changed address could not be mailed", "number", number,
 				"err", strings.ReplaceAll(err.Error(), was, "(address)"))
 		}
 	}()
 }
 
-// confirm logs in with a code: to the number the email address has, or to a new
-// one.
+// confirm logs a device in with a code: to the account the email address has,
+// or to a new one under the username that came along.
 func (h *Hub) confirm(s *session, m *request) {
 	email, ok := cleanEmail(m.Email)
-	if !ok || !validDevice(m.Device) {
+	if !ok || !validDevice(m.Device) || m.Username != "" && !validUsername(m.Username) {
 		s.answer(m.ID, nil, errInvalid)
 		return
 	}
@@ -215,18 +214,14 @@ func (h *Hub) confirm(s *session, m *request) {
 		return
 	}
 
-	var key, from string
+	var key, out string
 	var err error
+	label := printable(m.Label)
 	a, known := h.accounts.ByEmail(email)
-	switch {
-	case !known && !h.creates.Allow(s.from):
-		err = errLimit
-	case !known:
-		a, key, err = h.accounts.Create(email, m.Device)
-	case a.Device != m.Device && !m.Move:
-		err = errElsewhere.plus("number", a.Number)
-	default:
-		a, key, from, err = h.accounts.Rekey(a.Number, m.Device)
+	if known {
+		a, key, out, err = h.accounts.AddDevice(a.Number, m.Device, label)
+	} else {
+		a, key, err = h.create(s, m.Username, email, m.Device, label)
 	}
 	if err != nil {
 		// The code is still good for another try.
@@ -234,15 +229,34 @@ func (h *Hub) confirm(s *session, m *request) {
 		return
 	}
 	h.codes.use(who)
-	if from != "" {
-		h.cfg.Notifier.Forget(from)
+	if out != "" {
+		h.dropDevice(a.Number, out)
 	}
 	if known {
-		h.log.Info("account given a new key", "number", a.Number)
+		h.log.Info("account logged in on a device", "number", a.Number)
 	} else {
 		h.log.Info("account created", "number", a.Number)
 	}
-	reply := about(a)
+	reply := h.about(a, m.Device)
 	reply["new"], reply["number"], reply["key"] = !known, a.Number, key
-	h.enter(s, a.Number, from != "", m.ID, reply)
+	h.enter(s, a.Number, m.Device, m.ID, reply)
+	h.changed(s)
+}
+
+// create makes an account, if its username is there to be had.
+func (h *Hub) create(s *session, username, email, device, label string) (Account, string, error) {
+	if username == "" {
+		return Account{}, "", errNoName
+	}
+	// Who is here can be found out by trying names, so there is an end to that.
+	if !h.names.Allow(s.from) {
+		return Account{}, "", errLimit
+	}
+	if _, taken := h.accounts.Lookup(username); taken {
+		return Account{}, "", errNameTaken
+	}
+	if !h.creates.Allow(s.from) {
+		return Account{}, "", errLimit
+	}
+	return h.accounts.Create(username, email, device, label)
 }

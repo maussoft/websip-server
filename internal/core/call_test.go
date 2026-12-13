@@ -23,10 +23,10 @@ func (n *notifier) Ring(device, name, number, _ string) int {
 	n.rung = append(n.rung, fmt.Sprintf("%s: %s %s", device, name, number))
 	return 1
 }
-func (n *notifier) Message(device, name, number string) int {
+func (n *notifier) Message(device, number, _ string) int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.wrote = append(n.wrote, fmt.Sprintf("%s: %s %s", device, name, number))
+	n.wrote = append(n.wrote, fmt.Sprintf("%s: %s", device, number))
 	return 1
 }
 func (n *notifier) Reachable(device string) bool {
@@ -61,8 +61,6 @@ func newParty(t *testing.T) *party {
 		c.ReturnWithin = 200 * time.Millisecond
 	})
 	p.alice, p.bob = p.person(laptop), p.person(mobile)
-	p.alice.ok(map[string]any{"type": "name", "name": "Alice"})
-	p.bob.ok(map[string]any{"type": "name", "name": "Bob"})
 	return p
 }
 
@@ -133,10 +131,10 @@ func on(typ, call string) map[string]any { return map[string]any{"type": typ, "c
 func (p *party) talking() string {
 	p.t.Helper()
 	id := p.alice.dial(p.bob.number)
-	p.bob.expect(map[string]any{"type": "incoming", "call": id, "from": p.alice.number, "name": "Alice"})
+	p.bob.expect(map[string]any{"type": "incoming", "call": id, "from": p.alice.number})
 	p.bob.ok(on("answer", id))
-	p.bob.expect(map[string]any{"state": "up", "codec": "opus", "name": "Alice"})
-	p.alice.expect(map[string]any{"state": "up", "codec": "opus", "name": "Bob"})
+	p.bob.expect(map[string]any{"state": "up", "codec": "opus"})
+	p.alice.expect(map[string]any{"state": "up", "codec": "opus"})
 	return id
 }
 
@@ -181,7 +179,7 @@ func TestACallFromBeginningToEnd(t *testing.T) {
 	p.bob.state("ended", "hangup")
 	p.noCalls()
 	p.alice.refused("no-call", on("hangup", id))
-	if p.n.rings() != 1 || p.n.rung[0] != mobile+": Alice "+p.alice.number {
+	if p.n.rings() != 1 || p.n.rung[0] != mobile+": "+p.accounts.Username(p.alice.number)+" " {
 		t.Errorf("notified %v", p.n.rung)
 	}
 }
@@ -233,7 +231,7 @@ func TestLookingForNumbersIsLimited(t *testing.T) {
 	p := newParty(t)
 	got := map[any]int{}
 	for i := 0; i < 20; i++ {
-		n := fmt.Sprint(100000 + i)
+		n := fmt.Sprint(100000000 + i)
 		if n == p.alice.number || n == p.bob.number {
 			continue
 		}
@@ -348,32 +346,6 @@ func TestALostConnectionThatStaysLostEndsTheCall(t *testing.T) {
 	p.noCalls()
 }
 
-func TestMovingEndsACallButNotARinging(t *testing.T) {
-	const tablet = "dddddddddddddddd"
-	p := newParty(t)
-	p.talking()
-	c := p.connect()
-	move := login(p.bob.number, p.bob.key, tablet)
-	move["move"] = true
-	if got := c.ok(move); got["call"] != nil {
-		t.Errorf("moved with the call %v", got["call"])
-	}
-	p.bob.state("ended", "moved")
-	p.bob.expect(map[string]any{"type": "moved"})
-	p.alice.state("ended", "moved")
-	if len(p.n.forgot) != 1 || p.n.forgot[0] != mobile {
-		t.Errorf("notifications stopped for %v", p.n.forgot)
-	}
-
-	id := p.alice.dial(p.bob.number)
-	c.expect(map[string]any{"type": "incoming"})
-	again := p.connect()
-	move = login(p.bob.number, p.bob.key, mobile)
-	move["move"] = true
-	again.ok(move)
-	again.expect(map[string]any{"type": "incoming", "call": id})
-}
-
 func TestDeletingAnAccountEndsItsCall(t *testing.T) {
 	p := newParty(t)
 	p.talking()
@@ -441,23 +413,12 @@ func TestPresenceTakesTwo(t *testing.T) {
 	p.bob.quiet()
 }
 
-func TestAMovedAccountGoesOffline(t *testing.T) {
-	p := newParty(t)
-	p.alice.ok(watch(p.bob.number))
-	p.bob.ok(watch(p.alice.number))
-	p.alice.expect(map[string]any{"online": true})
-	move := login(p.bob.number, p.bob.key, "dddddddddddddddd")
-	move["move"] = true
-	p.connect().ok(move)
-	p.alice.expect(map[string]any{"online": false})
-}
-
 func TestAContactListHasToMakeSense(t *testing.T) {
 	p := newParty(t)
 	p.alice.refused("invalid", watch("12"))
 	many := []string{}
 	for i := 0; i <= maxWatched+1; i++ {
-		many = append(many, fmt.Sprint(100000+i))
+		many = append(many, fmt.Sprint(100000000+i))
 	}
 	p.alice.refused("limit", watch(many...))
 }

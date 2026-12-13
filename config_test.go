@@ -77,3 +77,21 @@ func TestSecretsOnlyComeFromAFileThatOthersCannotRead(t *testing.T) {
 		t.Errorf("with a file everybody can read it got %v", err)
 	}
 }
+
+func TestTheListOfServers(t *testing.T) {
+	got, err := parseServers(" 100=Websip.example.com, 101 = chat.example.org:8443,")
+	if err != nil || len(got) != 2 || got["100"] != "websip.example.com" || got["101"] != "chat.example.org:8443" {
+		t.Errorf("read %v, %v", got, err)
+	}
+	if got, err := parseServers(""); err != nil || len(got) != 0 {
+		t.Errorf("read %v, %v", got, err)
+	}
+	for _, list := range []string{
+		"chat.example.org", "10=a.example", "010=a.example", "100=", "100=https://a.example", "100=a.example/ws",
+		"100=a b", "100=a.example:", "100=a.example:99999", "100=me@a.example", "100=a.example,100=b.example", "100=a.example,101=A.example",
+	} {
+		if got, err := parseServers(list); err == nil {
+			t.Errorf("%q was read as %v", list, got)
+		}
+	}
+}

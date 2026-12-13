@@ -1,7 +1,7 @@
 {
   "name": "websip",
   "short_name": "websip",
-  "description": "Call and write to people by their number",
+  "description": "Call and write to people by their username",
   "id": "/",
   "start_url": "/",
   "scope": "/",

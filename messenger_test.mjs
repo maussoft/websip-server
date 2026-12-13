@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import {
-  Model, validNumber, clock, spaced, outsideId, outsideNumber, validOutside,
+  Model, validNumber, clock, outsideId, outsideNumber, validOutside,
 } from './web/model.js';
 import { newKeys, sendFile, receiveFile, PIECE } from './web/files.js';
 import { Connection, VERSION } from './web/connection.js';
 
-const BOB = '100456';
+const BOB = '100100456';
 const settle = () => new Promise((r) => setImmediate(r));
 
 class Storage {
@@ -19,11 +19,11 @@ class Storage {
   removeItem(k) { this.all.delete(k); }
 }
 
-const entry = { email: 'a@example.com', name: 'Alice', blocked: [], call: null, line: null };
+const entry = { email: 'a@example.com', username: 'alice', devices: [], blocked: [], call: null, line: null };
 
 async function bench({ looking = false } = {}) {
   const b = { asked: [], told: [], alerts: [], audio: [], carried: [], saved: [], answers: {}, now: 1e12, storage: new Storage() };
-  b.storage.setItem('websip.account', JSON.stringify({ number: '482913', key: 'k', name: '', email: '' }));
+  b.storage.setItem('websip.account', JSON.stringify({ number: '100482913', key: 'k', email: '' }));
   const net = {
     ask(m) {
       b.asked.push(m);
@@ -89,12 +89,12 @@ test('what was not confirmed goes again after logging in', async () => {
 
 test('a message that comes twice is confirmed twice and shown once', async () => {
   const b = await bench();
-  const m = { type: 'message', from: BOB, name: 'Bob', msg: 'm1', text: '<b>hi</b>' };
+  const m = { type: 'message', from: BOB, username: 'bob', msg: 'm1', text: '<b>hi</b>' };
   b.model.message(m);
   b.model.message(m);
   assert.equal(b.told.filter((t) => t.type === 'received').length, 2);
   assert.equal(b.items().length, 1);
-  assert.equal(b.model.name(BOB), 'Bob');
+  assert.equal(b.model.name(BOB), 'bob');
   assert.equal(b.model.chats.get(BOB).unread, 1);
 });
 
@@ -185,7 +185,7 @@ test('the delay of a call', async () => {
 
 test('what to call somebody in a sentence', async () => {
   const b = await bench();
-  assert.equal(b.model.short(BOB), '100 456');
+  assert.equal(b.model.short(BOB), 'Unknown');
   b.model.saveContact(BOB, 'Bob de Wit');
   assert.equal(b.model.short(BOB), 'Bob');
   assert.equal(b.model.short(outsideId('+31201234567')), '+31201234567');
@@ -295,11 +295,11 @@ test('contacts are kept, watched and named', async () => {
   const b = await bench();
   b.model.saveContact(BOB, '');
   assert.deepEqual(b.sent('watch').at(-1).numbers, [BOB]);
-  assert.equal(b.model.name(BOB), '100 456');
+  assert.equal(b.model.name(BOB), 'Unknown user');
   b.model.message({ type: 'presence', number: BOB, online: true });
   assert.ok(b.model.online.has(BOB));
-  b.model.message({ type: 'message', from: BOB, name: 'Robert', msg: 'm', text: 'x' });
-  assert.equal(b.model.name(BOB), 'Robert');
+  b.model.message({ type: 'message', from: BOB, username: 'robert', msg: 'm', text: 'x' });
+  assert.equal(b.model.name(BOB), 'robert');
   b.model.saveContact(BOB, 'Bob');
   assert.equal(b.model.name(BOB), 'Bob');
   b.model.message({ type: 'typing', from: BOB });
@@ -314,9 +314,39 @@ test('contacts are kept, watched and named', async () => {
 test('numbers and times', () => {
   assert.equal(outsideNumber('+31 (0)20-123.45/67'), '+310201234567');
   assert.ok(validOutside('+31201234567') && validOutside('*21#') && !validOutside('+') && !validOutside('1+2') && !validOutside('abc'));
-  assert.deepEqual([spaced('482913'), spaced(outsideId('482913')), spaced(outsideId(''))], ['482 913', '482913', 'Unknown number']);
-  assert.ok(validNumber('482913') && !validNumber('082913') && !validNumber('48291') && !validNumber('48291a'));
+  assert.ok(validNumber('100482913') && !validNumber('010482913') && !validNumber('482913') && !validNumber('10048291a'));
   assert.equal(clock(3725000), '62:05');
+});
+
+test('people are known by their username, whatever happens to it', async () => {
+  const b = await bench();
+  b.answers.lookup = { number: BOB, username: 'bob' };
+  assert.equal(await b.model.lookup('bob'), BOB);
+  b.model.saveContact(BOB, '');
+  assert.equal(b.model.name(BOB), 'bob');
+  b.model.message({ type: 'username', number: BOB, username: 'robert' });
+  assert.equal(b.model.name(BOB), 'robert');
+  assert.deepEqual(JSON.parse(b.storage.getItem('websip.contacts')), [{ number: BOB, name: '', username: 'robert' }]);
+  b.model.message({ type: 'presence', number: BOB, online: true, username: 'rob' });
+  b.model.message({ type: 'presence', number: BOB, online: false });
+  assert.equal(b.model.name(BOB), 'rob');
+  b.answers.username = { username: 'alicia' };
+  await b.model.rename('alicia');
+  assert.equal(JSON.parse(b.storage.getItem('websip.account')).username, 'alicia');
+  assert.equal(b.model.label(outsideId('0201')), '0201');
+  b.model.message({ type: 'incoming', call: 'c9', from: '0201', via: 'line' });
+  assert.equal(b.model.name(BOB), 'rob');
+});
+
+test('numbers from before they began with the server are made longer', async () => {
+  const b = await bench();
+  b.model.account.number = '482913';
+  b.model.contacts = [{ number: '100456', name: 'Bob' }, { number: outsideId('123456'), name: 'Taxi' }];
+  b.model.upgrade('100');
+  await b.model.login();
+  assert.equal(b.sent('login').at(-1).number, '100482913');
+  assert.deepEqual(b.model.contacts.map((c) => c.number), [BOB, outsideId('123456')]);
+  assert.deepEqual(b.sent('lookup').map((m) => m.who), [BOB]); // nobody has said what they are called
 });
 
 // ---- files ----
@@ -496,7 +526,7 @@ test('a telephone number is not a websip number', async () => {
   assert.deepEqual(b.sent('watch').at(-1).numbers, []);
   b.model.message({ type: 'incoming', call: 'c2', from: BOB, name: '', via: 'line' });
   assert.equal(b.model.name(b.model.call.number), 'Taxi');
-  assert.equal(b.model.name(BOB), '100 456');
+  assert.equal(b.model.name(BOB), 'Unknown user');
 });
 
 test('why an outside call failed, and finding one back', async () => {

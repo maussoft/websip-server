@@ -17,22 +17,25 @@ const (
 	maxFrame = 1500
 )
 
-// call is one conversation, from the moment it is dialled. It knows numbers
-// rather than connections, which is what lets a connection come and go under
-// it. Everything in it is covered by Hub.mu.
+// call is one conversation, from the moment it is dialled. It knows accounts
+// and devices rather than connections, which is what lets a connection come and
+// go under it. Everything in it is covered by Hub.mu.
 //
-// An outside call has one number, as the caller or as the callee. The other one
+// An outside call has one account, as the caller or as the callee. The other one
 // is empty and out is there instead.
 type call struct {
 	id             string
 	caller, callee string
-	up             bool
-	over           bool
+	// on is the device each of them is on. For the callee there is none until
+	// somebody answers, and it rings on all of them.
+	on   map[string]string
+	up   bool
+	over bool
 	// ghost is a call the callee knows nothing about, because they are busy or
 	// have blocked the caller. Only the caller is ever told about it.
 	ghost bool
 	ring  *time.Timer
-	away  map[string]*time.Timer // by number, for a connection that was lost
+	away  map[string]*time.Timer // by account, for a connection that was lost
 
 	out          Outside
 	far, farName string // who is at the other end of out
@@ -59,7 +62,7 @@ func state(c *call, what, reason string) map[string]any {
 	return m
 }
 
-// connected tells a number that the call is up, and with whom. The caller holds
+// connected tells an account that the call is up, and with whom. The caller holds
 // mu.
 func (h *Hub) connected(c *call, number string) {
 	if number == "" {
@@ -70,10 +73,8 @@ func (h *Hub) connected(c *call, number string) {
 		m["codec"] = c.codec
 	} else {
 		m["codec"] = "opus"
-		a, _ := h.accounts.Get(c.other(number))
-		m["name"] = a.Name
 	}
-	h.tell(number, m)
+	h.tellOn(c, number, m)
 }
 
 // ringingAt tells the caller of an outside call that there is something to hear
@@ -81,12 +82,23 @@ func (h *Hub) connected(c *call, number string) {
 func (h *Hub) ringingAt(c *call) {
 	m := state(c, "ringing", "")
 	m["early"], m["codec"] = true, c.codec
-	h.tell(c.caller, m)
+	h.tellOn(c, c.caller, m)
 }
 
-// tell sends to a number, if it is here. The caller holds mu.
+// tell sends to every device of an account that is here. The caller holds mu.
 func (h *Hub) tell(number string, v any) {
-	if s := h.sessions[number]; s != nil {
+	for _, s := range h.sessions[number] {
+		s.send(v)
+	}
+}
+
+// tellOn sends to the device somebody is in a call on, or to all of them while
+// it rings. The caller holds mu.
+func (h *Hub) tellOn(c *call, number string, v any) {
+	device := c.on[number]
+	if device == "" {
+		h.tell(number, v)
+	} else if s := h.sessions[number][device]; s != nil {
 		s.send(v)
 	}
 }
@@ -118,13 +130,15 @@ func (h *Hub) startCall(s *session, m *request) {
 	}
 	c := &call{
 		id: id, caller: s.number, callee: callee.Number,
-		away: map[string]*time.Timer{},
+		on: map[string]string{s.number: s.device}, away: map[string]*time.Timer{},
 	}
+	username := h.accounts.Username(s.number)
 	if h.place(s, m.ID, c) {
 		// Also when they are connected: a phone that is asleep in a pocket
 		// often still is, and cannot ring by itself.
-		me, _ := h.accounts.Get(s.number)
-		h.cfg.Notifier.Ring(callee.Device, me.Name, me.Number, "")
+		for _, d := range callee.Devices {
+			h.cfg.Notifier.Ring(d.ID, username, "", "")
+		}
 	}
 }
 
@@ -133,8 +147,8 @@ func (h *Hub) place(s *session, id int64, c *call) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	switch {
-	case h.sessions[c.caller] != s:
-		s.answer(id, nil, errElsewhere)
+	case !h.here(s):
+		s.answer(id, nil, errReplaced)
 		return false
 	case h.calls[c.caller] != nil:
 		s.answer(id, nil, errBusy)
@@ -176,8 +190,7 @@ func (h *Hub) incoming(c *call) map[string]any {
 	if c.out != nil {
 		return map[string]any{"type": "incoming", "call": c.id, "from": c.far, "name": c.farName, "via": "line"}
 	}
-	a, _ := h.accounts.Get(c.caller)
-	return map[string]any{"type": "incoming", "call": c.id, "from": c.caller, "name": a.Name}
+	return map[string]any{"type": "incoming", "call": c.id, "from": c.caller, "username": h.accounts.Username(c.caller)}
 }
 
 // describe is a call as a client that comes back to it needs to know it.
@@ -196,14 +209,10 @@ func (h *Hub) describe(c *call, number string) map[string]any {
 		}
 		return m
 	}
-	a, _ := h.accounts.Get(c.other(number))
-	m := map[string]any{"call": c.id, "state": now, "number": c.other(number), "incoming": number == c.callee}
-	if c.up {
-		// Only somebody who answered has said who they are. Before that the
-		// name of a number would be there for anybody who dials it.
-		m["name"] = a.Name
+	other := c.other(number)
+	return map[string]any{
+		"call": c.id, "state": now, "number": other, "username": h.accounts.Username(other), "incoming": number == c.callee,
 	}
-	return m
 }
 
 func (h *Hub) answerCall(s *session, m *request) {
@@ -215,7 +224,9 @@ func (h *Hub) answerCall(s *session, m *request) {
 		return
 	}
 	c.up = true
+	c.on[s.number] = s.device
 	c.ring.Stop()
+	h.others(s, state(c, "ended", "elsewhere"))
 	if c.out != nil {
 		c.out.Answer()
 	}
@@ -240,11 +251,12 @@ func (h *Hub) hangUp(s *session, m *request) {
 	h.end(c, "hangup")
 }
 
-// mine is the call this session is on, if it is the one it is talking about.
+// mine is the call this session is on or is rung for, if it is the one it is
+// talking about.
 // A client may be a moment behind, and must not hang up the next call.
 func (h *Hub) mine(s *session, id string) *call {
 	c := h.calls[s.number]
-	if c == nil || c.id != id || h.sessions[s.number] != s {
+	if c == nil || c.id != id || !h.here(s) || c.on[s.number] != "" && c.on[s.number] != s.device {
 		return nil
 	}
 	return c
@@ -273,15 +285,12 @@ func (h *Hub) end(c *call, reason string) {
 		if h.calls[n] == c {
 			delete(h.calls, n)
 		}
-		h.tell(n, state(c, "ended", reason))
+		h.tellOn(c, n, state(c, "ended", reason))
 	}
 }
 
-// lost is a connection going away under a call. The caller holds mu.
+// lost is the connection of the device that is in a call going away. The caller holds mu.
 func (h *Hub) lost(c *call, number string) {
-	if !c.up && c.callee == number {
-		return // it goes on ringing, for whoever comes
-	}
 	var t *time.Timer
 	t = time.AfterFunc(h.cfg.ReturnWithin, func() {
 		h.mu.Lock()
@@ -320,9 +329,10 @@ func (h *Hub) relay(s *session, frame []byte) {
 	h.mu.Lock()
 	var to *session
 	var out Outside
-	if c := h.calls[s.number]; c != nil && (c.up || c.early) && h.sessions[s.number] == s {
+	if c := h.calls[s.number]; c != nil && (c.up || c.early) && c.on[s.number] == s.device && h.here(s) {
 		if out = c.out; out == nil {
-			to = h.sessions[c.other(s.number)]
+			other := c.other(s.number)
+			to = h.sessions[other][c.on[other]]
 		}
 	}
 	h.mu.Unlock()

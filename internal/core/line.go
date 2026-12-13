@@ -3,12 +3,13 @@ package core
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 )
 
-// Lines is how a number gets an outside line. The hub knows no more of the
+// Lines is how an account gets an outside line. The hub knows no more of the
 // telephone network than this.
 type Lines interface {
 	// Check reads an account as its owner wrote it. What is wrong with it is
@@ -70,7 +71,7 @@ type LineInfo struct {
 	Incoming  bool   `json:"incoming"`
 }
 
-// LineAccount is a line as it is stored with its number. A provider needs the
+// LineAccount is a line as it is stored with its account. A provider needs the
 // password itself, so there is no hash of it that would do.
 type LineAccount struct {
 	Account  string `json:"account"`
@@ -80,7 +81,7 @@ type LineAccount struct {
 // maxLine bounds what somebody may write for an account.
 const maxLine = 1000
 
-// trunk is the open line of one number. What changes in it is under Hub.mu.
+// trunk is the open line of one account. What changes in it is under Hub.mu.
 type trunk struct {
 	hub           *Hub
 	number        string
@@ -97,10 +98,15 @@ func (t *trunk) describe() map[string]any {
 	return m
 }
 
+// reachable reports whether any device of an account can be woken.
+func (h *Hub) reachable(a Account) bool {
+	return slices.ContainsFunc(a.Devices, func(d Device) bool { return h.cfg.Notifier.Reachable(d.ID) })
+}
+
 // OpenLines opens the lines of everybody who can be woken, after a start.
 func (h *Hub) OpenLines() {
 	for _, a := range h.accounts.Snapshot() {
-		if a.Line != nil && h.cfg.Notifier.Reachable(a.Device) {
+		if a.Line != nil && h.reachable(a) {
 			h.mu.Lock()
 			h.openLine(a)
 			h.mu.Unlock()
@@ -163,7 +169,7 @@ func (h *Hub) CloseIdleLines() {
 	defer h.mu.Unlock()
 	for number := range h.trunks {
 		a, _ := h.accounts.Get(number)
-		if h.sessions[number] == nil && h.calls[number] == nil && !h.cfg.Notifier.Reachable(a.Device) {
+		if h.sessions[number] == nil && h.calls[number] == nil && !h.reachable(a) {
 			h.closeLine(number)
 		}
 	}
@@ -196,8 +202,8 @@ func (h *Hub) removeLine(s *session, m *request) { h.changeLine(s, m.ID, nil, ni
 func (h *Hub) changeLine(s *session, id int64, line *LineAccount, reply map[string]any) {
 	h.entering.Lock()
 	defer h.entering.Unlock()
-	if h.session(s.number) != s {
-		s.answer(id, nil, errElsewhere)
+	if !h.present(s) {
+		s.answer(id, nil, errReplaced)
 		return
 	}
 	if err := h.accounts.SetLine(s.number, line); err != nil {
@@ -208,9 +214,11 @@ func (h *Hub) changeLine(s *session, id int64, line *LineAccount, reply map[stri
 	defer h.mu.Unlock()
 	h.closeLine(s.number)
 	s.answer(id, reply, nil)
-	if a, ok := h.accounts.Get(s.number); ok && h.sessions[s.number] == s {
+	if a, ok := h.accounts.Get(s.number); ok && h.here(s) {
 		if t := h.openLine(a); t != nil {
 			t.tell()
+		} else {
+			h.others(s, map[string]any{"type": "line"})
 		}
 	}
 }
@@ -248,8 +256,8 @@ func (h *Hub) startOutside(s *session, m *request) {
 	defer h.mu.Unlock()
 	t := h.trunks[s.number]
 	switch {
-	case h.sessions[s.number] != s:
-		s.answer(m.ID, nil, errElsewhere)
+	case !h.here(s):
+		s.answer(m.ID, nil, errReplaced)
 	case t == nil || t.line == nil || t.state != LineRegistered && t.state != LineOutbound:
 		s.answer(m.ID, nil, errNoLine)
 	case h.calls[s.number] != nil:
@@ -257,7 +265,7 @@ func (h *Hub) startOutside(s *session, m *request) {
 	default:
 		// No timer. How long it rings is up to the provider, which gives up on
 		// it long before a person would have to.
-		c := &call{id: id, caller: s.number, away: map[string]*time.Timer{}, far: m.To, codec: "opus"}
+		c := &call{id: id, caller: s.number, on: map[string]string{s.number: s.device}, away: map[string]*time.Timer{}, far: m.To, codec: "opus"}
 		h.calls[s.number] = c
 		s.answer(m.ID, map[string]any{"call": c.id}, nil)
 		s.send(state(c, "ringing", ""))
@@ -314,13 +322,15 @@ func (t *trunk) LineIncoming(out Outside, from, name, codec string) {
 		return
 	}
 	if t.ring(&call{
-		id: id, callee: t.number, away: map[string]*time.Timer{},
-		// Whatever the telephone network says. It can be somebody's number here
+		id: id, callee: t.number, on: map[string]string{}, away: map[string]*time.Timer{},
+		// Whatever the telephone network says. It can look like somebody here
 		// by accident or on purpose, which is why a client is told about via.
 		far: printable(from), farName: printable(name), out: out, codec: codec,
 	}) {
 		a, _ := t.hub.accounts.Get(t.number)
-		t.hub.cfg.Notifier.Ring(a.Device, printable(name), printable(from), "Outside line")
+		for _, d := range a.Devices {
+			t.hub.cfg.Notifier.Ring(d.ID, printable(name), printable(from), "Outside line")
+		}
 	}
 }
 
@@ -389,7 +399,7 @@ func (t *trunk) LineAudio(out Outside, frame []byte) {
 	t.hub.mu.Lock()
 	var to *session
 	if c := t.about(out); c != nil && (c.up || c.early) {
-		to = t.hub.sessions[t.number]
+		to = t.hub.sessions[t.number][c.on[t.number]]
 	}
 	t.hub.mu.Unlock()
 	if to != nil {

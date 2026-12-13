@@ -9,24 +9,33 @@ edge, as the way to reach the telephone network through somebody's own provider.
 
 Two rules keep it simple:
 
-- The core knows numbers and calls between two ends. It knows nothing
+- The core knows accounts and calls between two ends. It knows nothing
   about SIP, and everything between websip users works with no SIP in sight.
 - The server passes things on. Message text and file contents are never
   stored, logged or traced.
 
-## Numbers
+## Accounts
 
-An account is a six digit **number**, an **email address** that was confirmed,
-and a **key**, 144 random bits that the server hands out once. The server keeps
-only a SHA-256 hash of the key. That is enough for a key this long, and it means
+An account has a **number**, a **username**, an **email address** that was
+confirmed, and is logged in on one or more **devices**.
+
+The number is nine digits. The first three are the server it is on, which
+`-server-id` sets, and the other six are random. It is what an account is called
+in this protocol, it never changes, and a client does not show it to anybody.
+
+The username is what people see and what they give each other. It has 3 to 20
+characters: the letters a to z, digits, `-` and `_`, beginning with a letter.
+Capitals make no difference. No two accounts on a server have the same one, and
+it can be changed. Because contacts, blocks and chats go by number, that changes
+nothing for anybody else.
+
+An email address has one account. It is there to get the account and to log in on
+another device, and nobody but its owner is ever shown it.
+
+A device is one browser or app, with a random id it made itself. Each has a
+**key** of its own: 144 random bits that the server hands out once. The server
+keeps only a SHA-256 hash of it. That is enough for a key this long, and it means
 the state file holds nothing one can log in here with.
-
-An email address has one number. It is there to get an account and to get it
-back, and nobody but its owner is ever shown it.
-
-An account is logged in on one **device** at a time, a device being one browser
-or app with a random id it made itself. Logging in on another moves the account
-there.
 
 ## The connection
 
@@ -48,13 +57,17 @@ client that has another one reloads itself. Older versions are not supported.
 
 ### Logging in
 
-    server  {"type": "hello", "version": 2, "audio": {"frameMs": 20, "bitrate": 24000}, "lines": true, "maxFile": 1073741824}
+    server  {"type": "hello", "version": 3, "server": "100", "audio": {"frameMs": 20, "bitrate": 24000}, "lines": true, "maxFile": 1073741824, "fileRate": 64000}
 
-    client  {"type": "login", "id": 1, "number": "482913", "key": "...", "device": "9f2c..."}
-    server  {"type": "ok", "re": 1, "email": "mara@example.com", "name": "Front desk", "line": null, "call": null, "blocked": []}
+    client  {"type": "login", "id": 1, "number": "100482913", "key": "...", "device": "9f2c..."}
+    server  {"type": "ok", "re": 1, "username": "mara", "email": "mara@example.com", "line": null, "call": null,
+             "blocked": [{"number": "100100789", "username": "spammer"}],
+             "devices": [{"device": "5b1d...", "label": "Firefox on Linux", "seen": "2026-12-13", "here": true}]}
 
-`lines` is whether this server has outside lines, and `maxFile` the largest file
-it passes on in bytes, or 0 if it passes on none.
+`server` is what the numbers here begin with. `lines` is whether this server has
+outside lines, `maxFile` the largest file it passes on in bytes, or 0 if it
+passes on none, and `fileRate` how fast it does that in bits per second, or 0
+for no limit.
 
 A device without a key gets one by confirming an email address, described
 below. Nothing but `login`, `email` and `confirm` is accepted before logging in,
@@ -71,7 +84,7 @@ same browser. The old connection is closed with the reason `logged in again`, an
 a client that sees that does not come back by itself. `call` is then the call it was
 on, which carries on:
 
-    {"call": "c81f", "state": "up", "number": "100456", "name": "Jan", "incoming": false}
+    {"call": "c81f", "state": "up", "number": "100100456", "username": "jan", "incoming": false}
 
 An incoming call that is still ringing comes as `incoming`, after the answer.
 
@@ -80,15 +93,18 @@ An incoming call that is still ringing comes as `incoming`, after the answer.
     client  {"type": "email", "id": 1, "email": "mara@example.com", "device": "9f2c..."}
     server  {"type": "ok", "re": 1}
 
-    client  {"type": "confirm", "id": 2, "email": "mara@example.com", "code": "KTRWMB", "device": "9f2c..."}
-    server  {"type": "ok", "re": 2, "new": true, "number": "482913", "key": "Vzg-9oHG...", ...}
+    client  {"type": "confirm", "id": 2, "email": "mara@example.com", "code": "KTRWMB", "device": "9f2c...", "label": "Firefox on Linux"}
+    server  {"type": "error", "re": 2, "code": "no-username", "text": "..."}
+
+    client  {"type": "confirm", "id": 3, ..., "username": "mara"}
+    server  {"type": "ok", "re": 3, "new": true, "number": "100482913", "username": "mara", "key": "Vzg-9oHG...", ...}
 
 `email` sends a code to the address. The answer is the same whether or not the
-address has a number, so that nobody can find out who is here. `ok` means that
+address has an account, so that nobody can find out who is here. `ok` means that
 the mail was handed over, not that it arrived.
 
 The code is six letters, A to Z, in either case. They are letters so that nobody
-takes the code for their number. The mail has the code and no link, because a
+takes the code for a number of any kind. The mail has the code and no link, because a
 link could open in another browser than the one that is waiting for it.
 
 A code belongs to the address and the device that asked for it, so that a
@@ -103,34 +119,75 @@ existed. The server keeps codes in memory only. After a restart people ask for
 a new one.
 
 `confirm` logs in as well, and its answer has everything that of `login` has. If
-the address has no number yet it gets one, and `new` is true. The account is on
-disk before the key is sent.
+the address has an account already the device is added to it, `new` is false, and
+a `username` that came along is ignored. Otherwise the client has to come with
+one. Without it the answer is `no-username`, and `username-taken` if somebody has
+it. Neither uses up the code or an attempt. The account is on disk before the key
+is sent.
+
+`label` is what the device calls itself, for its owner to know it by.
 
 Requests for a code are limited per email address and per network address, and
 so are new accounts per network address. Email addresses are compared without
 regard to case.
 
-### Getting a number back
+### Several devices
 
-If the address has a number already, `confirm` gives that number with a new
-key, and `new` is false. The old key stops working, since the server cannot
-hand it out again and it may be in the wrong hands.
+An account can be logged in on 10 devices at once. One more logs out the one that
+was used the longest ago. They are equals, and each has its own connection:
 
-If the account is on another device, the client has to ask first:
+- Messages, and the copies of what was sent from another device, go to all that
+  are connected. What is sent from one device is told to the others:
+  `{"type": "sent", "to": "100100456", "username": "jan", "msg": "m1", "text": "hello"}`
+- A call rings on all of them, and is only ever on one. The device that answers
+  has it, and for the others it ends with the reason `elsewhere`. Audio goes to
+  and comes from that device only.
+- A file is offered to all of them, and goes to one at most. The device that
+  accepts gets it, and the others hear `file-cancel` with the reason `elsewhere`.
+- Contacts and open chats stay on the device they are on. The server has neither.
 
-    server  {"type": "error", "re": 2, "code": "elsewhere", "number": "482913", "text": "..."}
-    client  {"type": "confirm", "id": 3, "email": "mara@example.com", "code": "KTRWMB", "device": "9f2c...", "move": true}
+When anything about the account changes, the other devices get it as `login`
+would give it: `{"type": "account", "username": "mara", "email": ..., "blocked": ..., "devices": ...}`.
 
-Only a right code gets this answer. It does not use up the code or an attempt,
-and until the `move` nothing changes for the other device. What happens then is
-described next, except that the old device, if it was not connected, gets `login`
-instead of `elsewhere` when it comes back, because its key is no longer valid.
+    {"type": "device-remove", "id": 2, "device": "5b1d..."}     logs one out, this one too
+    {"type": "delete", "id": 3, "key": "..."}                   the account and all that goes with it
 
-Name, blocked numbers and outside line come along. Contacts do not.
+`device` is the name from the list, and not the id the device gave itself. The
+id lets whoever has it arrange its notifications, so it is never shown. The key
+of a device that was logged out no longer works, and it needs a code to log in
+again.
+
+### The username
+
+    client  {"type": "username", "id": 4, "username": "mara_w"}
+    server  {"type": "ok", "re": 4, "username": "mara_w"}
+
+The old one is free from then on, also for somebody else. Those who can see that
+this account is online are told at once:
+
+    server  {"type": "username", "number": "100482913", "username": "mara_w"}
+
+Everybody else finds out when they next see or hear from it: `presence` with
+`online`, `incoming`, `message`, `file-offer` and `sent` all have the `username`
+that goes with the number. An account can change it five times a day.
+
+### The telephone book
+
+People know a username and the protocol wants a number, so a client asks:
+
+    client  {"type": "lookup", "id": 5, "who": "jan"}
+    server  {"type": "ok", "re": 5, "number": "100100456", "username": "jan"}
+
+`who` is a username or a number, and has to be all of it. There is no list and no
+search, because who is here is nobody's business. Looking for somebody who does
+not exist gives the error `number`, and is limited per account together with
+calling and writing to them. `watch` says nothing about numbers it does not know,
+or whose owner does not have this account as a contact: with six random digits
+it would otherwise be a way to collect all usernames.
 
 ### Changing the email address
 
-Once logged in, the same two messages give the number another address:
+Once logged in, the same two messages give the account another address:
 
     client  {"type": "email", "id": 4, "email": "mara@new.example.com"}
     server  {"type": "ok", "re": 4}
@@ -139,53 +196,37 @@ Once logged in, the same two messages give the number another address:
     server  {"type": "ok", "re": 5, "email": "mara@new.example.com"}
 
 The code goes to the new address. `device` is left out, since the server knows
-which one is logged in. Number, key and everything else stay as they are, and
-the old address is free for another number.
+which one is logged in. Everything else stays as it is, and the old address is
+free for another account.
 
-An address that has a number of its own gives the error `taken`. That is said
+An address that has an account of its own gives the error `taken`. That is said
 only after the right code, so to somebody who can read its mail. `email` itself
 answers `ok` as always.
 
 The old address gets a mail that says it was changed. It cannot undo it: whoever
 has the device logged in can change it back there.
 
-### Moving to another device
-
-An account belongs to the device that logged in last, also while that one is
-not connected. Another device with the right key gets the error `elsewhere`,
-and the client asks whether to move the account. If so it logs in again with
-`"move": true`. The server ends a running call, forgets the notification
-subscription of the old device, and tells it if it is connected:
-
-    server  {"type": "moved"}
-
-If it is not, it gets `elsewhere` when it next logs in. Either way it does not
-try again by itself, or the two would keep taking the account from each other. Open chats and contacts stay behind on the
-old device, since the server has neither.
-
-    {"type": "name", "id": 2, "name": "Front desk"}     what others see
-    {"type": "delete", "id": 3, "key": "..."}           the account and all that goes with it
-    {"type": "block", "id": 4, "number": "100789"}
-    {"type": "unblock", "id": 5, "number": "100789"}
-
 ### Blocking
 
-Anybody who knows a number can call it and write to it, as with a telephone,
-until they are blocked. Somebody who is blocked is not told. To them the other
+    {"type": "block", "id": 6, "number": "100100789"}
+    {"type": "unblock", "id": 7, "number": "100100789"}
+
+Anybody who knows a username can call and write to whoever has it, as with a
+telephone, until they are blocked. Somebody who is blocked is not told. To them the other
 is offline: calls end with `no-answer` after the usual time, and messages go on
 waiting. The blocked person causes no notifications.
 
 The server keeps the list, because it has to act on it when the device is not
-there. `login` returns it as `blocked`. It works on websip numbers, not on
-callers from outside.
+there. `login` returns it as `blocked`. It goes by number, so another
+username does not get around it. It does not work on callers from outside.
 
 ## Presence
 
-A number is online when its device is connected. Being reachable by push
+An account is online when one of its devices is connected. Being reachable by push
 notification does not count. Whoever has not been mentioned is offline.
 
-    client  {"type": "watch", "numbers": ["100123", "100456"]}
-    server  {"type": "presence", "number": "100123", "online": true}
+    client  {"type": "watch", "numbers": ["100100123", "100100456"]}
+    server  {"type": "presence", "number": "100100123", "online": true, "username": "dmitri"}
 
 `watch` is the whole contact list, sent after logging in and when it changes.
 The server holds it in memory while the device is connected, for at most 1000
@@ -193,25 +234,25 @@ numbers. Somebody who is blocked always sees the other as offline.
 
 Presence is only shown to people who have each other in their lists. Anybody
 else appears offline, with no way to tell the difference. Otherwise a script
-could follow when every number on the server is awake.
+could follow when everybody on the server is awake.
 
 ## Calls
 
-A number has one call at a time.
+An account has one call at a time, on one of its devices.
 
-    caller  {"type": "call", "id": 4, "to": "100456"}
+    caller  {"type": "call", "id": 4, "to": "100100456"}
     server  {"type": "ok", "re": 4, "call": "c81f"}
 
-    callee  {"type": "incoming", "call": "c81f", "from": "482913", "name": "Front desk"}
+    callee  {"type": "incoming", "call": "c81f", "from": "100482913", "username": "mara"}
     callee  {"type": "answer", "id": 9, "call": "c81f"}
 
     caller  {"type": "call-state", "call": "c81f", "state": "ringing"}
-    both    {"type": "call-state", "call": "c81f", "state": "up", "codec": "opus", "name": "Jan"}
+    both    {"type": "call-state", "call": "c81f", "state": "up", "codec": "opus"}
     either  {"type": "hangup", "id": 5, "call": "c81f"}
     both    {"type": "call-state", "call": "c81f", "state": "ended", "reason": "hangup"}
 
 `state` is `ringing`, `up` or `ended`. `reason` is `hangup`, `declined`, `busy`,
-`no-answer`, `moved` (to another device) or `failed` (a connection was lost).
+`no-answer`, `elsewhere` (answered on another device) or `failed` (a connection was lost).
 
 `{"type": "decline", "id": 6, "call": "c81f"}` declines. Every incoming call
 also sends a notification, because a device that is connected may still be
@@ -265,10 +306,10 @@ it is never shown to others.
 
 ## Chat
 
-    sender    {"type": "message", "to": "100456", "msg": "m1", "text": "hello"}
-    receiver  {"type": "message", "from": "482913", "name": "Front desk", "msg": "m1", "text": "hello"}
-    receiver  {"type": "received", "to": "482913", "msg": "m1"}
-    sender    {"type": "received", "from": "100456", "msg": "m1"}
+    sender    {"type": "message", "to": "100100456", "msg": "m1", "text": "hello"}
+    receiver  {"type": "message", "from": "100482913", "username": "mara", "msg": "m1", "text": "hello"}
+    receiver  {"type": "received", "to": "100482913", "msg": "m1"}
+    sender    {"type": "received", "from": "100100456", "msg": "m1"}
 
 `msg` is chosen by the sender. A message is delivered when the receiving client
 says so, not when the server has passed it on. A client that sees the same
@@ -278,8 +319,8 @@ most 4000 bytes. With an `id` a `message` is answered like anything else, and
 
 If nobody is there, the server does not keep the message:
 
-    server  {"type": "waiting", "to": "100456", "msg": "m1"}
-    server  {"type": "ready", "number": "100456"}
+    server  {"type": "waiting", "to": "100100456", "msg": "m1"}
+    server  {"type": "ready", "number": "100100456"}
 
 It remembers, in memory, only that this device has something for that number. It
 sends a notification saying who wrote, without any text, and says `ready` when
@@ -291,19 +332,19 @@ messages that were passed on and not confirmed, they count as waiting too. So on
 `ready`, and after logging in, a client sends again everything that has not been
 confirmed, and not only what was answered with `waiting`.
 
-Closing the chat sends `{"type": "forget", "to": "100456"}`, and the server
+Closing the chat sends `{"type": "forget", "to": "100100456"}`, and the server
 drops even that.
 
-`{"type": "typing", "to": "100456"}` is passed on and never answered.
+`{"type": "typing", "to": "100100456"}` is passed on and never answered.
 
 Closing a chat is local. The other side is not told.
 
 ## Files
 
-    sender    {"type": "file-offer", "to": "100456", "file": "f1", "name": "report.pdf", "size": 1048576, "pub": "..."}
-    receiver  {"type": "file-offer", "from": "482913", "who": "Front desk", "file": "f1", ...}
-    receiver  {"type": "file-accept", "to": "482913", "file": "f1", "pub": "..."}
-    sender    {"type": "file-accept", "from": "100456", "file": "f1", "pub": "..."}
+    sender    {"type": "file-offer", "to": "100100456", "file": "f1", "name": "report.pdf", "size": 1048576, "pub": "..."}
+    receiver  {"type": "file-offer", "from": "100482913", "username": "mara", "file": "f1", ...}
+    receiver  {"type": "file-accept", "to": "100482913", "file": "f1", "pub": "..."}
+    sender    {"type": "file-accept", "from": "100100456", "file": "f1", "pub": "..."}
     both      {"type": "file-go", "with": "...", "file": "f1", "token": "..."}
 
 An offer travels like a message, with the file id as its `msg`: it is confirmed
@@ -316,13 +357,13 @@ passed on. Accepting while the sender is not there gives the error `away`.
 Either side can send `file-cancel` at any time, and closing the chat does so. The
 other side is told, and both are when a file fails:
 
-    {"type": "file-cancel", "from": "482913", "file": "f1", "reason": "cancelled"}
+    {"type": "file-cancel", "from": "100482913", "file": "f1", "reason": "cancelled"}
 
-`reason` is `cancelled` or `failed`.
+`reason` is `cancelled`, `failed`, or `elsewhere` when another device accepted it.
 
 After `file-go` each side opens `/file` and sends its token as the first
 message. The token works once and for one minute. What follows is binary
-messages of at most 64 KiB. The server reads one only when it has passed on the
+messages of at most 4 KiB, so that a call never has to wait long for one. The server reads one only when it has passed on the
 previous one, so a slow receiver slows the sender down and nothing piles up. It
 passes on no more than the size that was offered. When the receiver has it all it
 sends the text `done`, and the server closes both connections with `done` as the
@@ -331,7 +372,7 @@ reason. Any other end is a failure.
 Each side makes a new X25519 key pair per file, with `pub` the public half in
 unpadded base64url. The key is HKDF-SHA256 of the shared secret, with both public
 halves as the salt, the sender's first, and `websip file ` and the file id as the
-info. Every piece has 65520 bytes of the file, except the last, and is encrypted
+info. Every piece has 4080 bytes of the file, except the last, and is encrypted
 with AES-256-GCM. The nonce is 12 bytes: 1 for the last piece or else 0, seven
 zeros, and the number of the piece, big endian. A missing, swapped or cut off
 piece then does not decrypt. An empty file is one empty piece.
@@ -342,7 +383,7 @@ not claim more than that.
 
 ## The outside line
 
-Somebody with a SIP account at a provider can attach it to their number:
+Somebody with a SIP account at a provider can attach it to their account:
 
     client  {"type": "line-set", "id": 6, "account": "\"Jan\" <sip:1001@provider.example;transport=tcp>", "password": "secret"}
     server  {"type": "ok", "re": 6, "address": "sip:1001@provider.example"}
@@ -359,10 +400,10 @@ but beside it there is no need to quote anything. The server stores both with th
 account, and not as a hash, because a SIP provider needs the password itself. It is never
 sent back. `account` has the rest, for a form to change it with: `server`, `port`,
 `user`, `login`, `transport` and `incoming`. `login` (and `confirm`) returns the
-same as `line`. A number has at most one line for now.
+same as `line`. An account has at most one line for now.
 
-The line belongs to the number, so it moves along to another device. The server
-registers it while the device is connected or can be woken by a notification, as
+The line belongs to the account, so it is there on every device. The server
+registers it while one of them is connected or can be woken by a notification, as
 now. Otherwise callers would hear ringing that nobody can answer.
 
 An outside call is an ordinary call with `via` added:
@@ -370,7 +411,7 @@ An outside call is an ordinary call with `via` added:
     {"type": "call", "id": 8, "to": "+31201234567", "via": "line"}
     {"type": "incoming", "call": "d410", "from": "+31612345678", "via": "line"}
 
-`via` is never guessed. Six digits can be a local telephone number too, so the
+`via` is never guessed. Nine digits can be a telephone number too, so the
 client asks or shows which one it is going to use. The call is on the user's
 own account and at their own cost. Keypad tones are
 `{"type": "digits", "call": "d410", "digits": "1#"}`.
@@ -384,7 +425,7 @@ stops making a ringing tone of its own:
 
 How long an outgoing call rings is up to the provider. If it fails, `detail` has
 what the provider said. The number of an outside caller is whatever the telephone
-network says, so it can look like somebody's websip number. Only `via` tells them
+network says, so it can look like the number of an account. Only `via` tells them
 apart.
 
 Outside calls are encrypted as far as the server and no further, and the client
@@ -418,14 +459,15 @@ A server started with `-outside=false` has no such lines.
 
 ## What the server stores
 
-    number, email address, hash of the key, name, created, the day it was last seen
-    the id of the device it is logged in on, and its notification subscription
+    number, username, email address, created
+    for each device its id, the hash of its key, what it calls itself, the day it last
+    logged in, and its notification subscription
     the numbers it has blocked
     the outside line, if there is one
 
 Only the server can read the file it is in, and all of it goes when the account is
 deleted. The email
-address can then be used for a new number. Contacts, presence, messages, calls
+address and the username can then be used for a new account. Contacts, presence, messages, calls
 and files are not stored.
 
 ## Error codes
@@ -433,12 +475,13 @@ and files are not stored.
     login       unknown number or wrong key
     code        wrong or expired code, with the attempts left in left
     mail        the mail could not be sent
-    taken       that email address has a number of its own
-    elsewhere   the account is in use on another device
+    taken       that email address has an account of its own
+    no-username     this would be a new account, and needs a username
+    username-taken  somebody has that username
     limit       too often, try again later
     full        the server has no room for another account
     version     the client has to reload
-    number      there is no such number
+    number      there is nobody by that username or number
     busy        you are in a call already
     no-call     that call is over
     no-line     there is no outside line, or it is not registered
@@ -454,9 +497,9 @@ and files are not stored.
 - Calls and messages are not encrypted end to end yet. The server does not keep
   or log them, but it could read them, and the client must not suggest
   otherwise. They can be encrypted the way files are once the rest works.
-- `number` tells a caller that a number does not exist, because a typing error
-  deserves a clear answer. The server limits how many unknown numbers one
+- `number` tells a caller that somebody does not exist, because a typing error
+  deserves a clear answer. The server limits how many unknown people one
   account may try.
-- Getting a number back by email keeps the outside line. Whoever can read
+- Logging in on another device by email keeps the outside line. Whoever can read
   somebody's mail can therefore also call at their cost. Losing the line with
   every lost device would be worse for everybody else.

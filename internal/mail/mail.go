@@ -49,14 +49,14 @@ func (s *Sender) SendCode(to, code string) error {
 Enter it in websip to confirm your email address. It works for 15 minutes.
 
 If you did not ask for this you can ignore it. Do not give the code to
-anybody: whoever has it can use your number.
+anybody: whoever has it can use your username.
 `)
 }
 
-// SendChanged tells an address that a number does not belong to it any more.
-func (s *Sender) SendChanged(to, number string) error {
-	return s.send(to, "Your websip email address was changed", "The websip number "+number+` has another email address now.
-This one can no longer be used to get the number back.
+// SendChanged tells an address that an account does not belong to it any more.
+func (s *Sender) SendChanged(to, username string) error {
+	return s.send(to, "Your websip email address was changed", "The websip account "+username+` has another email address now.
+This one can no longer be used to log in to it.
 
 If you did this, you are done. If you did not, somebody has used websip on
 your device. Change the address back there, under Settings.

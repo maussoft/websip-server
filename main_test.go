@@ -201,7 +201,7 @@ func newServer(t *testing.T, ringer *push.Ringer) string {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	assets := fstest.MapFS{"index.html": {Data: []byte("<!doctype html>")}}
 	srv := httptest.NewServer(routes(serverDeps{
-		hub:      core.NewHub(core.Config{Accounts: core.NewAccounts(0, nil), Log: quiet}),
+		hub:      core.NewHub(core.Config{Accounts: core.NewAccounts("100", 0, nil), Log: quiet}),
 		upgrader: &ws.Upgrader{MaxMessageSize: maxControl, ReadTimeout: 10 * time.Second, WriteTimeout: 5 * time.Second},
 		webFS:    assets,
 		ringer:   ringer,

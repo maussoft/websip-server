@@ -24,8 +24,10 @@ func saveCore(accounts *core.Accounts, ringer *push.Ringer) (json.RawMessage, er
 	c := coreState{Accounts: accounts.Snapshot(), Subscriptions: map[string][]push.Subscription{}}
 	if ringer != nil {
 		for _, a := range c.Accounts {
-			if subs := ringer.Store().List(a.Device); len(subs) > 0 {
-				c.Subscriptions[a.Device] = subs
+			for _, d := range a.Devices {
+				if subs := ringer.Store().List(d.ID); len(subs) > 0 {
+					c.Subscriptions[d.ID] = subs
+				}
 			}
 		}
 	}
@@ -82,8 +84,8 @@ func (l logMailer) SendCode(_, code string) error {
 	return nil
 }
 
-func (l logMailer) SendChanged(_, number string) error {
-	l.log.Warn("no mail is sent, so the old address is not told of the new one", "number", number)
+func (l logMailer) SendChanged(_, username string) error {
+	l.log.Warn("no mail is sent, so the old address is not told of the new one", "username", username)
 	return nil
 }
 

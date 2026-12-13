@@ -3,9 +3,10 @@
 // side can tell whether the server handed over the right keys, so the page must
 // not claim more than that. See PROTOCOL.md.
 
-// PIECE is what fits in a message of 64 KiB with the seal behind it.
-export const PIECE = 65536 - 16;
-const AHEAD = 1 << 20; // what may be waiting on the socket
+// PIECE is what fits in a message of 4 KiB with the seal behind it. It is small,
+// because a call has to wait for a piece that is on its way.
+export const PIECE = 4096 - 16;
+const AHEAD = 1 << 18; // what may be waiting on the socket
 const FOLD = 16 << 20; // how much is held before the browser may put it on disk
 
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
@@ -62,14 +63,21 @@ function join(url, token, Socket) {
 }
 
 // Sending and receiving both return a promise, of the Blob for the receiver and
-// of nothing for the sender, and stop().
-export function sendFile({ url, token, blob, keys, theirs, file, progress, Socket = globalThis.WebSocket }) {
+// of nothing for the sender, and stop(). rate is in bits per second, with 0 for
+// no limit. The server keeps to it as well, but what it does not take yet would
+// still fill the line of the sender.
+export function sendFile({ url, token, blob, keys, theirs, file, progress, rate = 0, Socket = globalThis.WebSocket }) {
   const { socket, opened, finished } = join(url, token, Socket);
   const work = async () => {
     const key = await fileKey(keys, theirs, true, file);
     await opened;
     const n = pieces(blob.size);
+    const began = performance.now();
     for (let i = 0; i < n; i++) {
+      // Counted from the beginning, because the timers of a page that is not
+      // being looked at are late.
+      const early = rate ? began + i * (PIECE + 16) * 8000 / rate - performance.now() : 0;
+      if (early > 0) await pause(early);
       while (socket.bufferedAmount > AHEAD) {
         progress(i * PIECE - socket.bufferedAmount);
         await pause(20);

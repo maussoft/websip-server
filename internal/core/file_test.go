@@ -153,7 +153,7 @@ func TestAnOfferWaitsLikeAMessage(t *testing.T) {
 	p.back(p.bob)
 	p.alice.expect(map[string]any{"type": "ready", "number": p.bob.number})
 	p.alice.ok(offer(p.bob.number, "f1", 5))
-	p.bob.expect(map[string]any{"type": "file-offer", "who": "Alice"})
+	p.bob.expect(map[string]any{"type": "file-offer", "from": p.alice.number})
 	p.bob.hint(received(p.alice.number, "f1"))
 	p.alice.expect(map[string]any{"type": "received", "msg": "f1"})
 
@@ -193,5 +193,5 @@ func TestOffersThatAreRefused(t *testing.T) {
 		p.alice.refused("invalid", m)
 	}
 	p.alice.refused("too-large", offer(p.bob.number, "f1", 1<<20+1))
-	p.alice.refused("number", offer("999999", "f1", 5))
+	p.alice.refused("number", offer("100999999", "f1", 5))
 }

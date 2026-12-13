@@ -17,45 +17,18 @@ func TestTheSameAddressGivesTheSameNumberWithANewKey(t *testing.T) {
 		t.Fatalf("given %v", first)
 	}
 	number, key := first["number"].(string), first["key"].(string)
-	c.ok(map[string]any{"type": "name", "name": "Front desk"})
-	c.ok(map[string]any{"type": "block", "number": "100789"})
+	c.ok(map[string]any{"type": "block", "number": "100100789"})
 
 	again := b.connect()
 	got := again.ok(b.coded(again, mara, laptop))
 	blocked, _ := got["blocked"].([]any)
-	if got["new"] != false || got["number"] != number || got["name"] != "Front desk" || len(blocked) != 1 {
+	if got["new"] != false || got["number"] != number || len(blocked) != 1 {
 		t.Errorf("came back to %v", got)
 	}
 	c.ended()
 	b.connect().refused("login", login(number, key, laptop))
 	if back := b.connect().ok(login(number, got["key"].(string), laptop)); back["email"] != mara {
 		t.Errorf("logged in to %v", back)
-	}
-}
-
-func TestANumberIsOnlyTakenFromAnotherDeviceWhenAsked(t *testing.T) {
-	p := newParty(t)
-	p.talking()
-	address := p.bob.device + "@example.com"
-	const tablet = "cccccccccccccccc"
-	c := p.connect()
-	m := p.coded(c, address, tablet)
-	if got := c.ask(m); got["code"] != "elsewhere" || got["number"] != p.bob.number {
-		t.Fatalf("told %v", got)
-	}
-	p.bob.quiet() // nothing has changed for them
-
-	m["move"] = true
-	if got := c.ok(m); got["number"] != p.bob.number || got["call"] != nil {
-		t.Errorf("moved to %v", got)
-	}
-	p.alice.state("ended", "moved")
-	p.bob.state("ended", "moved")
-	p.bob.expect(map[string]any{"type": "moved"})
-	p.bob.ended()
-	p.connect().refused("login", login(p.bob.number, p.bob.key, p.bob.device))
-	if len(p.n.forgot) != 1 || p.n.forgot[0] != p.bob.device {
-		t.Errorf("stopped notifying %v", p.n.forgot)
 	}
 }
 
@@ -148,11 +121,12 @@ func TestADeletedAccountLeavesItsAddressFree(t *testing.T) {
 	}
 }
 
-func TestANumberCanHaveAnotherAddress(t *testing.T) {
+func TestAnAccountCanHaveAnotherAddress(t *testing.T) {
 	const next = "mara@new.example.com"
 	b := newBench(t, nil)
 	c, other := b.connect(), b.connect()
-	number := c.ok(b.coded(c, mara, laptop))["number"]
+	first := c.ok(b.coded(c, mara, laptop))
+	number := first["number"]
 	other.ok(b.coded(other, "jan@example.com", mobile))
 
 	// The device is the one that is logged in, whatever a client says.
@@ -170,13 +144,13 @@ func TestANumberCanHaveAnotherAddress(t *testing.T) {
 		t.Errorf("told %v", got)
 	}
 	c.refused("code", m)
-	c.ok(map[string]any{"type": "name", "name": "still here"})
+	c.ok(still())
 
 	told := func() string { b.post.mu.Lock(); defer b.post.mu.Unlock(); return b.post.told[mara] }
 	for i := 0; told() == "" && i < 100; i++ {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if told() != number {
+	if told() != first["username"] {
 		t.Errorf("the old address was told of %q", told())
 	}
 
@@ -186,7 +160,9 @@ func TestANumberCanHaveAnotherAddress(t *testing.T) {
 		t.Errorf("came back to %v", got)
 	}
 	c = b.connect()
-	if got := c.ok(b.coded(c, mara, "cccccccccccccccc")); got["new"] != true {
+	m = b.coded(c, mara, "cccccccccccccccc")
+	m["username"] = "mara2"
+	if got := c.ok(m); got["new"] != true {
 		t.Errorf("the old address gave %v", got)
 	}
 }

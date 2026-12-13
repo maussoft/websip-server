@@ -151,7 +151,7 @@ func (p *postbox) fail(err error) { p.mu.Lock(); defer p.mu.Unlock(); p.err = er
 func newBench(t *testing.T, tune func(*Config)) *bench {
 	b := &bench{t: t, post: &postbox{last: map[string]string{}, told: map[string]string{}}}
 	cfg := Config{
-		Accounts: NewAccounts(0, func() error {
+		Accounts: NewAccounts("100", 0, func() error {
 			if b.broken.Load() {
 				return errors.New("disk full at /var/lib/secret")
 			}
@@ -198,14 +198,22 @@ func (b *bench) coded(c *client, email, device string) map[string]any {
 }
 
 func confirm(email, code, device string) map[string]any {
-	return map[string]any{"type": "confirm", "email": email, "code": code, "device": device}
+	return map[string]any{"type": "confirm", "email": email, "code": code, "device": device, "username": username(email)}
 }
+
+// username is the one that somebody with an email address chooses here.
+func username(email string) string {
+	return "u-" + hashKey(strings.ToLower(strings.TrimSpace(email)))[:12]
+}
+
+// still is a request that is always in order, to see that a client is heard.
+func still() map[string]any { return map[string]any{"type": "unblock", "number": "100999999"} }
 
 func login(number, key, device string) map[string]any {
 	return map[string]any{"type": "login", "number": number, "key": key, "device": device}
 }
 
-func TestANewcomerIsGivenANumberAndCanComeBack(t *testing.T) {
+func TestANewcomerIsGivenAnAccountAndCanComeBack(t *testing.T) {
 	b := newBench(t, nil)
 	c, number, key := b.newcomer(laptop)
 	if !validNumber(number) || len(key) < 24 {
@@ -214,8 +222,7 @@ func TestANewcomerIsGivenANumberAndCanComeBack(t *testing.T) {
 	if !b.Online(number) {
 		t.Error("creating an account did not log in")
 	}
-	c.ok(map[string]any{"type": "name", "name": " Front desk "})
-	c.ok(map[string]any{"type": "block", "number": "100789"})
+	c.ok(map[string]any{"type": "block", "number": "100100789"})
 	c.Close("")
 	for i := 0; b.Online(number); i++ {
 		if i > 500 {
@@ -226,7 +233,7 @@ func TestANewcomerIsGivenANumberAndCanComeBack(t *testing.T) {
 
 	got := b.connect().ok(login(number, key, laptop))
 	blocked, _ := got["blocked"].([]any)
-	if got["name"] != "Front desk" || len(blocked) != 1 || blocked[0] != "100789" {
+	if len(blocked) != 1 || blocked[0].(map[string]any)["number"] != "100100789" {
 		t.Errorf("came back to %v", got)
 	}
 }
@@ -243,9 +250,9 @@ func TestTheKeyIsNotKept(t *testing.T) {
 func TestAWrongKeyAndAnUnknownNumberGetTheSameAnswer(t *testing.T) {
 	b := newBench(t, nil)
 	_, number, _ := b.newcomer(laptop)
-	unknown := "100000"
+	unknown := "100000000"
 	if number == unknown {
-		unknown = "100001"
+		unknown = "100000001"
 	}
 	c := b.connect()
 	wrong := c.ask(login(number, "guess", laptop))
@@ -278,8 +285,8 @@ func TestWrongKeysAreLimitedPerAddressAndNotPerNumber(t *testing.T) {
 func TestNothingIsPossibleBeforeLoggingInAndNoSecondLoginAfter(t *testing.T) {
 	b := newBench(t, nil)
 	c := b.connect()
-	for _, typ := range []string{"name", "block", "delete", "nonsense", ""} {
-		c.refused("invalid", map[string]any{"type": typ, "number": "100789"})
+	for _, typ := range []string{"device-remove", "block", "delete", "nonsense", ""} {
+		c.refused("invalid", map[string]any{"type": typ, "number": "100100789"})
 	}
 	c.refused("invalid", map[string]any{"type": "email", "email": "a@example.com", "device": "short"})
 	again := b.coded(c, "a@example.com", laptop)
@@ -302,7 +309,7 @@ func TestAConnectionThatNeverLogsInIsClosed(t *testing.T) {
 	b.connect().ended()
 	time.Sleep(100 * time.Millisecond)
 	waiting.ok(code) // somebody looking for their mail is given the time
-	in.ok(map[string]any{"type": "name", "name": "still here"})
+	in.ok(still())
 }
 
 func TestTheSameDeviceComingBackReplacesItself(t *testing.T) {
@@ -320,33 +327,10 @@ func TestTheSameDeviceComingBackReplacesItself(t *testing.T) {
 	if !b.Online(number) {
 		t.Error("the old connection took the new one with it")
 	}
-	c.ok(map[string]any{"type": "name", "name": "x"})
+	c.ok(still())
 }
 
-func TestAnAccountOnlyMovesWhenAsked(t *testing.T) {
-	b := newBench(t, nil)
-	old, number, key := b.newcomer(laptop)
-	c := b.connect()
-	c.refused("elsewhere", login(number, key, mobile))
-	old.ok(map[string]any{"type": "name", "name": "undisturbed"})
-
-	move := login(number, key, mobile)
-	move["move"] = true
-	if got := c.ok(move); got["name"] != "undisturbed" {
-		t.Errorf("moved to %v", got)
-	}
-	if got := old.next(); got["type"] != "moved" {
-		t.Errorf("the old device was told %v", got)
-	}
-	old.ended()
-
-	// Coming back by itself does not take the account back, also not once
-	// nobody is connected.
-	c.Close("")
-	b.connect().refused("elsewhere", login(number, key, laptop))
-}
-
-func TestWhereAnAccountIsSurvivesARestart(t *testing.T) {
+func TestDevicesSurviveARestart(t *testing.T) {
 	b := newBench(t, nil)
 	_, number, key := b.newcomer(laptop)
 	raw, _ := json.Marshal(b.accounts.Snapshot())
@@ -359,7 +343,7 @@ func TestWhereAnAccountIsSurvivesARestart(t *testing.T) {
 	if err := next.accounts.Restore(saved); err != nil {
 		t.Fatal(err)
 	}
-	next.connect().refused("elsewhere", login(number, key, mobile))
+	next.connect().refused("login", login(number, key, mobile))
 	next.connect().ok(login(number, key, laptop))
 }
 
@@ -381,18 +365,18 @@ func TestBlocking(t *testing.T) {
 	block := func(typ, other string) map[string]any {
 		return map[string]any{"type": typ, "number": other}
 	}
-	c.ok(block("block", "100789"))
-	c.ok(block("block", "100789"))
+	c.ok(block("block", "100100789"))
+	c.ok(block("block", "100100789"))
 	if a, _ := b.accounts.Get(number); len(a.Blocked) != 1 {
 		t.Errorf("the list is %v", a.Blocked)
 	}
-	if !b.accounts.HasBlocked(number, "100789") || b.accounts.HasBlocked("100789", number) {
+	if !b.accounts.HasBlocked(number, "100100789") || b.accounts.HasBlocked("100100789", number) {
 		t.Error("blocked the wrong way round")
 	}
 	c.refused("invalid", block("block", number))
 	c.refused("invalid", block("block", "+31201234567"))
-	c.ok(block("unblock", "100789"))
-	if b.accounts.HasBlocked(number, "100789") {
+	c.ok(block("unblock", "100100789"))
+	if b.accounts.HasBlocked(number, "100100789") {
 		t.Error("still blocked")
 	}
 }
@@ -401,16 +385,12 @@ func TestBlocking(t *testing.T) {
 func TestAChangeThatCannotBeSavedIsUndone(t *testing.T) {
 	b := newBench(t, nil)
 	c, number, key := b.newcomer(laptop)
-	c.ok(map[string]any{"type": "name", "name": "before"})
 	b.broken.Store(true)
 
-	c.refused("failed", map[string]any{"type": "name", "name": "after"})
-	c.refused("failed", map[string]any{"type": "block", "number": "100789"})
+	c.refused("failed", map[string]any{"type": "block", "number": "100100789"})
 	c.refused("failed", map[string]any{"type": "delete", "key": key})
 	other := b.connect()
-	move := login(number, key, mobile)
-	move["move"] = true
-	other.refused("failed", move)
+	other.refused("failed", b.coded(other, laptop+"@example.com", mobile))
 	newcomer := b.coded(other, "new@example.com", mobile)
 	got := other.ask(newcomer)
 	if got["code"] != "failed" || strings.Contains(got["text"].(string), "secret") {
@@ -418,16 +398,16 @@ func TestAChangeThatCannotBeSavedIsUndone(t *testing.T) {
 	}
 
 	a, ok := b.accounts.Get(number)
-	if !ok || a.Name != "before" || a.Device != laptop || len(a.Blocked) != 0 || b.accounts.Count() != 1 {
+	if !ok || len(a.Devices) != 1 || a.Devices[0].ID != laptop || len(a.Blocked) != 0 || b.accounts.Count() != 1 {
 		t.Errorf("left with %+v", a)
 	}
 	b.broken.Store(false)
-	c.ok(map[string]any{"type": "name", "name": "after"})
+	c.ok(map[string]any{"type": "block", "number": "100100789"})
 	other.ok(newcomer) // the code was not used up by it
 }
 
 func TestCreatingIsLimited(t *testing.T) {
-	b := newBench(t, func(c *Config) { c.CreatePerMinute = 2; c.Accounts = NewAccounts(3, nil) })
+	b := newBench(t, func(c *Config) { c.CreatePerMinute = 2; c.Accounts = NewAccounts("100", 3, nil) })
 	join := func(from, who string) (*client, map[string]any) {
 		c := b.connectFrom(from)
 		return c, b.coded(c, who+"@example.com", laptop)
@@ -448,61 +428,67 @@ func TestCreatingIsLimited(t *testing.T) {
 	c.refused("full", m)
 }
 
-func TestNames(t *testing.T) {
-	for name, ok := range map[string]bool{
-		"": true, "Zoë 🙂": true, strings.Repeat("é", 64): true,
-		strings.Repeat("é", 65): false, "two\nlines": false, "turned‮round": false,
-	} {
-		if _, got := cleanName(name); got != ok {
-			t.Errorf("%q allowed: %v", name, got)
-		}
-	}
-}
-
 func TestADoubtfulStateIsRefused(t *testing.T) {
-	good := Account{Number: "100123", Email: "a@example.com", KeyHash: hashKey("x"), Device: laptop}
-	bad := func(change func(*Account)) []Account { a := good; change(&a); return []Account{a} }
+	good := Account{Number: "100482913", Username: "mara", Email: "a@example.com", Devices: []Device{{ID: laptop, KeyHash: hashKey("x")}}}
+	bad := func(change func(*Account)) []Account { a := good.copy(); change(&a); return []Account{a} }
 	for name, list := range map[string][]Account{
 		"twice":     {good, good},
-		"one email": {good, func() Account { a := good; a.Number = "100124"; return a }()},
+		"one email": {good, func() Account { a := good; a.Number, a.Username = "100482914", "jan"; return a }()},
+		"one name":  {good, func() Account { a := good; a.Number, a.Email = "100482914", "b@example.com"; return a }()},
 		"no email":  bad(func(a *Account) { a.Email = "" }),
 		"number":    bad(func(a *Account) { a.Number = "12" }),
-		"no hash":   bad(func(a *Account) { a.KeyHash = "" }),
-		"half hash": bad(func(a *Account) { a.KeyHash = a.KeyHash[:32] }),
+		"no hash":   bad(func(a *Account) { a.Devices[0].KeyHash = "" }),
+		"half hash": bad(func(a *Account) { a.Devices[0].KeyHash = a.Devices[0].KeyHash[:32] }),
 	} {
-		if err := NewAccounts(0, nil).Restore(list); err == nil {
+		if err := NewAccounts("100", 0, nil).Restore(list); err == nil {
 			t.Errorf("%s: it was accepted", name)
 		}
 	}
-	if err := NewAccounts(0, nil).Restore([]Account{good}); err != nil {
+	for name, change := range map[string]func(*Account){
+		"capitals": func(a *Account) { a.Username = "Mara" },
+		"device":   func(a *Account) { a.Devices[0].ID = "x" },
+		"devices":  func(a *Account) { a.Devices = append(a.Devices, a.Devices[0]) },
+	} {
+		if err := NewAccounts("100", 0, nil).Restore(bad(change)); err == nil {
+			t.Errorf("%s: it was accepted", name)
+		}
+	}
+	if err := NewAccounts("100", 0, nil).Restore([]Account{good}); err != nil {
 		t.Error(err)
 	}
 }
 
-// Many devices wanting one account at once: one gets it, and the account and
-// the connection agree on which.
-func TestManyMovesAtOnceEndInOnePlace(t *testing.T) {
-	b := newBench(t, nil)
-	_, number, key := b.newcomer(laptop)
+// More devices than there is room for, all at once: those that are connected in
+// the end are those that the account is logged in on.
+func TestManyDevicesAtOnceEndUpConsistent(t *testing.T) {
+	b := newBench(t, func(c *Config) { c.CodesPerHour = 100 })
+	var name string
 	var wg sync.WaitGroup
-	devices := sync.Map{}
 	for i := 0; i < 16; i++ {
 		device := strings.Repeat(string("0123456789abcdef"[i]), 20)
 		c := b.connect()
+		m := b.coded(c, "a@example.com", device)
+		name = m["username"].(string)
+		m["id"] = 99
+		raw, _ := json.Marshal(m)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			m, _ := json.Marshal(map[string]any{"type": "login", "id": 1, "number": number,
-				"key": key, "device": device, "move": true})
-			c.in <- m
+			c.in <- raw
 			<-c.out
-			devices.Store(device, c)
 		}()
 	}
 	wg.Wait()
-	a, _ := b.accounts.Get(number)
-	winner, ok := devices.Load(a.Device)
-	if !ok || b.session(number) == nil || b.session(number).conn != Conn(winner.(*client)) {
-		t.Errorf("the account is on %s and the connection is another's", a.Device)
+	a, _ := b.accounts.Lookup(name)
+	number := a.Number
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(a.Devices) != maxDevices || len(b.sessions[number]) != maxDevices {
+		t.Fatalf("%d devices and %d connections", len(a.Devices), len(b.sessions[number]))
+	}
+	for _, d := range a.Devices {
+		if b.sessions[number][d.ID] == nil {
+			t.Errorf("%s is logged in and not connected", d.ID)
+		}
 	}
 }
