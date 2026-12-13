@@ -260,7 +260,7 @@ func (h *Hub) startOutside(s *session, m *request) {
 		s.answer(m.ID, nil, errReplaced)
 	case t == nil || t.line == nil || t.state != LineRegistered && t.state != LineOutbound:
 		s.answer(m.ID, nil, errNoLine)
-	case h.calls[s.number] != nil:
+	case h.occupied(s.number):
 		s.answer(m.ID, nil, errBusy)
 	default:
 		// No timer. How long it rings is up to the provider, which gives up on
@@ -342,7 +342,7 @@ func (t *trunk) ring(c *call) bool {
 		c.out.Hangup("failed")
 		return false
 	}
-	if h.calls[t.number] != nil {
+	if h.occupied(t.number) {
 		c.out.Hangup("busy")
 		return false
 	}
@@ -403,7 +403,7 @@ func (t *trunk) LineAudio(out Outside, frame []byte) {
 	}
 	t.hub.mu.Unlock()
 	if to != nil {
-		to.sendAudio(frame)
+		to.sendAudio(0, frame)
 	}
 }
 

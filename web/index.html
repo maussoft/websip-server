@@ -38,6 +38,8 @@
   <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
   <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 4v12M6 11l6 6 6-6M5 21h14"/></symbol>
   <symbol id="i-keys" viewBox="0 0 24 24"><path d="M5 5h.01M12 5h.01M19 5h.01M5 12h.01M12 12h.01M19 12h.01M5 19h.01M12 19h.01M19 19h.01" stroke-width="3.5"/></symbol>
+  <symbol id="i-group" viewBox="0 0 24 24"><circle cx="8.5" cy="7.5" r="3.5"/><path d="M2 20a6.5 6.5 0 0 1 10.5-5.1M15.5 4.2a3.5 3.5 0 0 1 0 6.6M18 14.5v6M15 17.5h6"/></symbol>
+  <symbol id="i-tick" viewBox="0 0 24 24"><path d="M5 12l5 5L19 7"/></symbol>
   <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M17 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6.3"/></symbol>
   <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
 </svg>
@@ -121,17 +123,12 @@
       </div>
     </header>
     <div class="find">
-      <label class="search"><svg><use href="#i-search"/></svg><input id="search" placeholder="Search contacts" aria-label="Search contacts"></label>
-      <button class="icon wide-only" id="add-toggle" aria-label="Add a contact" title="Add a contact" aria-expanded="false"><svg><use href="#i-plus"/></svg></button>
+      <div class="search"><label for="search"><svg><use href="#i-search"/></svg></label><input id="search" placeholder="Search or add" aria-label="Search contacts, or type a username to add somebody" maxlength="64" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go"><button class="plain" id="search-clear" aria-label="Clear" title="Clear" hidden><svg><use href="#i-cross"/></svg></button></div>
+      <button class="icon" id="group-new" aria-label="New group" title="New group"><svg><use href="#i-group"/></svg></button>
     </div>
-    <form class="quick-add wide-only" id="quick-add" hidden>
-      <input id="quick-number" aria-label="Username" placeholder="Username" maxlength="40" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
-      <button>Add</button>
-      <button type="button" id="quick-out" title="Call this number over your outside line" hidden>Outside line</button>
-    </form>
+    <p class="problem" id="find-problem" role="alert" hidden></p>
     <div class="banner" id="push-banner" hidden><span id="push-text"></span><button class="link" id="push-on">Turn on</button></div>
     <nav id="people" aria-label="Contacts"></nav>
-    <button class="float phone-only" id="add-open"><svg><use href="#i-plus"/></svg>Add a contact</button>
   </aside>
 
   <section class="chat" id="chat" aria-label="Chat" hidden>
@@ -142,7 +139,9 @@
       <div class="menu-box" id="chat-menu-box">
         <button class="icon round" id="chat-more" aria-label="More" title="More" aria-haspopup="menu" aria-expanded="false"><svg><use href="#i-more"/></svg></button>
         <div class="menu" id="chat-menu" role="menu" aria-label="This chat" hidden>
-          <button role="menuitem" id="chat-close"><svg><use href="#i-bin"/></svg>Close chat</button>
+          <button role="menuitem" id="chat-group"><svg><use href="#i-group"/></svg><span id="chat-group-text"></span></button>
+          <button role="menuitem" id="chat-save"><svg><use href="#i-save"/></svg>Save chat</button>
+          <button role="menuitem" id="chat-close"><svg><use href="#i-bin"/></svg><span id="chat-close-text">Close chat</span></button>
           <button role="menuitem" class="red" id="chat-block"><svg><use href="#i-block"/></svg><span id="chat-block-text"></span></button>
         </div>
       </div>
@@ -156,10 +155,8 @@
       <button class="pill bad" id="call-decline">Decline</button>
       <button class="pill good" id="call-answer">Answer</button>
       <button class="icon end" id="call-end" aria-label="End call" title="End call"><svg><use href="#i-call"/></svg></button>
-      <div class="in-call" id="call-people" role="list" aria-label="In the call">
-        <span class="tag" id="call-me" role="listitem"><svg class="quiet" viewBox="0 0 24 24"><path d="M5 12v.01M12 12v.01M19 12v.01"/></svg><svg class="talking" viewBox="0 0 24 24"><path d="M5 8v8"/><path d="M12 4v16"/><path d="M19 8v8"/></svg><svg class="muted"><use href="#i-mic-off"/></svg><span>You</span></span>
-        <span class="tag" id="call-them" role="listitem"><svg class="quiet" viewBox="0 0 24 24"><path d="M5 12v.01M12 12v.01M19 12v.01"/></svg><svg class="talking" viewBox="0 0 24 24"><path d="M5 8v8"/><path d="M12 4v16"/><path d="M19 8v8"/></svg><svg class="muted"><use href="#i-mic-off"/></svg><span id="call-them-name"></span></span>
-      </div>
+      <div class="in-call" id="call-people" role="list" aria-label="In the call"></div>
+      <div class="call-note" id="call-note" hidden></div>
     </div>
     <div class="banner" id="stranger" hidden><span>Not in your contacts.</span><button class="link" id="stranger-add">Add</button><button class="link red" id="stranger-block">Block</button></div>
     <div class="log" id="log" role="log" tabindex="0"></div>
@@ -178,7 +175,7 @@
     <div id="side-calls"></div>
   </aside>
 
-  <section class="nobody" id="nobody"><p>Choose somebody to talk to, or add them by their username.</p></section>
+  <section class="nobody" id="nobody"><p>Choose somebody to talk to, or add somebody: type their username in the search.</p></section>
 
   <section class="settings" id="settings" aria-label="Settings" hidden>
     <header class="wide-only"><h1>Settings</h1><button class="icon plain" id="settings-close" aria-label="Close settings"><svg><use href="#i-cross"/></svg></button></header>
@@ -212,7 +209,7 @@
       <div class="card list" id="devices"></div>
       <p class="small">Calls ring on all of these, and messages are shown on those that are online. Contacts stay on the device you added them on. Log in on another device with the same email address.</p>
       <div class="card list"><button class="row red" id="set-delete"><span class="grow">Delete account</span><svg class="next"><use href="#i-next"/></svg></button></div>
-      <p class="small">Messages and calls are not kept: closing a chat, or this window, removes them from your device. Calls and messages are encrypted between you and the server, and not from one person to the other. You cannot call emergency numbers with websip.</p>
+      <p class="small">Messages and calls are not kept: closing a chat, or this window, removes them from your device. The others in it have theirs until they close it too. Calls and messages are encrypted between you and the server, and not from one person to the other. You cannot call emergency numbers with websip.</p>
     </div>
 
     <div class="page phone-only" id="blocked-page">
@@ -271,20 +268,6 @@
     </div>
   </section>
 
-  <form class="add" id="add" aria-label="Add a contact" hidden>
-    <button type="button" class="icon plain" id="add-close" aria-label="Close"><svg><use href="#i-cross"/></svg></button>
-    <h1 class="title" id="add-title">Add a contact</h1>
-    <div class="choice" id="add-kind" role="radiogroup" aria-label="Who to add or call" hidden>
-      <button type="button" role="radio" id="add-websip">websip</button><button type="button" role="radio" id="add-outside">Outside line</button>
-    </div>
-    <p id="add-text"></p>
-    <div class="field" id="add-field"><label for="add-username">Username</label><input id="add-username" class="mono" maxlength="40" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
-    <p class="problem" id="add-problem" role="alert" hidden></p>
-    <div class="dialled number" id="add-dialled" role="status" hidden></div>
-    <div class="keys" id="add-keys"></div>
-    <button class="big primary" id="add-save" disabled>Add contact</button>
-  </form>
-
   <nav class="tabs phone-only" aria-label="Screens">
     <button id="tab-contacts"><svg><use href="#i-people"/></svg>Contacts</button>
     <button id="tab-settings"><svg><use href="#i-gear"/></svg>Settings</button>
@@ -297,6 +280,24 @@
     <p id="dialog-text"></p>
     <div id="dialog-body"></div>
     <div class="pair" id="dialog-buttons"></div>
+  </form>
+</dialog>
+<template id="tag"><span class="tag" role="listitem"><svg class="quiet" viewBox="0 0 24 24"><path d="M5 12v.01M12 12v.01M19 12v.01"/></svg><svg class="talking" viewBox="0 0 24 24"><path d="M5 8v8"/><path d="M12 4v16"/><path d="M19 8v8"/></svg><svg class="muted"><use href="#i-mic-off"/></svg><span></span></span></template>
+<dialog id="group-dialog" aria-labelledby="group-title">
+  <form id="group-form" novalidate>
+    <header><div class="grow"><h2 id="group-title"></h2><small id="group-count" role="status"></small></div><button type="button" class="icon plain" id="group-cancel" aria-label="Cancel" title="Cancel"><svg><use href="#i-cross"/></svg></button></header>
+    <div class="top">
+      <div class="chips" id="group-chips"></div>
+      <div class="search"><label for="group-search"><svg><use href="#i-search"/></svg></label><input id="group-search" placeholder="Search or add" aria-label="Search contacts, or type a username to add somebody" maxlength="64" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
+      <p class="full" id="group-full" role="status" hidden>This group is full: it can have 8 people, you included. Take somebody out to add another.</p>
+      <p class="problem" id="group-problem" role="alert" hidden></p>
+    </div>
+    <div class="from" id="group-people"></div>
+    <footer>
+      <div class="field"><label for="group-name">Name <span class="dim">(optional)</span></label><input id="group-name" maxlength="40" autocomplete="off"></div>
+      <p>Everybody in a group sees the usernames of all the others, also of people they do not know.</p>
+      <button class="big primary" id="group-save"></button>
+    </footer>
   </form>
 </dialog>
 <dialog id="email-dialog" aria-labelledby="email-title">

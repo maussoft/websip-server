@@ -2,8 +2,10 @@
 
 import { Connection } from './connection.js';
 import {
-  Model, validNumber, validUsername, typedUsername, clock, links, isOutside, outsideId, outsideNumber, validOutside,
+  validNumber, validUsername, typedUsername, clock, links, isOutside, outsideId, outsideNumber, validOutside, size,
 } from './model.js';
+import { GroupModel, isGroup, and } from './groups.js';
+import { MOST, LONGEST } from './lists.js';
 import * as courier from './files.js';
 import { CallAudio, canCall } from './audio.js';
 import { Ringer } from './ring.js';
@@ -66,7 +68,7 @@ const connection = new Connection(
 const audio = new CallAudio((buffer, ceiling) => connection.audio(buffer, ceiling));
 const ringer = new Ringer();
 
-const model = new Model({
+const model = new GroupModel({
   storage: localStorage,
   net: connection,
   courier: {
@@ -84,6 +86,8 @@ const model = new Model({
         audio.stop();
         return;
       }
+      hearGroup();
+      if (event === 'people') return;
       audio.codec = model.call.codec || 'opus';
       // The telephone network may take silence for a call that was lost, and
       // keypad tones travel in the place of audio.
@@ -314,7 +318,7 @@ for (const b of document.querySelectorAll('[data-share]')) {
 
 const wide = matchMedia('(min-width: 760px)'); // as in style.css
 
-let view = 'contacts'; // or chat, add, settings, line and blocked
+let view = 'contacts'; // or chat, settings, line and blocked
 let closed = null; // the number whose chat was closed and is still on screen
 let drawn = ''; // what the log shows now
 
@@ -323,7 +327,7 @@ const looking = (number) => screen === 'main' && view === 'chat' && model.viewin
   document.visibilityState === 'visible' && document.hasFocus();
 
 // alert is the model asking for attention. It returns whether it has it already.
-function alert(number, kind) {
+function alert(number, kind, from) {
   if (kind === 'call') {
     $('email-dialog').close();
     // The call is only shown in their chat, so that is where to be. What was being
@@ -337,10 +341,11 @@ function alert(number, kind) {
   }
   if (looking(number)) return true;
   const title = kind === 'missed' ? 'Missed call' : 'New message';
+  const body = isGroup(number) ? model.name(from) + ' in a group' : model.name(number);
   if (!document.hasFocus()) {
     // The desktop app puts up a notification of its own, and then says so.
-    const told = !dispatchEvent(new CustomEvent('websip-notice', { cancelable: true, detail: { title, body: model.name(number) } }));
-    if (!told) push.show(title, model.name(number), 'message-' + number).catch(() => {});
+    const told = !dispatchEvent(new CustomEvent('websip-notice', { cancelable: true, detail: { title, body } }));
+    if (!told) push.show(title, body, 'message-' + number).catch(() => {});
   }
   return false;
 }
@@ -376,16 +381,18 @@ function paint() {
     sounds();
     return;
   }
+  if (view === 'chat' && isGroup(model.viewing) && !model.chats.has(model.viewing)) { // left on another device
+    model.viewing = null;
+    view = 'contacts';
+  }
   $('main').dataset.view = view;
   $('chat').hidden = view !== 'chat';
   // In a window the settings are one page, and on a phone three.
   const settings = inSettings();
   $('settings').hidden = !settings;
   $('open-settings').setAttribute('aria-pressed', String(settings));
-  $('add').hidden = view !== 'add';
   $('nobody').hidden = view !== 'contacts';
   $('tab-contacts').setAttribute('aria-current', view === 'contacts' ? 'page' : 'false');
-  $('quick-out').hidden = !model.canDialOut();
   $('tab-settings').setAttribute('aria-current', view === 'settings' ? 'page' : 'false');
 
   $('me-number').textContent = model.account.username;
@@ -403,7 +410,6 @@ function paint() {
     paintBlocked();
     paintLine();
   }
-  if (view === 'add') paintAdding();
   sounds();
 }
 
@@ -415,7 +421,7 @@ function paintPeople() {
   const chats = [...model.chats.values()].sort((a, b) => b.at - a.at).map((c) => c.number).filter(there);
   const rest = model.contacts.map((c) => c.number).filter((n) => !model.chats.has(n) && there(n)).sort(byName);
   const q = $('search').value.trim().toLowerCase();
-  const wanted = (n) => !q || inCall(n) || model.name(n).toLowerCase().includes(q) || model.label(n).toLowerCase().includes(q);
+  const wanted = (n) => !q || inCall(n) || matches(n, q);
   const groups = [
     ['Open chats', chats],
     ['Online', rest.filter((n) => model.online.has(n))],
@@ -430,9 +436,17 @@ function paintPeople() {
     h('h3', { className: 'over' }, label + ' ', h('span', { className: 'wide-only' }, '— '), h('span', { className: 'much' }, String(all.length))),
     ...all.map(person),
   ]));
-  if (!groups.length) {
-    list.append(h('p', { role: 'status' }, q ? 'No contacts found' :
-      'Nobody here yet. Add somebody by their username, or give them yours.'));
+  $('search-clear').hidden = !$('search').value;
+  const more = offers();
+  list.append(...more);
+  if (!groups.length && !more.length && $('find-problem').hidden) {
+    const me = [model.account.username, model.account.number].includes(typedUsername(q));
+    list.append(h('p', { role: 'status' }, q ? (me ? 'That is you.' : 'No contacts found') :
+      'Nobody here yet. Type somebody’s username above to add them, or give them yours.'));
+    if (!q) {
+      list.append(h('button', { className: 'give', onclick: () => $('my-menu').querySelector(navigator.share ? '[data-share]' : '[data-copy]').click() },
+        navigator.share ? 'Share your username' : 'Copy your username'));
+    }
   }
   list.scrollTop = scroll;
   if (focused) {
@@ -445,7 +459,14 @@ function paintPeople() {
 // way back to the call from anywhere else.
 const inCall = (number) => !!model.call && model.call.number === number;
 const callTitle = () => ({ up: 'In call', incoming: 'Incoming call' }[model.call.state] || 'Calling…');
-const callTag = () => ({ up: 'In call', incoming: 'Ringing' }[model.call.state] || 'Calling');
+const callTag = (number) => (inCall(number) ? { up: 'In call', incoming: 'Ringing' }[model.call.state] || 'Calling' :
+  running(number) ? running(number).people.length + ' in call' : '');
+
+// running is the call that goes on in a group, whether we are in it or not.
+const running = (number) => {
+  const chat = model.chats.get(number);
+  return (chat && chat.running) || null;
+};
 
 function person(number) {
   const chat = model.chats.get(number);
@@ -454,11 +475,11 @@ function person(number) {
     className: 'person', onclick: () => { open(number); if (wide.matches) $('text').focus(); },
     'aria-current': String(view === 'chat' && model.viewing === number),
   },
-  isOutside(number) ? icon('call') : h('i', { className: 'dot' + (model.online.has(number) ? ' on' : '') }),
+  isOutside(number) ? icon('call') : isGroup(number) ? h('span', { className: 'group', role: 'img', 'aria-label': 'Group' }, icon('people')) : h('i', { className: 'dot' + (model.online.has(number) ? ' on' : '') }),
   h('span', { className: 'name' }, name),
-  inCall(number) ? h('span', { className: 'calling' }, icon('call'), callTag()) : '',
+  callTag(number) ? h('span', { className: 'calling' }, icon('call'), callTag(number)) : '',
   chat && chat.unread ? h('span', { className: 'count', role: 'img', 'aria-label': chat.unread + ' unread' }, String(chat.unread)) : '',
-  name === model.label(number) ? '' : h('span', { className: 'num' }, model.label(number)));
+  name === model.label(number) || isGroup(number) && callTag(number) ? '' : h('span', { className: 'num' }, model.label(number)));
   b.dataset.number = number;
   return b;
 }
@@ -522,27 +543,41 @@ function paintChat() {
   const them = model.short(number);
 
   $('chat-name').textContent = model.name(number);
-  $('chat-state').replaceChildren(h('span', { className: 'mono' }, model.label(number)),
-    blocked ? ' · blocked' : isOutside(number) ? ' · outside line' : contact ? (model.online.has(number) ? ' · online' : ' · offline') : '');
-  $('chat-call').hidden = inCall(number) || blocked;
+  const group = isGroup(number);
+  const out = group && chat.out;
+  if (group) {
+    $('chat-state').textContent = out ? 'You are not in this group any more' : !model.others(number).length ? 'Only you are left' :
+      model.label(number) + (chat.group.name ? ' · ' + model.people(number) : model.mine(number) ? ' · you started it' : '');
+  } else {
+    $('chat-state').replaceChildren(h('span', { className: 'mono' }, model.label(number)),
+      blocked ? ' · blocked' : isOutside(number) ? ' · outside line' : contact ? (model.online.has(number) ? ' · online' : ' · offline') : '');
+  }
+  $('chat-who').title = group ? 'Who is in the group' : 'Contact details';
+  $('chat-call').hidden = inCall(number) || blocked || out || !!running(number);
   $('chat-call').title = call ? 'You are in a call with ' + model.short(call.number) : '';
-  $('chat-call').disabled = !!call || !model.loggedIn || (isOutside(number) && !model.canDialOut());
+  $('chat-call').disabled = !!call || !model.loggedIn || (isOutside(number) && !model.canDialOut()) ||
+    group && !model.others(number).length;
+  $('chat-group').hidden = isOutside(number);
+  $('chat-group-text').textContent = !group ? 'Start a group with ' + them : model.mine(number) ? 'Add or remove people' : 'New group with these people';
+  $('chat-close-text').textContent = group && !out ? 'Close and leave' : 'Close chat';
   $('chat-close').hidden = !chat;
-  $('chat-block').hidden = isOutside(number);
+  $('chat-save').hidden = !chat || !chat.items.length;
+  $('chat-block').hidden = isOutside(number) || group;
   $('chat-block-text').textContent = 'Block ' + them;
   $('chat-menu-box').hidden = blocked || (isOutside(number) && !chat);
   if ($('chat-menu-box').hidden) closeMenu();
-  $('stranger').hidden = !!contact || !chat || blocked;
+  $('stranger').hidden = group || !!contact || !chat || blocked;
   $('stranger-block').hidden = isOutside(number);
-  $('compose').hidden = closed === number || isOutside(number) || blocked;
-  $('attach').hidden = !server.maxFile;
-  $('text').placeholder = !wide.matches ? 'Message' : 'Message ' + them + (server.maxFile ? ' — or drop files here' : '');
+  $('compose').hidden = closed === number || isOutside(number) || blocked || out;
+  $('attach').hidden = !server.maxFile || group;
+  $('text').placeholder = group ? 'Message the group' : !wide.matches ? 'Message' : 'Message ' + them + (server.maxFile && !group ? ' — or drop files here' : '');
 
   paintCall(number);
 
   const log = $('log');
   const items = chat ? chat.items : [];
-  const now = JSON.stringify([number, closed, blocked, model.name(number), model.loggedIn, items.map((i) => [i.state, i.at, i.label, i.stage]), model.isTyping(number)]);
+  const now = JSON.stringify([number, closed, blocked, model.name(number), model.loggedIn, items.map((i) => [i.state, i.at, i.label, i.stage, i.to ? model.waitingFor(number, i) : 0]),
+    group ? [model.typists(number), chat.group.members.map((n) => model.name(n)), [...chat.left]] : model.isTyping(number)]);
   paintProgress();
   if (now === drawn) return;
   const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 60 || !drawn.startsWith('["' + number);
@@ -565,11 +600,12 @@ function paintItems(number, items) {
       h('button', { className: 'primary', onclick: () => { closed = null; paint(); $('text').focus(); } }, 'Open new chat'))];
   }
   if (!items.length) {
+    if (isGroup(number) && model.mine(number)) return [startedGroup()];
     if (isOutside(number)) {
       return [h('p', { className: 'empty' }, 'Calls to this number go over your outside line and at your cost. They are encrypted as far as this server and no further.')];
     }
     return [h('p', { className: 'empty' }, 'Messages and call history exist only while this chat is open. ' +
-      'Closing it removes them from this device.')];
+      (isGroup(number) ? 'Closing it takes you out of the group.' : 'Closing it removes them from this device.'))];
   }
   const out = [];
   const lastDelivered = items.findLast((i) => i.mine && i.state === 'delivered');
@@ -582,7 +618,10 @@ function paintItems(number, items) {
     }
     out.push(paintItem(number, item, item === lastDelivered));
   }
-  if (model.isTyping(number)) out.push(h('div', { className: 'typing' }, model.short(number) + ' is typing…'));
+  if (isGroup(number)) {
+    const who = model.typists(number).map((n) => model.short(n));
+    if (who.length) out.push(h('div', { className: 'typing' }, who.length > 2 ? who.length + ' people are typing…' : and(who) + (who.length > 1 ? ' are' : ' is') + ' typing…'));
+  } else if (model.isTyping(number)) out.push(h('div', { className: 'typing' }, model.short(number) + ' is typing…'));
   return out;
 }
 
@@ -591,33 +630,28 @@ function paintItems(number, items) {
 const paintPiece = ({ text, href }) => (href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, text) : text);
 
 function paintItem(number, item, lastDelivered) {
+  if (item.kind === 'note') return h('div', { className: 'day note' }, item.text);
   if (item.kind === 'call') {
     return h('div', { className: 'item call' + (item.missed ? ' missed' : '') }, h('div', {},
       h('div', { className: 'text' }, icon('call'), h('span', {}, item.label + ' · ' + time(item.at), item.lasted ? ' · ' + item.lasted : ''))));
   }
   let status = '';
   if (item.mine) {
-    const them = model.short(number);
+    const them = item.to ? and(model.waitingFor(number, item).map((n) => model.short(n))) : model.short(number);
     if (item.state === 'failed') status = h('div', { className: 'status red' }, 'Not sent: ' + item.why);
     else if (item.state === 'waiting' || !model.loggedIn && item.state !== 'delivered') {
-      status = h('div', { className: 'status' }, model.loggedIn ? 'Waiting until ' + them + ' is online' : 'Waiting for a connection');
+      status = h('div', { className: 'status' }, !model.loggedIn ? 'Waiting for a connection' :
+        item.to ? 'Waiting for ' + them : 'Waiting until ' + them + ' is online');
     } else if (item.state === 'delivered' && lastDelivered) status = h('div', { className: 'status' }, 'Delivered');
   }
-  return h('div', { className: 'item' + (item.mine ? ' mine' : '') }, h('span', { className: 'at' }, time(item.at)), h('div', { className: 'grow' },
-    h('span', { className: 'by' }, item.mine ? 'You' : model.short(number)),
+  const from = !item.mine && item.from;
+  return h('div', { className: 'item' + (item.mine ? ' mine' : '') + (from ? ' named c' + model.colour(number, from) % 7 : '') }, h('span', { className: 'at' }, time(item.at)), h('div', { className: 'grow' },
+    h('span', { className: 'by' }, item.mine ? 'You' : model.short(from || number)),
     item.kind === 'file' ? paintFile(number, item) : h('div', { className: 'text' }, ...links(item.text).map(paintPiece)),
     item.kind === 'file' && item.stage !== 'offered' ? '' : status));
 }
 
 // ---- files ----
-
-function size(n) {
-  for (const unit of ['bytes', 'kB', 'MB']) {
-    if (n < 1000) return (unit === 'bytes' || n >= 100 ? Math.round(n) : n.toFixed(1)) + ' ' + unit;
-    n /= 1000;
-  }
-  return n.toFixed(1) + ' GB';
-}
 
 // inUnit is how much of something has been done, in the unit the whole is in.
 function inUnit(n, whole) {
@@ -701,8 +735,19 @@ function about(f) {
 }
 
 function paintSide(number, items) {
-  const files = items.filter((i) => i.kind === 'file').reverse();
+  if (isGroup(number)) {
+    const all = model.members(number);
+    $('side-title').textContent = 'People — ' + all.length;
+    besides.clear();
+    $('side-files').replaceChildren(...all.map((n) => memberRow(number, n)), h('p', { className: 'files' }, 'Files can only be sent in a chat between two.'));
+  } else paintSideFiles(number, items);
   const calls = items.filter((i) => i.kind === 'call').reverse();
+  $('side-calls').replaceChildren(...calls.map((c) => h('div', {}, when(c.at) + ' ' + time(c.at) + ' · ',
+    c.lasted ? h('span', { className: 'mono' }, c.lasted) : c.label)), calls.length ? '' : h('p', {}, 'No calls in this chat.'));
+}
+
+function paintSideFiles(number, items) {
+  const files = items.filter((i) => i.kind === 'file').reverse();
   $('side-title').textContent = 'Files with ' + model.short(number);
   besides.clear();
   $('side-files').replaceChildren(...files.map((f) => {
@@ -710,8 +755,6 @@ function paintSide(number, items) {
     besides.set(f, line);
     return h('div', { className: 'row' }, kind(f), h('div', { className: 'grow' }, h('b', { title: f.name }, f.name), line));
   }), files.length ? '' : h('p', {}, 'No files in this chat.'));
-  $('side-calls').replaceChildren(...calls.map((c) => h('div', {}, when(c.at) + ' ' + time(c.at) + ' · ',
-    c.lasted ? h('span', { className: 'mono' }, c.lasted) : c.label)), calls.length ? '' : h('p', {}, 'No calls in this chat.'));
 }
 setInterval(paintProgress, 300);
 
@@ -759,40 +802,92 @@ addEventListener('drop', (e) => {
 const canDrop = (e) => view === 'chat' && !$('compose').hidden && !$('attach').hidden && $('chat').contains(e.target);
 
 function paintCall(number) {
-  const call = model.call;
-  $('call-bar').hidden = !inCall(number);
-  if (!inCall(number)) return;
-  const them = model.short(call.number);
-  const up = call.state === 'up';
-  const incoming = call.state === 'incoming';
-  const delay = isOutside(call.number) ? null : audio.delay();
-  $('call-title').textContent = callTitle();
-  $('call-time').textContent = up ? clock(Date.now() - call.since) : '';
+  const call = inCall(number) ? model.call : null;
+  const there = running(number); // in a group
+  $('call-bar').hidden = !call && !there;
+  if (!call && !there) return;
+  const them = model.short(number);
+  const up = !!call && call.state === 'up';
+  const incoming = !!call && call.state === 'incoming';
+  const delay = !call || isOutside(number) ? null : audio.delay();
+  const people = there ? there.people.map((p) => p.number) : [];
+  const me = model.account.number;
+  if (call && call.group) hearGroup();
+
+  $('call-title').textContent = !call ? 'Group call' : callTitle();
+  const since = up ? call.since : !call && there.since;
+  $('call-time').textContent = since ? clock(Date.now() - since) : '';
   $('call-text').textContent = !model.loggedIn ? 'Reconnecting…' :
-    incoming ? them + ' is calling' + (isOutside(call.number) ? ' on your outside line' : '') : !up ? 'Waiting for ' + them + ' to answer' :
-      !audio.up ? 'There is no sound yet' : call.muted ? 'You are muted' :
-        (poor ? 'Poor connection' : isOutside(call.number) ? 'Outside line' : 'HD audio') + (delay === null ? '' : ' · ' + delay + ' ms');
+    !call ? and(people.map((n) => model.who(n))) + (people.length > 1 || people[0] === me ? ' are' : ' is') + ' in it' :
+      incoming ? (call.group ? model.short(call.from) : them) + ' is calling' + (isOutside(number) ? ' on your outside line' : '') :
+        !up ? (call.group ? 'Waiting for somebody to join' : 'Waiting for ' + them + ' to answer') :
+          !audio.up ? 'There is no sound yet' : call.muted ? 'You are muted' :
+            (poor ? 'Poor connection' : isOutside(number) ? 'Outside line' : call.group ? people.length + ' people · HD audio' : 'HD audio') + (delay === null ? '' : ' · ' + delay + ' ms');
   $('call-text').title = up && delay !== null ? 'You hear what was said about ' + delay + ' ms ago.' : '';
-  $('call-keys').hidden = !up || !isOutside(call.number);
+  $('call-keys').hidden = !up || !isOutside(number);
   $('call-mute').hidden = !up || !audio.up;
-  $('call-mute').setAttribute('aria-pressed', String(call.muted));
-  $('call-mute').querySelector('use').setAttribute('href', call.muted ? '#i-mic-off' : '#i-mic');
-  $('call-people').hidden = !up;
-  $('call-them-name').textContent = them;
+  if (call) {
+    $('call-mute').setAttribute('aria-pressed', String(call.muted));
+    $('call-mute').querySelector('use').setAttribute('href', call.muted ? '#i-mic-off' : '#i-mic');
+  }
+  $('call-people').hidden = !up && !there || incoming && people.length < 2;
   paintTalking();
+
+  const note = there ? noteOfCall(number, call, there) : '';
+  $('call-note').hidden = !note;
+  $('call-note').textContent = note;
   $('call-speaker').hidden = !up || speakers < 2;
   $('call-sound').hidden = !up || audio.up || !!audio.starting;
-  $('call-decline').hidden = $('call-answer').hidden = !incoming;
-  $('call-end').hidden = incoming;
-  $('call-end').title = up ? 'End call' : 'Stop calling';
+  $('call-decline').hidden = !incoming;
+  $('call-answer').hidden = call ? !incoming : !!model.call || people.includes(me);
+  $('call-answer').textContent = call && !call.group ? 'Answer' : 'Join';
+  $('call-end').hidden = !call || incoming;
+  $('call-end').title = !up ? 'Stop calling' : call.group ? 'Leave call' : 'End call';
   $('call-end').setAttribute('aria-label', $('call-end').title);
 }
 
+// noteOfCall is who is not in a group call, and why we cannot be.
+function noteOfCall(number, call, there) {
+  if (!call) {
+    if (there.people.some((p) => p.number === model.account.number)) return 'You are in it on another device.';
+    return model.call ? 'You can join after your call with ' + model.short(model.call.number) + '.' : '';
+  }
+  const names = (all) => and(all.filter((n) => n !== model.account.number).map((n) => model.short(n)));
+  const ringing = names(there.ringing);
+  if (ringing) return (call.state === 'up' ? 'Still ringing: ' : call.state === 'incoming' ? 'Also ringing: ' : 'Ringing: ') + ringing;
+  const absent = names(model.others(number).filter((n) => !there.people.some((p) => p.number === n)));
+  return call.state === 'up' && absent ? 'Not in the call: ' + absent : '';
+}
+
+// hearGroup tells the audio whose voices there are.
+function hearGroup() {
+  if (model.call && model.call.group) audio.group(model.voices().map((p) => p.slot));
+}
+
+// tags is who to show in the call, and what they are doing.
+function tags() {
+  const { call } = model;
+  const number = model.viewing;
+  const talking = audio.talking();
+  const doing = (muted, speaks) => (muted ? 'muted' : speaks ? 'talking' : 'quiet');
+  const there = running(number);
+  const mine = inCall(number);
+  const us = { key: 'me', name: 'You', state: doing(mine && call.muted, mine && talking.me) };
+  if (there) {
+    const me = model.account.number;
+    const others = there.people.filter((p) => p.number !== me)
+      .map((p) => ({ key: p.number, name: model.short(p.number), state: doing(p.muted, mine && talking.slots.has(p.slot)) }));
+    return there.people.length > others.length ? [us, ...others] : others;
+  }
+  return mine ? [us, { key: 'them', name: model.short(number), state: doing(call.themMuted, talking.them) }] : [];
+}
+
 // paintTag shows on the name of somebody in the call what they are doing.
-function paintTag(tag, name, state) {
+function paintTag(tag, { name, state }) {
   if (tag.dataset.state === state && tag.dataset.name === name) return;
   tag.dataset.state = state;
   tag.dataset.name = name;
+  tag.lastElementChild.textContent = name;
   tag.setAttribute('aria-label', name + (state === 'quiet' ? '' : ', ' + state));
 }
 
@@ -800,15 +895,22 @@ function paintTag(tag, name, state) {
 let painting = 0;
 function paintTalking() {
   cancelAnimationFrame(painting);
-  const talking = audio.talking();
-  paintTag($('call-me'), 'You', model.call && model.call.muted ? 'muted' : talking.me ? 'talking' : 'quiet');
-  paintTag($('call-them'), $('call-them-name').textContent, model.call && model.call.themMuted ? 'muted' : talking.them ? 'talking' : 'quiet');
-  if (audio.up && $('call-mute').offsetParent) painting = requestAnimationFrame(paintTalking);
+  const box = $('call-people');
+  const all = tags();
+  if ([...box.children].map((t) => t.dataset.key).join() !== all.map((t) => t.key).join()) {
+    box.replaceChildren(...all.map(({ key }) => {
+      const tag = $('tag').content.firstElementChild.cloneNode(true);
+      tag.dataset.key = key;
+      return tag;
+    }));
+  }
+  all.forEach((t, i) => paintTag(box.children[i], t));
+  if (audio.up && box.offsetParent) painting = requestAnimationFrame(paintTalking);
 }
 
 let poor = false;
 let speakers = 0;
-setInterval(() => { if (model.call && view === 'chat' && screen === 'main') paintCall(model.viewing); }, 500);
+setInterval(() => { if ((model.call || running(model.viewing)) && view === 'chat' && screen === 'main') paintCall(model.viewing); }, 500);
 setInterval(() => {
   if (!audio.up) return;
   poor = audio.poor();
@@ -869,8 +971,8 @@ function sounds() {
   // For the desktop app, which rings as well when its window is put away.
   const { dataset } = document.body;
   if (incoming) {
-    const name = model.name(call.number);
-    const number = model.label(call.number);
+    const name = model.name(call.from || call.number);
+    const number = call.group ? model.name(call.number) : model.label(call.number);
     dataset.ringing = name === number ? number : name + ' (' + number + ')';
     dataset.ringingOn = isOutside(call.number) ? 'Outside line' : '';
   } else {
@@ -886,12 +988,12 @@ function sounds() {
 
   let unread = 0;
   for (const chat of model.chats.values()) unread += chat.unread;
-  document.title = incoming ? '☎ ' + model.name(call.number) + ' is calling' : (unread ? '(' + unread + ') ' : '') + 'websip';
+  document.title = incoming ? '☎ ' + model.name(call.from || call.number) + ' is calling' : (unread ? '(' + unread + ') ' : '') + 'websip';
 }
 
 $('chat-back').onclick = () => go('contacts');
 $('chat-call').onclick = () => dial(model.viewing);
-$('call-answer').onclick = () => busy($('call-answer'), answer);
+$('call-answer').onclick = () => busy($('call-answer'), () => (model.call ? answer() : dial(model.viewing)));
 $('call-decline').onclick = $('call-end').onclick = () => model.hangUp();
 $('call-sound').onclick = () => audio.start().catch((e) => toast(e.message)).then(paint);
 $('call-mute').onclick = () => {
@@ -930,7 +1032,7 @@ function losses(number, ofCall) {
     files.length ? ' ' + files.length + ' files will be cancelled.' : '') +
     (waiting ? (waiting === 1 ? ' One message has' : ' ' + waiting + ' messages have') + ' not been delivered and will not be.' : '') +
     (model.call && model.call.number === number ?
-      (model.call.state === 'incoming' ? ofCall : ' The call with ' + model.short(number) + ' will end.') : '');
+      (model.call.state === 'incoming' ? ofCall : isGroup(number) ? ' You leave the call as well.' : ' The call with ' + model.short(number) + ' will end.') : '');
 }
 
 // emptied is the box to type in going along with its chat.
@@ -941,6 +1043,11 @@ function emptied(number) {
   grow();
 }
 
+$('chat-save').onclick = () => {
+  const { name, text } = model.transcript(model.viewing);
+  save({ name, blob: new Blob([text], { type: 'text/plain;charset=utf-8' }) });
+};
+
 $('chat-close').onclick = () => {
   const number = model.viewing;
   const chat = model.chats.get(number);
@@ -950,11 +1057,22 @@ $('chat-close').onclick = () => {
   const finish = () => {
     emptied(number);
     model.close(number);
-    closed = number;
+    if (!isGroup(number)) closed = number;
     paint();
   };
-  if (!chat.items.length && !(model.call && model.call.number === number)) {
+  if (!chat.items.length && !(model.call && model.call.number === number) && !(isGroup(number) && chat.told)) {
     finish();
+    return;
+  }
+  if (isGroup(number)) {
+    ask({
+      title: chat.out ? 'Close this chat?' : 'Leave this group?',
+      text: (chat.out ? '' : 'Closing this chat takes you out of the group. The others are told, and stop sending to you.' +
+        (model.mine(number) ? ' You started this group: once you are gone, nobody can be added or removed, and the name stays as it is.' : '') + '\n\n') +
+        'The messages and call history are removed from this device and cannot be recovered. The others keep their copy until they close the chat too.' +
+        losses(number, ' The incoming call will be declined.'),
+      buttons: [['Stay', ''], [chat.out ? 'Close chat' : 'Close and leave', 'danger', finish]],
+    });
     return;
   }
   ask({
@@ -1022,6 +1140,10 @@ $('stranger-add').onclick = () => model.saveContact(model.viewing, '');
 
 $('chat-who').onclick = () => {
   const number = model.viewing;
+  if (isGroup(number)) {
+    showGroup(number);
+    return;
+  }
   const contact = model.contact(number);
   const name = h('input', {
     value: contact ? contact.name : '', placeholder: 'Optional', maxLength: 64,
@@ -1051,109 +1173,297 @@ async function find(who) {
     if (number === model.account.number) throw new Error('That is you.');
     return number;
   } catch (err) {
-    throw err.code === 'number' ? new Error('There is nobody called ' + who + ' here.') : err;
+    if (err.code !== 'number') throw err;
+    throw Object.assign(new Error('There is nobody called ' + who + ' here.'), { nobody: true });
   }
 }
 
-$('search').oninput = () => paintPeople();
-$('add-toggle').onclick = () => {
-  const on = $('quick-add').hidden;
-  $('quick-add').hidden = !on;
-  $('add-toggle').setAttribute('aria-expanded', String(on));
-  if (on) $('quick-number').focus();
+// The search above the contacts also finds who is not one yet. Nobody is looked
+// up while typing, only when asked to.
+$('search').oninput = () => {
+  missing = '';
+  problem('find', '');
+  paintPeople();
 };
-$('quick-add').onsubmit = (e) => {
+$('search').onkeydown = (e) => {
+  if (e.key !== 'Enter' || e.isComposing) return;
   e.preventDefault();
-  const who = typedUsername($('quick-number').value);
-  const wrong = wrongPerson(who);
+  // Never a phone number: that is at somebody's cost, and has its own button.
+  const q = $('search').value.trim().toLowerCase();
+  if (!q) return;
+  const found = [...$('people').querySelectorAll('.person')].map((b) => b.dataset.number).filter((n) => matches(n, q));
+  const number = found.find((n) => model.label(n).toLowerCase() === q) || found[0];
+  if (number) openFound(number);
+  else if (toAdd()) addTyped();
+};
+$('search-clear').onclick = () => {
+  clearSearch();
+  $('search').focus();
+};
+
+function clearSearch() {
+  $('search').value = missing = '';
+  problem('find', '');
+  paintPeople();
+}
+
+function openFound(number) {
+  clearSearch();
+  open(number);
+  if (wide.matches) $('text').focus();
+}
+
+// matches reports whether number is one that q looks for, which is in lower case.
+function matches(number, q) {
+  if (isGroup(number)) {
+    return [model.name(number), ...model.others(number).flatMap((n) => [model.name(n), model.label(n)])].some((s) => s.toLowerCase().includes(q));
+  }
+  const label = model.label(number).toLowerCase();
+  return model.name(number).toLowerCase().includes(q) || label.includes(q) ||
+    isOutside(number) && validOutside(outsideNumber(q)) && label.includes(outsideNumber(q));
+}
+
+// known is everybody who can be in the list.
+const known = () => [...model.chats.keys(), ...model.contacts.map((c) => c.number)].filter((n) => !model.blocked.has(n));
+
+// toAdd is the username in the search, if it can be of somebody who is not in
+// the list. With a space in it, it is a name.
+function toAdd() {
+  const typed = $('search').value.trim();
+  const who = typedUsername(typed);
+  if (!who || /\s/.test(typed) && !/^\d+$/.test(who) || wrongPerson(who)) return '';
+  return known().some((n) => n === who || model.label(n) === who) ? '' : who;
+}
+
+// toDial is the phone number in the search, if there is a line to call it on.
+function toDial() {
+  const number = outsideNumber($('search').value);
+  return model.canDialOut() && validOutside(number) && !known().includes(outsideId(number)) ? number : '';
+}
+
+let finding = ''; // the username that is being looked up
+let missing = ''; // the one that nobody has
+
+async function addTyped() {
+  const who = toAdd();
+  if (!who || finding) return;
+  finding = who;
+  problem('find', '');
+  paintPeople();
+  let number, wrong;
+  try {
+    number = await find(who);
+  } catch (err) {
+    wrong = err.message;
+    if (err.nobody) missing = who;
+  }
+  finding = '';
+  // What was typed since then is about somebody else.
+  if (toAdd() !== who) {
+    paintPeople();
+    return;
+  }
   if (wrong) {
-    toast(wrong);
+    problem('find', wrong);
+    paintPeople();
     return;
   }
-  busy($('quick-add'), () => find(who).then((number) => {
-    $('quick-number').value = '';
-    $('add-toggle').click();
-    if (!model.contact(number)) model.saveContact(number, '');
-    open(number);
-  }, (err) => toast(err.message)));
-};
+  if (!model.contact(number)) model.saveContact(number, '');
+  openFound(number);
+}
 
-$('quick-out').onclick = () => {
-  const number = outsideNumber($('quick-number').value);
-  if (!validOutside(number)) {
-    toast('Type the phone number to call.');
-    return;
+// offers are the rows under the contacts that were found: to add somebody, and
+// to call a phone number.
+function offers() {
+  const row = (key, label, name, act, hint) => {
+    const b = h('button', { className: 'person offer ' + key, onclick: act },
+      icon(key === 'call' ? 'call' : 'plus'), h('span', { className: 'name' }, label + ' ', h('b', { className: 'mono' }, name)));
+    b.dataset.number = key;
+    return [h('h3', { className: 'over' }, key === 'call' ? 'Outside line' : 'Not in your contacts'), b, h('p', {}, hint)];
+  };
+  const who = toAdd() === missing ? '' : toAdd();
+  const number = toDial();
+  const rows = [];
+  if (who) {
+    rows.push(...row('add', finding === who ? 'Looking for' : 'Add', who, addTyped,
+      'You see each other online once you have both added each other.'));
   }
-  $('quick-number').value = '';
-  $('add-toggle').click();
-  open(outsideId(number));
-  dial(outsideId(number));
+  if (number) {
+    rows.push(...row('call', 'Call', $('search').value.trim(), () => {
+      clearSearch();
+      open(outsideId(number));
+      dial(outsideId(number));
+    }, 'This goes over your outside line. Your provider charges you for it.'));
+  }
+  return rows;
+}
+
+// ---- groups ----
+
+// startedGroup is what there is to know about a group that is empty yet.
+function startedGroup() {
+  const fact = (name, text) => h('p', {}, icon(name), h('span', {}, text));
+  return h('div', { className: 'started' }, h('b', {}, 'You started a group'),
+    fact('send', 'The others do not know about it until you write or call.'),
+    fact('group', 'Only you can add or remove people and change the name, until you close or reload this page.'),
+    fact('bin', 'Messages exist only while this chat is open. Closing it takes you out of the group.'));
+}
+
+// memberRow is somebody in a group, in a list of who is.
+function memberRow(key, number) {
+  const me = number === model.account.number;
+  const { group, sure } = model.chats.get(key);
+  const about = [
+    number === group.owner && sure && 'started it',
+    model.blocked.has(number) && 'blocked by you',
+  ].filter(Boolean).join(', ');
+  return h('div', { className: 'row member' }, h('div', { className: 'grow' }, h('b', {}, me ? 'You' : model.name(number)), about ? h('small', {}, about) : ''),
+    h('span', { className: 'mono dim' }, me ? model.account.username : model.label(number)));
+}
+
+// showGroup says who is in a group, and has its name for whoever can change it.
+function showGroup(key) {
+  const { group, out } = model.chats.get(key);
+  const mine = model.mine(key) && !out;
+  const name = h('input', {
+    value: group.name || '', placeholder: model.people(key), maxLength: LONGEST, autocomplete: 'off', 'aria-label': 'Name of the group',
+  });
+  ask({
+    title: mine ? 'Name of the group' : model.name(key),
+    text: mine ? 'Everybody in the group sees this name. Without one, the group is shown as the people in it.' : '',
+    body: [...(mine ? [name] : []), h('div', { className: 'members' }, ...model.members(key).map((n) => memberRow(key, n)))],
+    buttons: mine ? [['Cancel', ''], ['Save', 'primary', () => model.change(key, { name: name.value }).catch((e) => toast(e.message))]] : [['Close', '']],
+  });
+}
+
+// The same screen starts a group and changes who is in one.
+let picking = null; // the group that is changed, if any, and who was chosen
+
+function pick(key, chosen) {
+  picking = { key, chosen };
+  const group = key && model.chats.get(key).group;
+  $('group-title').textContent = key ? 'Add or remove people' : 'New group';
+  $('group-save').textContent = key ? 'Save' : 'Start group';
+  $('group-name').value = (group && group.name) || '';
+  $('group-search').value = '';
+  problem('group', '');
+  paintPick();
+  $('group-dialog').showModal();
+  if (wide.matches) $('group-search').focus();
+}
+
+const roomLeft = () => picking.chosen.length < MOST - 1;
+const enough = () => picking.chosen.length >= (picking.key ? 1 : 2);
+
+function choose(number) {
+  const on = picking.chosen.includes(number);
+  if (!on && !roomLeft()) return;
+  picking.chosen = on ? picking.chosen.filter((n) => n !== number) : [...picking.chosen, number];
+  $('group-search').value = '';
+  problem('group', '');
+  paintPick();
+}
+
+function paintPick() {
+  const { chosen } = picking;
+  const n = chosen.length;
+  $('group-count').textContent = !n ? (picking.key ? 'Choose who to add' : 'Choose 2 to ' + (MOST - 1) + ' people') : !enough() ? '1 chosen, choose at least one more' :
+    n + ' chosen, ' + (roomLeft() ? 'up to ' + (MOST - 1) : 'the group is full');
+  $('group-full').hidden = roomLeft();
+  $('group-save').disabled = !enough();
+  $('group-name').placeholder = n ? (n < 4 ? and(chosen.map((c) => model.short(c))) : model.short(chosen[0]) + ', ' + model.short(chosen[1]) + ' and ' + (n - 2) + ' others') : 'Such as Friday lunch';
+  $('group-chips').hidden = !n;
+  $('group-chips').replaceChildren(...chosen.map((c) => h('button', {
+    type: 'button', 'aria-label': 'Take out ' + model.name(c), title: 'Take out ' + model.name(c), onclick: () => { choose(c); $('group-search').focus(); },
+  }, h('span', {}, model.short(c)), icon('cross'))));
+
+  const q = $('group-search').value.trim().toLowerCase();
+  const all = model.contacts.map((c) => c.number).filter((c) => validNumber(c) && !model.blocked.has(c) && (!q || matches(c, q)))
+    .sort((a, b) => model.name(a).localeCompare(model.name(b)));
+  const row = (c) => {
+    const on = chosen.includes(c);
+    const b = h('button', {
+      type: 'button', className: 'person pickable', role: 'checkbox', 'aria-checked': String(on), disabled: !on && !roomLeft(), onclick: () => choose(c),
+    }, h('span', { className: 'box' }, on ? icon('tick') : ''), h('span', { className: 'name' }, model.name(c)),
+    model.name(c) === model.label(c) ? '' : h('span', { className: 'num' }, model.label(c)));
+    b.dataset.number = c;
+    return b;
+  };
+  const list = $('group-people');
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.number : null;
+  const scroll = list.scrollTop;
+  const who = pickTyped();
+  const groups = [['Online', all.filter((c) => model.online.has(c))], ['Offline', all.filter((c) => !model.online.has(c))]].filter(([, some]) => some.length);
+  list.replaceChildren(...groups.flatMap(([label, some]) => [h('h3', { className: 'over' }, label), ...some.map(row)]),
+    ...(who && $('group-problem').hidden ? [h('h3', { className: 'over' }, 'Not in your contacts'), h('button', { type: 'button', className: 'person offer add', onclick: addPicked },
+      icon('plus'), h('span', { className: 'name' }, 'Add ', h('b', { className: 'mono' }, who)))] : []));
+  if (!list.children.length && $('group-problem').hidden) {
+    list.append(h('p', { role: 'status' }, q ? 'No contacts found' : 'You have no contacts yet. Type somebody’s username above to add them.'));
+  }
+  list.scrollTop = scroll;
+  const again = focused && list.querySelector('[data-number="' + focused + '"]');
+  if (again) again.focus();
+}
+
+// pickTyped is the username that was typed, if it can be of somebody else than
+// those who are to be seen already.
+function pickTyped() {
+  const typed = $('group-search').value.trim();
+  const who = typedUsername(typed);
+  if (!who || !roomLeft() || /\s/.test(typed) || wrongPerson(who)) return '';
+  return [...picking.chosen, ...model.contacts.map((c) => c.number)].some((c) => c === who || model.label(c) === who) ? '' : who;
+}
+
+async function addPicked() {
+  const who = pickTyped();
+  const now = picking;
+  if (!who) return;
+  try {
+    const number = await find(who);
+    if (picking !== now || pickTyped() !== who) return;
+    if (model.blocked.has(number)) throw new Error('You have blocked ' + who + '.');
+    if (!picking.chosen.includes(number)) choose(number);
+  } catch (e) {
+    if (picking !== now || pickTyped() !== who) return;
+    problem('group', e.message);
+    paintPick();
+  }
+}
+
+$('group-search').oninput = () => {
+  problem('group', '');
+  paintPick();
 };
-
-let adding = ''; // the phone number, when it is one
-let addOutside = false; // it is for the telephone network
-
-function setAdding(digits) {
-  adding = digits.slice(0, 32);
-  paintAdding();
-}
-
-function paintAdding() {
-  if (addOutside && !model.canDialOut()) addOutside = false;
-  $('add-kind').hidden = !model.canDialOut();
-  $('add-websip').setAttribute('aria-checked', String(!addOutside));
-  $('add-outside').setAttribute('aria-checked', String(addOutside));
-  $('add-title').textContent = addOutside ? 'Call a phone number' : 'Add a contact';
-  $('add-text').textContent = addOutside ? 'This goes over your outside line. Your provider charges you for it.' :
-    'Type their username. You see each other online once you have both added each other.';
-  $('add-field').hidden = addOutside;
-  $('add-dialled').hidden = $('add-keys').hidden = !addOutside;
-  $('add-dialled').textContent = adding;
-  $('add-save').textContent = addOutside ? 'Call' : 'Add contact';
-  $('add-save').disabled = addOutside ? !validOutside(adding) : !!wrongPerson(typedUsername($('add-username').value));
-}
-
-function startAdding(outside) {
-  addOutside = outside;
-  $('add-username').value = '';
-  problem('add', '');
-  setAdding('');
-  if (!outside) $('add-username').focus();
-}
-
-$('add-keys').append(...['1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '0', '⌫'].map((k) => h('button', {
-  type: 'button', className: k === '⌫' ? 'plain' : '', 'aria-label': k === '⌫' ? 'Delete digit' : k,
-  onclick: () => setAdding(k === '⌫' ? adding.slice(0, -1) : adding + k),
-}, k)));
-$('add-websip').onclick = () => startAdding(false);
-$('add-outside').onclick = () => startAdding(true);
-$('add-open').onclick = () => { go('add'); startAdding(false); };
-$('add-close').onclick = () => go('contacts');
-$('add-username').oninput = () => {
-  const who = typedUsername($('add-username').value);
-  problem('add', who.length < 3 ? '' : wrongPerson(who));
-  paintAdding();
+$('group-search').onkeydown = (e) => {
+  if (e.key !== 'Enter' || e.isComposing) return;
+  e.preventDefault(); // it is not for starting the group
+  const first = $('group-people').querySelector('.pickable:not(:disabled)');
+  if ($('group-search').value.trim() && first) choose(first.dataset.number);
+  else addPicked();
 };
-$('add').onsubmit = (e) => {
+$('group-cancel').onclick = () => $('group-dialog').close();
+$('group-form').onsubmit = (e) => {
   e.preventDefault();
-  if (addOutside) {
-    if (!validOutside(adding)) return;
-    open(outsideId(adding));
-    dial(outsideId(adding));
-    return;
-  }
-  const who = typedUsername($('add-username').value);
-  if (wrongPerson(who)) return;
-  busy($('add-save'), () => find(who).then((number) => {
-    if (!model.contact(number)) model.saveContact(number, '');
-    open(number);
-  }, (err) => problem('add', err.message)));
+  if (!enough()) return;
+  const { key, chosen } = picking;
+  const name = $('group-name').value;
+  busy($('group-save'), async () => {
+    try {
+      if (key) await model.change(key, { others: chosen, name });
+      else open(await model.start(chosen, name));
+      $('group-dialog').close();
+      if (wide.matches) $('text').focus();
+    } catch (err) {
+      problem('group', err.message);
+    }
+  });
 };
-addEventListener('keydown', (e) => {
-  if (view !== 'add' || screen !== 'main' || !addOutside || e.ctrlKey || e.metaKey) return;
-  if (/^[\d+*#]$/.test(e.key)) setAdding(adding + e.key);
-  if (e.key === 'Backspace') setAdding(adding.slice(0, -1));
-});
+$('group-new').onclick = () => pick(null, []);
+$('chat-group').onclick = () => {
+  const number = model.viewing;
+  if (!isGroup(number)) pick(null, [number]);
+  else pick(model.mine(number) ? number : null, model.others(number));
+};
 
 // ---- settings ----
 
@@ -1526,7 +1836,9 @@ function toast(text) {
 addEventListener('beforeunload', (e) => {
   const waiting = [...model.chats.keys()].some((n) => model.undelivered(n).length);
   const files = [...model.chats.keys()].some((n) => model.busyFiles(n).length);
-  if (waiting || files || model.call) e.preventDefault();
+  // Without this page nobody can change the group any more.
+  const groups = model.groups().some((c) => c.keys && c.told && model.others(c.number).length);
+  if (waiting || files || groups || model.call) e.preventDefault();
 });
 addEventListener('online', () => connection.wake());
 addEventListener('focus', seen);

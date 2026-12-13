@@ -12,7 +12,7 @@ import (
 )
 
 // Version is the protocol this server speaks. There is only ever one.
-const Version = 3
+const Version = 4
 
 // Conn is one client's connection, whatever carries it. Reading and writing
 // happen on different goroutines, and Close may be called from any.
@@ -119,6 +119,10 @@ type Hub struct {
 	// empty map in it.
 	sessions map[string]map[string]*session
 	calls    map[string]*call // by account, so a call is in here twice
+	// rooms is the calls in groups, by group, and joined which of them an account
+	// is in or is rung for.
+	rooms  map[string]*room
+	joined map[string]*room
 	// waiting is who has something for whom: by the account it is for, and then
 	// by the device that has it. What it is, the server does not know.
 	waiting map[string]map[place]bool
@@ -190,6 +194,8 @@ func NewHub(cfg Config) *Hub {
 		tickets:  map[string]ticket{},
 		sessions: map[string]map[string]*session{},
 		calls:    map[string]*call{},
+		rooms:    map[string]*room{},
+		joined:   map[string]*room{},
 		waiting:  map[string]map[place]bool{},
 	}
 }
@@ -219,7 +225,7 @@ func (h *Hub) Stats() Stats {
 	for _, c := range h.calls {
 		seen[c] = true
 	}
-	return Stats{Accounts: h.accounts.Count(), Online: len(h.sessions), Calls: len(seen), Lines: len(h.trunks), Files: len(h.files)}
+	return Stats{Accounts: h.accounts.Count(), Online: len(h.sessions), Calls: len(seen) + len(h.rooms), Lines: len(h.trunks), Files: len(h.files)}
 }
 
 // Close lets everybody go. Their clients come back by themselves.
@@ -289,10 +295,10 @@ func (h *Hub) Serve(conn Conn, from string) {
 		// Half a second of audio. More would be delay that nobody asked for.
 		// The messages are for everything that can arrive at once when somebody
 		// comes back and all their waiting messages with them.
-		out: make(chan outgoing, 256), audio: make(chan []byte, 25),
+		out: make(chan outgoing, 256), audio: newAudioQueue(25),
 		closed: make(chan struct{}),
 		watch:  map[string]bool{}, shown: map[string]bool{},
-		unconfirmed: map[passed]string{},
+		unconfirmed: map[passed]string{}, vouched: map[string]bool{},
 	}
 	h.mu.Lock()
 	stopped := h.stopped
@@ -365,6 +371,10 @@ type request struct {
 	Size     int64  `json:"size"`
 	Pub      string `json:"pub"`
 	Known    bool   `json:"known"`
+
+	// Group is what a message or a call is in, if it is not between two. Then
+	// Numbers is who it is for.
+	Group *Group `json:"group"`
 }
 
 func (h *Hub) handle(s *session, m *request) {
@@ -415,17 +425,35 @@ func (h *Hub) handle(s *session, m *request) {
 	case "watch":
 		h.watch(s, m)
 	case "call":
-		h.startCall(s, m)
+		if m.Group != nil {
+			h.startRoom(s, m)
+		} else {
+			h.startCall(s, m)
+		}
+	case "join":
+		h.join(s, m)
 	case "answer":
 		h.answerCall(s, m)
 	case "decline", "hangup":
 		h.hangUp(s, m)
 	case "message":
-		h.message(s, m)
+		if m.Group != nil {
+			h.groupMessage(s, m)
+		} else {
+			h.message(s, m)
+		}
+	case "group-list":
+		h.groupMessage(s, m)
+	case "group-leave":
+		h.groupTell(s, m)
 	case "received":
 		h.received(s, m)
 	case "typing":
-		h.typing(s, m)
+		if m.Group != nil {
+			h.groupTell(s, m)
+		} else {
+			h.typing(s, m)
+		}
 	case "mute":
 		h.mute(s, m)
 	case "forget":
@@ -578,6 +606,10 @@ func (h *Hub) enter(s *session, number, device string, id int64, reply map[strin
 	if c != nil && !ringing {
 		reply["call"] = h.describe(c, number)
 	}
+	r := h.joined[number]
+	if r != nil && r.seats[number] != nil && r.seats[number].device == device {
+		reply["call"] = map[string]any{"call": r.id, "group": r.group.ID, "state": "up"}
+	}
 	s.answer(id, reply, nil)
 	switch {
 	case ringing:
@@ -585,6 +617,7 @@ func (h *Hub) enter(s *session, number, device string, id int64, reply map[strin
 	case c != nil:
 		h.returned(c, number)
 	}
+	h.enterRooms(s)
 	h.arrived(number)
 	if old != nil {
 		old.finish("logged in again")
@@ -628,6 +661,9 @@ func (h *Hub) takeOut(s *session) (missed []string) {
 	if c := h.calls[s.number]; c != nil && c.on[s.number] == s.device {
 		h.lost(c, s.number)
 	}
+	if r := h.joined[s.number]; r != nil && r.seats[s.number] != nil && r.seats[s.number].device == s.device {
+		h.roomLost(r, s.number)
+	}
 	if h.trunks[s.number] != nil {
 		h.lineLeft()
 	}
@@ -655,6 +691,10 @@ func (h *Hub) dropDevice(number, device string) {
 	h.mu.Lock()
 	if c := h.calls[number]; c != nil && c.on[number] == device {
 		h.end(c, "hangup")
+	}
+	if r := h.joined[number]; r != nil && r.seats[number] != nil && r.seats[number].device == device {
+		h.stand(r, number)
+		h.roomChanged(r)
 	}
 	h.endFilesOf(place{number, device})
 	h.dropWaiting(place{number, device})
@@ -691,6 +731,7 @@ func (h *Hub) delete(s *session, m *request) {
 	h.log.Info("account deleted", "number", s.number)
 	h.mu.Lock()
 	h.end(h.calls[s.number], "hangup")
+	h.leaveRooms(s.number)
 	h.closeLine(s.number)
 	h.endFiles(s.number, "")
 	delete(h.waiting, s.number)

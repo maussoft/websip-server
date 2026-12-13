@@ -6,6 +6,7 @@ import './telephony.js'; // G.711, which the telephone network speaks and no bro
 const TYPES = { opus: 1, pcmu: 2, pcma: 3 };
 const ASK = 4; // a frame the other side sends straight back, as a REPLY
 const REPLY = 5;
+const VOICE = 6; // Opus in a group call, with the slot of whoever it is
 const ASK_EVERY = 2000;
 const RATE = 48000;
 const HOLD = 500; // milliseconds that are still sent after the last sound
@@ -71,6 +72,100 @@ export class Voice {
   }
 }
 
+// Far is somebody we hear: the way from their frames to the speaker. In a call
+// between two there is one, and in a group one for each of the others.
+class Far {
+  constructor(audio) {
+    this.audio = audio;
+    this.decoder = this.playback = null;
+    this.voice = null;
+    this.at = 0; // when they were last heard
+    this.buffered = 0; // frames that are waiting to be played
+    this.restarted();
+  }
+
+  // restarted is them beginning their numbering again.
+  restarted() {
+    this.lastSeq = null;
+    this.rxAt = 0;
+    this.gaps = new Set();
+  }
+
+  open() {
+    const { audio } = this;
+    this.decoder = new AudioDecoder({ output: (data) => this.decoded(data), error: (e) => console.error('audio:', e.message) });
+    this.decoder.configure(audio.decoding);
+    this.playback = new AudioWorkletNode(audio.ctx, 'playback-processor', {
+      numberOfInputs: 0, outputChannelCount: [1],
+      processorOptions: { targetFrames: 3, highFrames: 5, maxFrames: 25 },
+    });
+    this.playback.port.onmessage = (e) => { if (e.data.stat && e.data.playing) this.buffered = e.data.queued; };
+    this.playback.connect(audio.ctx.destination);
+  }
+
+  comfort(on) { if (this.playback) this.playback.port.postMessage({ comfort: on }); }
+
+  close() {
+    if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
+    if (this.playback) this.playback.disconnect();
+    this.playback = null;
+  }
+
+  // take is one frame of theirs.
+  take(codec, seq, payload) {
+    const { audio } = this;
+    if (codec === 'opus' && (!this.decoder || this.decoder.state !== 'configured')) return;
+    let gap = false;
+    if (this.lastSeq !== null) {
+      const step = (seq - this.lastSeq) >>> 0;
+      if (step === 0) return;
+      if (step > 0x7fffffff) {
+        // Late, and then there is no place for it any more. Very late, and it
+        // is the numbering that has begun again.
+        if (((this.lastSeq - seq) >>> 0) < 1000) return;
+      } else if (step > 1 && step <= 1000) {
+        audio.lost += step - 1;
+        gap = true;
+      }
+    }
+    this.lastSeq = seq;
+    audio.heard++;
+    if (codec !== 'opus') {
+      this.play(audio.law(codec, 'in').decode(payload), gap);
+      return;
+    }
+    // The end of a gap is smoothed over in the jitter buffer, which the packet
+    // reaches by way of the decoder. The timestamp is what ties them together.
+    if (gap) {
+      if (this.gaps.size > 50) this.gaps.clear();
+      this.gaps.add(this.rxAt);
+    }
+    const duration = audio.settings.frameMs * 1000;
+    this.decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: this.rxAt, duration, data: payload }));
+    this.rxAt += duration;
+  }
+
+  decoded(data) {
+    const options = { planeIndex: 0, format: 'f32-planar' };
+    const pcm = new Float32Array(data.allocationSize(options) / 4);
+    data.copyTo(pcm, options);
+    const gap = this.gaps.delete(data.timestamp);
+    data.close();
+    this.play(pcm, gap);
+  }
+
+  play(pcm, gap) {
+    if (!this.playback) return;
+    if (!this.voice) this.voice = new Voice(this.audio.settings.frameMs);
+    this.voice.speaking(decibels(pcm));
+    this.at = performance.now();
+    this.playback.port.postMessage({ pcm, gap }, [pcm.buffer]);
+  }
+
+  // talking is judged by the sound, because an outside line also sends silence.
+  talking() { return !!this.voice && this.voice.left > 0 && performance.now() - this.at < 250; }
+}
+
 export class CallAudio {
   // send takes a frame for the server, and the number of bytes that may be
   // waiting on the socket before it is better left out.
@@ -86,30 +181,29 @@ export class CallAudio {
     this.up = false;
     this.muted = false;
     this.nodes = [];
-    this.stream = this.ctx = this.encoder = this.decoder = this.playback = null;
+    this.stream = this.ctx = this.encoder = this.decoding = null;
     this.txSeq = 0;
     this.micAt = 0;
     this.micHeardAt = 0; // one that was pulled out gives nothing any more
     this.codec = 'opus';
     this.pauses = false; // whether silence may be left out
     this.voice = null;
-    this.theirVoice = null;
-    this.theirAt = 0; // when the other side was last heard
     this.held = []; // the last frames that were not sent, for when a sound follows
     this.narrow = {}; // a G.711 converter for each law and direction
+    // In a group call nothing comes in on far, and its noise is that of the call.
+    this.far = new Far(this);
+    this.slots = null; // in a group call, who may be heard
+    this.voices = new Map(); // and the voices of those who were
     this.restarted();
   }
 
   // restarted is the other side beginning its numbering again.
   restarted() {
-    this.lastSeq = null;
-    this.rxAt = 0;
-    this.gaps = new Set();
+    this.far.restarted();
     this.heard = 0;
     this.lost = 0;
     this.asked = new Map(); // when each question about the delay was sent
     this.trips = []; // how long the last few took to come back
-    this.buffered = 0; // frames that were waiting to be played
   }
 
   // start opens the microphone and everything behind it. It belongs in the
@@ -175,13 +269,11 @@ export class CallAudio {
       { ...out, opus: { frameDuration: frame } },
       out,
     ]);
-    const decoding = await firstSupported(AudioDecoder, [{ ...base, description: opusHead() }, base]);
+    this.decoding = await firstSupported(AudioDecoder, [{ ...base, description: opusHead() }, base]);
     still();
     const error = (e) => console.error('audio:', e.message);
     this.encoder = new AudioEncoder({ output: (chunk) => this.encoded(chunk), error });
     this.encoder.configure(encoding);
-    this.decoder = new AudioDecoder({ output: (data) => this.decoded(data), error });
-    this.decoder.configure(decoding);
   }
 
   graph() {
@@ -197,20 +289,17 @@ export class CallAudio {
     silent.gain.value = 0;
     source.connect(capture).connect(silent).connect(ctx.destination);
 
-    this.playback = new AudioWorkletNode(ctx, 'playback-processor', {
-      numberOfInputs: 0, outputChannelCount: [1],
-      processorOptions: { targetFrames: 3, highFrames: 5, maxFrames: 25, comfort: this.pauses },
-    });
-    this.playback.port.onmessage = (e) => { if (e.data.stat && e.data.playing) this.buffered = e.data.queued; };
-    this.playback.connect(ctx.destination);
-    this.nodes = [source, capture, silent, this.playback];
+    this.far.open();
+    this.far.comfort(this.pauses);
+    this.nodes = [source, capture, silent];
   }
 
   stop() {
     this.turn = null;
     this.starting = null;
     clearInterval(this.asking);
-    for (const c of [this.encoder, this.decoder]) if (c && c.state !== 'closed') c.close();
+    if (this.encoder && this.encoder.state !== 'closed') this.encoder.close();
+    for (const far of [this.far, ...this.voices.values()]) far.close();
     for (const n of this.nodes) n.disconnect();
     if (this.stream) this.stream.getTracks().forEach((t) => t.stop());
     if (this.ctx) this.ctx.close();
@@ -222,7 +311,18 @@ export class CallAudio {
   // is left out here is filled with a soft noise there, and the other way around.
   leaveOutSilence(on) {
     this.pauses = on;
-    if (this.playback) this.playback.port.postMessage({ comfort: on });
+    this.far.comfort(on);
+  }
+
+  // group says whose voices there are in a group call, by their slots. Whoever is
+  // not among them is not heard.
+  group(slots) {
+    this.slots = new Set(slots);
+    for (const [slot, far] of this.voices) {
+      if (this.slots.has(slot)) continue;
+      far.close();
+      this.voices.delete(slot);
+    }
   }
 
   // session tells the system that this is a telephone call, which is the only
@@ -274,13 +374,13 @@ export class CallAudio {
     data.close();
   }
 
-  // talking is who is. The other side is judged by its sound, because an outside
-  // line also sends silence.
+  // talking is who is: we, the other side, and in a group call which slots.
   talking() {
     const now = performance.now();
     return {
       me: this.up && !this.muted && !!this.voice && this.voice.left > 0 && now - this.micHeardAt < 250,
-      them: this.up && !!this.theirVoice && this.theirVoice.left > 0 && now - this.theirAt < 250,
+      them: this.up && this.far.talking(),
+      slots: new Set([...this.voices].filter(([, far]) => far.talking()).map(([slot]) => slot)),
     };
   }
 
@@ -305,9 +405,10 @@ export class CallAudio {
   // ---- the delay ----
 
   // ask finds out how long the way there and back is. The question waits
-  // wherever the audio waits. The telephone network has nobody to answer it.
+  // wherever the audio waits. The telephone network has nobody to answer it, and in
+  // a group there is no single other side.
   ask() {
-    if (this.codec !== 'opus') return;
+    if (this.codec !== 'opus' || this.slots) return;
     this.askSeq = ((this.askSeq || 0) + 1) >>> 0;
     this.asked.set(this.askSeq, performance.now());
     if (this.asked.size > 10) this.asked.delete(this.asked.keys().next().value);
@@ -340,7 +441,7 @@ export class CallAudio {
     // The middle one, so that a single hiccup does not show.
     const trip = [...this.trips].sort((a, b) => a - b)[this.trips.length >> 1];
     const speaker = ((this.ctx.baseLatency || 0) + (this.ctx.outputLatency || 0)) * 1000;
-    return Math.round(trip / 2 + (1 + this.buffered) * this.settings.frameMs + speaker);
+    return Math.round(trip / 2 + (1 + this.far.buffered) * this.settings.frameMs + speaker);
   }
 
   receive(buf) {
@@ -350,55 +451,24 @@ export class CallAudio {
     if (type === ASK) this.measure(REPLY, view.getUint32(1));
     if (type === REPLY) this.replied(view.getUint32(1));
     if (type === ASK || type === REPLY || buf.byteLength === 5) return;
-    const codec = Object.keys(TYPES).find((name) => TYPES[name] === type);
-    if (!codec || (codec === 'opus' && this.decoder.state !== 'configured')) return;
-    const seq = view.getUint32(1);
-    let gap = false;
-    if (this.lastSeq !== null) {
-      const step = (seq - this.lastSeq) >>> 0;
-      if (step === 0) return;
-      if (step > 0x7fffffff) {
-        // Late, and then there is no place for it any more. Very late, and it
-        // is the numbering that has begun again.
-        if (((this.lastSeq - seq) >>> 0) < 1000) return;
-      } else if (step > 1 && step <= 1000) {
-        this.lost += step - 1;
-        gap = true;
-      }
-    }
-    this.lastSeq = seq;
-    this.heard++;
-    if (codec !== 'opus') {
-      const pcm = this.law(codec, 'in').decode(new Uint8Array(buf, 5));
-      this.play(pcm, gap);
+    if (type === VOICE) {
+      this.hear(view.getUint8(1), buf);
       return;
     }
-    // The end of a gap is smoothed over in the jitter buffer, which the packet
-    // reaches by way of the decoder. The timestamp is what ties them together.
-    if (gap) {
-      if (this.gaps.size > 50) this.gaps.clear();
-      this.gaps.add(this.rxAt);
+    const codec = Object.keys(TYPES).find((name) => TYPES[name] === type);
+    if (codec && !this.slots) this.far.take(codec, view.getUint32(1), new Uint8Array(buf, 5));
+  }
+
+  // hear is audio in a group call.
+  hear(slot, buf) {
+    if (!this.slots || !this.slots.has(slot) || buf.byteLength < 7) return;
+    let far = this.voices.get(slot);
+    if (!far) {
+      far = new Far(this);
+      far.open();
+      this.voices.set(slot, far);
     }
-    const duration = this.settings.frameMs * 1000;
-    this.decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: this.rxAt, duration, data: buf.slice(5) }));
-    this.rxAt += duration;
-  }
-
-  decoded(data) {
-    const options = { planeIndex: 0, format: 'f32-planar' };
-    const pcm = new Float32Array(data.allocationSize(options) / 4);
-    data.copyTo(pcm, options);
-    const gap = this.gaps.delete(data.timestamp);
-    data.close();
-    this.play(pcm, gap);
-  }
-
-  play(pcm, gap) {
-    if (!this.playback) return;
-    if (!this.theirVoice) this.theirVoice = new Voice(this.settings.frameMs);
-    this.theirVoice.speaking(decibels(pcm));
-    this.theirAt = performance.now();
-    this.playback.port.postMessage({ pcm, gap }, [pcm.buffer]);
+    far.take('opus', new DataView(buf).getUint32(2), new Uint8Array(buf, 6));
   }
 
   // poor reports whether much was lost since it was last asked.

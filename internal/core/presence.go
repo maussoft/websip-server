@@ -94,6 +94,7 @@ func (h *Hub) blocked(number, other string) {
 			}
 		}
 	}
+	h.blockedInRoom(number, other)
 	c := h.calls[number]
 	if c == nil || c.other(number) != other || !h.accounts.HasBlocked(number, other) {
 		return

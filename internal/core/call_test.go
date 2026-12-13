@@ -400,12 +400,18 @@ func TestDeletingAnAccountEndsItsCall(t *testing.T) {
 }
 
 func TestASlowListenerLosesAudioRatherThanGettingLate(t *testing.T) {
-	s := &session{audio: make(chan []byte, 3), closed: make(chan struct{})}
+	s := &session{audio: newAudioQueue(3), closed: make(chan struct{})}
+	s.sendAudio(1, opus(200)) // somebody else in a group call, who says one thing
 	for i := byte(0); i < 10; i++ {
-		s.sendAudio(opus(i))
+		s.sendAudio(0, opus(i))
 	}
-	if first := <-s.audio; first[4] != 7 {
-		t.Errorf("the oldest one kept is %d, want 7", first[4])
+	for _, want := range []byte{200, 7, 8, 9} {
+		if frame := s.audio.pop(); frame == nil || frame[4] != want {
+			t.Errorf("got %v, want %d", frame, want)
+		}
+	}
+	if s.audio.pop() != nil {
+		t.Error("more was kept than there is room for")
 	}
 }
 

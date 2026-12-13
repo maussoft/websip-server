@@ -5,7 +5,7 @@
 // closing the page. Only the account and the contacts are kept.
 
 const MAX_TEXT = 4000;
-const TYPING_LASTS = 5000;
+export const TYPING_LASTS = 5000;
 const TYPING_EVERY = 3000;
 const RETRY_AFTER = 15000;
 const JOIN_WITHIN = 70000; // the server gives up on a file after a minute
@@ -54,9 +54,36 @@ export const clock = (ms) => {
   return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
 };
 
+export function size(n) {
+  for (const unit of ['bytes', 'kB', 'MB']) {
+    if (n < 1000) return (unit === 'bytes' || n >= 100 ? Math.round(n) : n.toFixed(1)) + ' ' + unit;
+    n /= 1000;
+  }
+  return n.toFixed(1) + ' GB';
+}
+
+// stamp is a moment as it is in a saved chat, the same in every language.
+const stamp = (at) => {
+  const d = new Date(at), two = (n) => String(n).padStart(2, '0');
+  return { day: d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate()), time: two(d.getHours()) + ':' + two(d.getMinutes()) };
+};
+
+// told is an item of a chat as text.
+function told(i) {
+  if (i.kind === 'note') return i.text;
+  if (i.kind === 'call') return i.label + (i.lasted ? ' · ' + i.lasted : '');
+  if (i.kind === 'file') {
+    const end = { offered: i.mine ? 'waiting' : 'not accepted yet', moving: i.mine ? 'sending' : 'receiving',
+      done: i.mine ? 'sent' : 'received', failed: i.mine ? 'not sent' : 'not received', cancelled: 'cancelled' }[i.stage];
+    return 'File: ' + i.name + ' (' + size(i.size) + ', ' + end + ')';
+  }
+  if (!i.mine || i.copy || i.state === 'delivered') return i.text;
+  return i.text + (i.state === 'failed' ? ' (not sent: ' + i.why + ')' : ' (not delivered yet)');
+}
+
 const bytes = (s) => new TextEncoder().encode(s).length;
 
-function randomHex(n) {
+export function randomHex(n) {
   const b = crypto.getRandomValues(new Uint8Array(n));
   return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
@@ -351,6 +378,33 @@ export class Model {
     return chat;
   }
 
+  // transcript is a chat as a text file, for somebody who wants to keep it. Every
+  // line of a message after the first is indented, so that nobody can write
+  // something that looks like a message of somebody else.
+  transcript(number) {
+    const chat = this.chats.get(number);
+    const now = stamp(this.now());
+    const lines = [...this.titleOf(number), 'Saved on ' + now.day + ' at ' + now.time];
+    let day = '';
+    for (const i of chat ? chat.items : []) {
+      const at = stamp(i.at);
+      if (at.day !== day) lines.push('', day = at.day, '');
+      const by = i.kind === 'call' || i.kind === 'note' ? '' : (i.mine ? this.account.username : this.sayer(number, i)) + ': ';
+      lines.push('[' + at.time + '] ' + by + told(i).split(/\r\n|[\n\r\v\f\x85\u2028\u2029]/).join('\n        '));
+    }
+    return { name: 'websip ' + this.fileNameOf(number) + ' ' + now.day + ' ' + now.time.replace(':', '') + '.txt', text: lines.join('\n') + '\n' };
+  }
+
+  // titleOf, fileNameOf and sayer are what a saved chat says of who is in it.
+  titleOf(number) {
+    const name = this.name(number), label = this.label(number);
+    return ['Chat of ' + this.account.username + ' with ' + name + (name === label ? '' : ' (' + label + ')')];
+  }
+
+  fileNameOf(number) { return this.label(number); }
+
+  sayer(number) { return this.name(number); }
+
   // undelivered is what this device still has to see to. What was said on
   // another device is up to that one.
   undelivered(number) {
@@ -379,17 +433,20 @@ export class Model {
     sent.then(() => {
       if (item.state === 'sending') item.state = 'sent';
       this.on.changed();
-    }, (e) => {
-      if (item.state === 'delivered' || e.code === 'offline') return;
-      if (e.code === 'limit' || e.code === 'failed') {
-        this.retryLater(number);
-        return;
-      }
-      item.state = 'failed';
-      item.why = e.message;
-      if (item.kind === 'file') this.endFile(item, 'failed');
-      this.on.changed();
-    });
+    }, (e) => this.refused(number, item, e));
+  }
+
+  // refused is the server not taking something, for now or at all.
+  refused(number, item, e) {
+    if (item.state === 'delivered' || e.code === 'offline') return;
+    if (e.code === 'limit' || e.code === 'failed') {
+      this.retryLater(number);
+      return;
+    }
+    item.state = 'failed';
+    item.why = e.message;
+    if (item.kind === 'file') this.endFile(item, 'failed');
+    this.on.changed();
   }
 
   // flush sends again all that has not been confirmed. The other side shows a
@@ -410,8 +467,12 @@ export class Model {
     const now = this.now();
     if (!this.chats.has(number) || now - (this.lastTyping.get(number) || 0) < TYPING_EVERY) return;
     this.lastTyping.set(number, now);
-    this.net.tell({ type: 'typing', to: number });
+    this.tellTyping(number);
   }
+
+  tellTyping(number) { this.net.tell({ type: 'typing', to: number }); }
+
+  forget(number) { this.net.tell({ type: 'forget', to: number }); }
 
   isTyping(number) {
     const chat = this.chats.get(number);
@@ -423,13 +484,14 @@ export class Model {
     const chat = this.chats.get(number);
     if (this.call && this.call.number === number) this.hangUp();
     if (!chat) return;
-    if (this.undelivered(number).length) this.net.tell({ type: 'forget', to: number });
+    const waiting = this.undelivered(number).length > 0;
     for (const f of this.files(number)) this.cancelFile(number, f);
     clearTimeout(this.retrying.get(number));
     this.retrying.delete(number);
     this.lastTyping.delete(number);
     chat.items.length = 0;
     this.chats.delete(number);
+    if (waiting) this.forget(number);
     this.on.changed();
   }
 
@@ -535,8 +597,8 @@ export class Model {
   }
 
   // attention counts something as unread, unless it is being looked at.
-  attention(chat, kind) {
-    const seen = this.on.alert(chat.number, kind);
+  attention(chat, kind, from = chat.number) {
+    const seen = this.on.alert(chat.number, kind, from);
     if (!seen) chat.unread++;
   }
 
@@ -816,16 +878,18 @@ export class Model {
     }, 2000);
   }
 
+  lasting(since) { return clock(this.now() - since); }
+
   endCall(reason, here = false, detail = '') {
     const call = this.call;
     if (!call) return;
     const was = call.state;
     this.drop();
-    const lasted = was === 'up' ? clock(this.now() - call.since) : '';
+    const lasted = was === 'up' ? this.lasting(call.since) : '';
     const missed = was === 'incoming' && !here;
     const elsewhere = missed && reason === 'elsewhere';
     let label;
-    if (was === 'up') label = reason === 'failed' ? 'Call lost' : reason === 'moved' ? 'Call moved' : 'Voice call';
+    if (was === 'up') label = reason === 'failed' ? 'Call lost' : reason === 'moved' ? 'Call moved' : call.group ? 'Group call' : 'Voice call';
     else if (elsewhere) label = 'Answered on another device';
     else if (missed) label = reason === 'declined' ? 'Declined call' : 'Missed call';
     else if (was === 'incoming') label = 'Declined call';
@@ -835,7 +899,7 @@ export class Model {
       }[reason] || 'Call failed' + (detail ? ' (' + detail + ')' : '');
     }
     const chat = this.add(call.number, { kind: 'call', label, lasted, missed: label === 'Missed call' });
-    if (label === 'Missed call') this.attention(chat, 'missed');
+    if (label === 'Missed call') this.attention(chat, 'missed', call.from);
   }
 
   // drop is the end of a call without a trace of it in the chat.

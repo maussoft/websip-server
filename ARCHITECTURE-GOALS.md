@@ -7,8 +7,8 @@ describes the target rather than today's code. The distance between the two is
 listed under [Where we are now](#where-we-are-now).
 
 **Every message is ephemeral.** Websip carries conversations and does not keep
-them. Messages and call history are held only by the clients of the two people, and
-each client removes its copy when the 1-on-1 chat is closed there. This is by design, for
+them. Messages and call history are held only by the clients of the people in the chat, and
+each client removes its copy when the chat is closed there. This is by design, for
 all messages, with no setting to change it. [Goal
 10](#10-every-message-is-ephemeral) says exactly what that means.
 
@@ -73,6 +73,8 @@ what the provider sent, and calls to and from ordinary phone numbers work with i
 The server knows as little as it can and keeps it for as short as it can. No
 trackers, analytics or third-party assets. Files are never stored on the server,
 and messages are held only by the clients, until the chat is closed (goal 10).
+Who is in a group is not stored either: the server sees it pass by with each message,
+and remembers it only for as long as a group call lasts.
 What must be kept, such as accounts, is in one file that only the server can
 read, and is deleted with the account. Backups of it are to be encrypted.
 An email address is used for verification and recovery only, and is never shown to
@@ -86,7 +88,8 @@ page, and deleting an account removes all of it.
 Enter an email address, confirm it, choose a username, and you can call and be
 called. Nobody sees a SIP address, password or server setting unless they go
 looking for one. Adding somebody is done by entering their username, which the
-server looks up.
+server looks up. A group is started by choosing people, and nobody has to accept
+an invitation.
 
 Behind a username is a number that never changes: three digits for the server and
 six random ones. Everything goes by that number and no client shows it, so that a
@@ -104,7 +107,9 @@ minutes, without help.
 
 No account exists before its email address has been verified. Requests for
 verification are rate limited per address and per network, and accounts have
-limits on how much they can call and send.
+limits on how much they can call and send. A group has at most eight people, so
+that one message or call never reaches more than seven others, and each person
+that a group call rings counts as a call.
 
 Calls to the telephone network cost money, but never that of the administrator:
 they only go over a line that somebody brought, at that person's cost. The server
@@ -122,12 +127,17 @@ Calls between our own clients use Opus, wideband or better, from end to end. The
 server passes the audio on and never transcodes. Delay must not build up during
 a call: after a hiccup the client drops late audio and catches up.
 
+That holds for a group call as well. The server passes each voice on to everybody
+else without mixing, and each client mixes what it receives. Nothing is sent
+while somebody is silent, so a group call costs about as much as the one or two
+people who are talking, and not more because the group is larger.
+
 Calls to the telephone network use whatever codec the provider supports, with G.711
 as the common denominator.
 
 *Met when:* a call between two clients on a decent connection sounds clearly
-better than an ordinary phone call, and the delay at the end of an hour is the
-same as at the start.
+better than an ordinary phone call, the delay at the end of an hour is the
+same as at the start, and both are also true for eight people in a group.
 
 ### 9. Files are streamed, never stored
 
@@ -143,6 +153,9 @@ been received completely is never deleted by closing a chat, but the client
 forgets about it: the list of files belongs to the chat and disappears with it.
 No record is kept of which files were sent or received, or with whom.
 
+Files go between two people. In a group there are none for now, because each
+member would need a transfer of their own, and the client does not offer it there.
+
 If the receiver is offline, the transfer waits for them while the chat is open.
 That is a consequence of not storing files, and the client should say so
 plainly.
@@ -152,8 +165,8 @@ server's disk has never seen a byte of it.
 
 ### 10. Every message is ephemeral
 
-A 1-on-1 chat is either open or closed. Messages and call history are held only
-by the two clients, for as long as the chat is open, and are removed when it is
+A chat is either open or closed. Messages and call history are held only
+by the clients of the people in it, for as long as the chat is open, and are removed when it is
 closed. This is by design.
 
 Open and closed are states of the chat, not of a window or a screen. A chat
@@ -163,6 +176,13 @@ minimising the app does not close it. Each client has its own state and removes
 its own copy, so one side may still have the chat open after the other has
 closed it. Opening a chat with the same person again starts empty.
 
+A group is a chat with up to eight people, and as ephemeral as any other. The
+server does not know it: who is in it is held by the clients too. Closing a
+group also leaves it, and the others are told, because otherwise every message
+between them would open it again. Only whoever started the group can add and
+remove people and change its name, and only until they close it or reload the
+page. [GROUPS.md](GROUPS.md) says how this works.
+
 Calls are part of the chat. A call, answered or missed, opens a chat if there is
 none yet and is shown in it, so a missed call stays visible until that chat is
 closed. The client keeps no call history outside the chats.
@@ -171,7 +191,8 @@ A running call is shown as a bar in its chat, not as a screen of its own, so
 that people can read, type and send files while they talk. An incoming call uses
 the same bar, with buttons to answer or decline, in the chat that it opens.
 Closing the chat ends the call, or declines it if it is still ringing, and the
-client says so before closing.
+client says so before closing. A group call rings for everybody in the group and
+can be joined for as long as it lasts. Leaving it does not end it for the others.
 
 The client lists the open chats above the other contacts, so that people can see
 which conversations still exist, and every open chat has a clear action to close
@@ -181,13 +202,19 @@ The server only passes messages on. It never stores them, and they do not appear
 in its logs or traces. The client holds them in memory and does not write them
 to disk, so that a crash leaves nothing behind either. Quitting or reloading the
 client closes all its chats. There is no history of messages, calls or files,
-and no search, backup, export or sync to another device, and a removed message
-cannot be recovered by anyone, including the administrator.
+and no search, backup or sync to another device, and a removed message cannot be
+recovered by anyone, including the administrator.
+
+People can save an open chat as a text file. That is something they do
+themselves, for one chat at a time, and the client never does it by itself or
+suggests it. The file is theirs from then on: the client does not know of it
+afterwards, and closing the chat does not remove it. The other person is not
+told, as they would not be of a copy or a screenshot.
 
 A message to somebody who is offline waits in the sender's open chat, and is
 delivered once both are online. If the sender closes the chat first, the message
 is gone and was never delivered. The client shows the difference between waiting
-and delivered, and warns before closing a chat with messages still waiting
+and delivered, and in a group who it is still waiting for, and warns before closing a chat with messages still waiting
 wherever the platform allows it.
 
 A push notification says that there is a message and who it is from, but never
@@ -235,10 +262,16 @@ by itself, so the key would be on the same machine and protect nothing there.
 calls to the telephone network are encrypted only as far as the server. The
 client must not suggest otherwise.
 
+**Groups and a server that knows little.** A server that kept the groups could
+let anybody manage them, and would know who talks to whom long after the
+conversation. So the clients keep them, and a group can no longer be changed once
+whoever started it is gone. Starting a new one with the same people is the way on.
+
 ## Where we are now
 
 The messenger runs at ws.belfabriek.app since 13 December 2026. It replaced the
-old telephone, and nothing of that was converted.
+old telephone, and nothing of that was converted. Group chat and group calls are
+built and tested, and come with the next deploy.
 
 | Goal | Today | Still needed |
 | --- | --- | --- |
@@ -246,12 +279,12 @@ old telephone, and nothing of that was converted.
 | 2. One client | Web app, plus a Wails v2 desktop app that loads the hosted site and builds for Windows, macOS and Linux | A release of the desktop app that goes with the messenger, after trying it on Windows and macOS. Then iOS and Android, and a choice of server in the app instead of a fixed address |
 | 3. Port 443 | Signalling, call audio, messages and files over WebSocket on TCP 443 | A test from a network that allows nothing else |
 | 4. Standards | Our own documented protocol between client and server. SIP, SDP and RTP for an outside line, which is a SIP account that somebody brings for their own account. Web Push for notifications | A test of the outside line with real providers |
-| 5. Privacy | State file that only the server can read, deleting an account removes everything in it, and no third-party assets. Resend sees the email addresses and codes | Retention rules for accounts that nobody uses, encrypted backups, end-to-end encryption of calls and messages |
+| 5. Privacy | State file that only the server can read, without groups in it, deleting an account removes everything in it, and no third-party assets. Resend sees the email addresses and codes | Retention rules for accounts that nobody uses, encrypted backups, end-to-end encryption of calls and messages |
 | 6. Onboarding | A username for a confirmed email address, several devices on one account, changing the username and the address, and adding people by username | Trying it on people who have never heard of SIP |
-| 7. Abuse | No account without a confirmed address, limits on codes and new accounts per address and per network, and on calls and messages per account. Outside calls only go over a line somebody brought, at their own cost, and the client says to set a spending limit at the provider | A limit on how much can be sent in files |
-| 8. Audio | Wideband Opus from end to end at 16 kbit/s, without transcoding. Late audio is dropped, and the client shows the delay. G.711 on outside lines | A listening test, and measuring the delay over an hour |
-| 9. Files | Streamed through the server on a connection of their own, encrypted end to end, accepted before anything is sent, and limited to 1 Mbit/s for each file unless set otherwise | A test with a file larger than memory, because the browser holds what it received until it is complete, and measuring what files do to a call |
-| 10. Ephemeral messages | Chats and calls in the memory of the client only, removed when the chat is closed. The server does not store or log messages, and the client says so during onboarding | Checking on every platform that nothing is left behind, system notifications included |
+| 7. Abuse | No account without a confirmed address, limits on codes and new accounts per address and per network, and on calls and messages per account. At most eight people in a group. Outside calls only go over a line somebody brought, at their own cost, and the client says to set a spending limit at the provider | A limit on how much can be sent in files |
+| 8. Audio | Wideband Opus from end to end at 16 kbit/s, without transcoding. Late audio is dropped, and the client shows the delay. G.711 on outside lines. Group calls for up to eight, mixed by each client | A listening test, also with several people on speakers, and measuring the delay over an hour, also with eight people and on older phones |
+| 9. Files | Streamed through the server on a connection of their own, encrypted end to end, accepted before anything is sent, and limited to 1 Mbit/s for each file unless set otherwise. Not in groups | A test with a file larger than memory, because the browser holds what it received until it is complete, and measuring what files do to a call |
+| 10. Ephemeral messages | Chats and calls in the memory of the client only, removed when the chat is closed. Groups work the same way, and the server does not know them. It does not store or log messages, and the client says so during onboarding | Checking on every platform that nothing is left behind, system notifications included |
 
 Mobile is the largest risk. Wails v2 has no mobile support, and in v3 it is
 marked experimental. Before committing to it, we should build a small app that
@@ -265,12 +298,15 @@ Wails.
 - Scaling one installation across several servers.
 - Storing messages on the server, or keeping messages or call history in a
   client after the chat is closed. That rules out any history, search, backup
-  and sync between devices.
+  and sync between devices. Saving an open chat as a text file is up to its user.
 - Storing files on the server for later delivery.
 - Calls or messages between users of different installations, for now. Numbers
   begin with the server they are on, and the settings have a list of servers, so
   that it can be added. [FEDERATION.md](FEDERATION.md) has what is in the way.
 - Transcoding audio on the server.
 - Direct connections between clients, for now.
+- Groups of more than eight people, and public channels that people can find and join.
+- Files in groups, and outside lines in group calls, for now.
+- Video and screen sharing. Websip is for chat and telephony.
 - A telephone line of the server's own, for all its users. People bring their own.
 - Emergency calls. The client must say that it cannot make them.

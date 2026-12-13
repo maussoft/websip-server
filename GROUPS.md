@@ -1,14 +1,15 @@
 # Group chat and group calls
 
-A chat and a call are between two people now. This is a proposal for more than
-two. Nothing of it is built. What still has to be decided is at the end.
+This is how a chat and a call with more than two people work, and why. Both are
+built. The exact messages are in [PROTOCOL.md](PROTOCOL.md#groups), and what was
+decided on the way is at the end.
 
 ## In short
 
 - A group is a chat with more people in it, and is as ephemeral as any other. It
   exists on the devices that have it open, and the server does not know it.
 - A group has at most 8 people. Whoever starts it is the owner, and only the owner
-  can add and remove people.
+  can add and remove people and give the group a name.
 - A message goes to the server once, which passes it on to each member.
 - A group call is opened from a group chat. The server passes the audio of
   everybody on to everybody else, and does not mix or transcode it. Each client
@@ -39,13 +40,13 @@ they get it from somebody else. So the device of the owner makes a key pair for
 the group (ECDSA P-256, which every browser has) and signs each list:
 
     {"id": "g7Qx...", "pub": "...", "version": 3, "owner": "100482913",
-     "members": ["100482913", "100100456", "100100789"], "sig": "..."}
+     "name": "Friday layout", "members": ["100482913", "100100456", "100100789"], "sig": "..."}
 
 `id` is the SHA-256 of `pub`, so nobody can sign for a group with another key.
 `sig` covers everything else in it. A client:
 
-- ignores a list with a wrong signature, with more than 8 members, or with another
-  owner than before
+- ignores a list with a wrong signature, with more than 8 members, with a name of
+  more than 40 characters, or with another owner than before
 - keeps the one with the highest `version`, whoever it came from
 - sends the list it has with every message, so that somebody who missed a change
   hears of it from the first one who writes
@@ -62,7 +63,7 @@ says that they were removed and cannot write there any more. What they have seen
 stays on their device until they close the chat.
 
 **When the owner is gone** the list stays as it is. The group goes on, people can
-still leave, and nobody can be added or removed. That happens when the owner
+still leave, nobody can be added or removed, and the name stays. That happens when the owner
 closes the group, and also when they reload the page or quit the app, as the key
 is only in the memory of the device that started the group, like the chat itself.
 For another list somebody starts a new group, which the client can fill in with
@@ -93,9 +94,22 @@ add them again, which opens the group for them again. Whoever does not want that
 can block the owner: a client does not open a group whose owner is blocked, also
 not when the message comes from another member.
 
-A group has no name of its own. It is shown as the people in it, such as `jan,
-dmitri and 2 others`, each with the name they have on this device. That also
-means that nobody can give a group a name to insult or mislead people with.
+### The name
+
+Without a name a group is shown as the people in it, such as `jan, dmitri and 2
+others`, each with the name they have on this device. The owner can give it a
+name, when starting it or later, and can take it away again. It has at most 40
+characters, without line breaks or other control characters.
+
+The name is in the signed list, so only the owner can change it, and a change is
+a new `version` that travels as a `group-list`. Without a name the field is left
+out. The others see in the chat who changed it and to what. The server passes the
+name on and does not keep it, like the text of a message.
+
+A name can insult or mislead: a group can be called after somebody who is not in
+it. So the client never shows it alone as if it were a person. The list of
+contacts has the icon of a group before it, and the chat has the people under it.
+Whoever does not like the name can leave.
 
 ### Who sees what
 
@@ -112,26 +126,27 @@ somebody you blocked is in the group, and you can leave it.
 
 ### Sending
 
-`to` becomes a list, and `group` is new:
+A message has a list of `numbers` in place of `to`, and `group` is new:
 
     sender    {"type": "message", "id": 8, "msg": "m1", "text": "hello",
-               "to": ["100100456", "100100789"],
+               "numbers": ["100100456", "100100789"],
                "group": {"id": "g7Qx...", "version": 3, "members": [...], ..., "sig": "..."}}
     server    {"type": "ok", "re": 8, "gone": []}
 
     receiver  {"type": "message", "from": "100482913", "username": "mara", "msg": "m1", "text": "hello",
                "group": {...}, "usernames": [...]}
 
-`to` is apart from `members` because a message may have to be sent again to one
+`numbers` is apart from `members` because a message may have to be sent again to one
 of them only. `gone` has the numbers that no longer have an account, so that one
 deleted account does not fail the message for the rest. `usernames` is filled in
 by the server, in the order of `members`, as it does for the sender now.
 
-The server checks the signature, that there are at most 8 members, that the sender
-is one of them, and that everybody in `to` is. It does not remember any of it, so
+The server checks the signature, that there are at most 8 members, that the name
+is not too long, that the sender is one of them, and that everybody in `numbers` is. It does not remember any of it, so
 it cannot tell that a list is an old one. The clients can.
 
-The other devices of the sender get one `sent`, with the same `group`.
+The other devices of the sender get the same message, with their own number as
+`from`.
 
 ### Waiting and delivered
 
@@ -150,12 +165,12 @@ sends it only for people for whom nothing else is waiting.
 
 ### Other messages
 
-    {"type": "typing", "to": [...], "group": {"id": "g7Qx..."}}
-    {"type": "group-leave", "to": [...], "group": {"id": "g7Qx..."}}
-    {"type": "group-list", "msg": "m2", "to": [...], "group": {...}}
+    {"type": "typing", "numbers": [...], "group": {"id": "g7Qx..."}}
+    {"type": "group-leave", "numbers": [...], "group": {"id": "g7Qx..."}}
+    {"type": "group-list", "msg": "m2", "numbers": [...], "group": {...}}
 
 `group-list` is a new list from the owner. It travels like a message, so it is
-confirmed with `received` and waits for somebody who is offline. `to` can have the
+confirmed with `received` and waits for somebody who is offline. `numbers` can have the
 people who were removed, for which the server has to allow the owner to write to
 somebody who is not a member. It counts towards the same limits as a message.
 
@@ -168,8 +183,8 @@ chat between two: the client sends it at most every three seconds, and it wears
 off after five. The chat shows `Ama is typing`, `Ama and Dmitri are typing` or
 `3 people are typing`. A message from somebody ends it for them.
 
-A notification says who wrote and that it is in a group, and nothing about who
-else is in it.
+A push notification says who wrote, as for any message. One from an open page adds
+that it is in a group, and neither says its name or who else is in it.
 
 ## Group calls
 
@@ -213,27 +228,28 @@ on a small server. The limit of 8 comes from there.
 
 ### Ringing and joining
 
-    caller  {"type": "call", "id": 4, "to": ["100100456", "100100789"], "group": {...}}
+    caller  {"type": "call", "id": 4, "numbers": ["100100456", "100100789"], "group": {...}}
     server  {"type": "ok", "re": 4, "call": "c81f", "slot": 0}
 
-    member  {"type": "incoming", "call": "c81f", "from": "100482913", "username": "mara", "group": {...}}
     member  {"type": "join", "id": 9, "call": "c81f"}
-    server  {"type": "ok", "re": 9, "slot": 2}
+    server  {"type": "ok", "re": 9, "call": "c81f", "slot": 2}
 
-    all     {"type": "call-people", "call": "c81f", "people": [
-               {"number": "100482913", "username": "mara", "slot": 0, "muted": false},
-               {"number": "100100789", "username": "jan", "slot": 2, "muted": true}]}
+    all     {"type": "group-call", "call": "c81f", "from": "100482913", "username": "mara", "group": {...},
+             "people": [{"number": "100482913", "slot": 0, "muted": false},
+                        {"number": "100100789", "slot": 2, "muted": true}],
+             "ringing": ["100100456"]}
 
     member  {"type": "mute", "call": "c81f", "muted": true}
     others  {"type": "mute", "call": "c81f", "number": "100100789", "muted": true}
 
 - It rings for everybody, on all their devices, for 30 seconds. The first who
   joins makes the call `up`, and for the others it goes on ringing.
-- `call-people` goes to every member who may know of the call, each time somebody
-  joins or leaves. That is what puts `Join` in the group chat of those who are not
+- `group-call` is the only thing that says how a call is. It goes to every member who
+  may know of it, each time something about it changes, and a client rings when it
+  finds itself in `ringing`. That is also what puts `Join` in the group chat of those who are not
   in it, for as long as the call lasts.
 - `mute` is as in a call between two, and goes to everybody who is in the call.
-  Whoever joins later finds it in `call-people`.
+  Whoever joins later finds it in `group-call`.
 - `hangup` is leaving the call, and not ending it. `decline` stops the ringing for
   that account, which can still join later.
 - The call ends when one person is left and it rings for nobody. If nobody joined
@@ -254,7 +270,7 @@ memory with the call, like the two ends of a call now, and not in the state file
 or the log.
 
 Somebody who blocked the caller does not hear it ring, and is not told of the
-call. If another member starts it, both can be in it and they hear each other.
+call. To the others it rings for them like for anybody who does not answer. If another member starts it, both can be in it and they hear each other.
 Leaving out one voice for one listener would make a conversation that nobody can
 follow. The client shows who is in the call before joining.
 
@@ -279,10 +295,10 @@ loss. The first frame after a pause fills the jitter buffer again.
 
 ### In the client
 
-`CallAudio` in `web/audio.js` is one microphone and one voice. It has to be split:
+`web/audio.js` is in two parts:
 
-- one side that sends: microphone, meter, encoder
-- for each person a voice of their own: decoder, sequence numbers, jitter buffer,
+- `CallAudio`, the side that sends: microphone, meter, encoder
+- `Far`, for each person a voice of their own: decoder, sequence numbers, jitter buffer,
   and a loudness to show who is talking
 
 All voices go into the same audio context, which mixes them, so that the echo
@@ -290,26 +306,23 @@ canceller of the browser hears everything that comes out of the speaker. Eight
 people with open speakers is still the hardest case for it.
 
 `playback-processor.js` counts an underrun each time its queue is empty, and
-silence causes that all the time. It fills each pause with a soft noise, and with
-a voice for each person that has to become one noise for the whole call. Nothing uses that count now, and it cannot be
-used to tell whether a connection is poor. A voice also has to be removed when
-somebody leaves.
+silence causes that all the time, so that count cannot tell whether a connection
+is poor. It fills pauses with a soft noise. In a group that would add up, so there
+is one noise for the whole call and the voices have none.
 
 The delay is shown for two people, by sending a question to the other side. In a
-group there is no single other side. The server can answer those questions itself,
-which gives the delay to the server. The client had better show only whether the
+group there is no single other side, so the client shows only whether the
 connection is poor.
 
 ### In the server
 
 `call` in `internal/core/call.go` has a caller and a callee all through it, and
-outside lines are built on that. A group call should be a type of its own beside
-it, with `Hub.calls` still saying which call an account is in.
+outside lines are built on that. A group call is a type of its own beside it, `room`
+in `internal/core/room.go`. `Hub.joined` says which one an account is in, as
+`Hub.calls` does for calls between two.
 
-The queue of audio for a client drops the oldest frame when it is full. It is
-sized for one voice. With seven of them it has to be larger, or they push each
-other out, and it should drop per voice, or one loud person costs the others
-their words. Every client has its own queue, so one with a slow connection misses
+The queue of audio for a client drops the oldest frame when it is full. There is
+one for each voice, or one loud person would cost the others their words. Every client has its own queue, so one with a slow connection misses
 audio and holds up nobody else.
 
 ### On the screen
@@ -324,7 +337,7 @@ says so first. Muting is the same button.
 A group lets one request reach seven people, on up to ten devices each.
 
 - A message in a group counts once for what an account may send, because the size
-  of the group limits what it can do. A person in `to` who does not exist counts
+  of the group limits what it can do. A member who does not exist counts
   towards unknown numbers, or groups become a way to try numbers seven at a time.
 - Starting a group call counts as one call for each person it rings.
 - Notifications stay limited for each sender and receiver.
@@ -340,7 +353,7 @@ a group it would be a separate transfer for each person, all sent by the sender:
 a file of 100 MB for seven people is 700 MB to send. A server that copies it would
 need one key for all and has to go at the pace of the slowest receiver.
 
-At first there are no files in a group, and the client says to send them in a chat
+There are no files in a group for now, and the client says to send them in a chat
 between two. Separate transfers can come later, with the total size shown before
 sending.
 
@@ -349,34 +362,23 @@ sending.
 Calls and messages are not encrypted end to end yet, so in a group the server can
 read and hear them as well. Nothing here may make that harder to add. Messages
 can be encrypted once for each member, for which `text` then becomes one text for
-each number in `to`. Audio can have one key per call, given to everybody over
+each number in `numbers`. Audio can have one key per call, given to everybody over
 those messages. The server only needs the slot and the sequence number, and can
 pass on the rest without reading it. This is another reason not to mix on the
 server.
 
-## What else changes
-
-- The version of the protocol goes up by one, and all clients reload.
-- `ARCHITECTURE-GOALS.md` speaks of 1-on-1 chats and of two clients, in the
-  introduction and in goal 10. It has to say that closing a group leaves it.
-- The text about privacy in the client has to say that messages are gone when
-  everybody in the group has closed it, and not when you have.
-
-## Order of work
-
-1. Group chat: signed lists, `group` in messages, delivery per person, adding,
-   removing and leaving.
-2. Split `CallAudio` in a microphone and voices, and release that with calls
-   between two. Nothing changes for users, and it shows whether the split is right.
-3. Group calls, for up to 8 people.
-4. Files, if people miss them.
-
 ## To test
+
+The tests of the server and the client cover the lists, the messages and how
+calls begin and end. What has to be tried by hand is how it sounds: the last five of
+these.
 
 - Two members who send at the same moment, and one who was offline for both.
 - Adding and removing while somebody is offline, who then writes with the old list.
 - A list that was changed by somebody who is not the owner, and an old list that is
   sent again.
+- A name that is changed while somebody is offline, and one that is too long or was
+  changed by somebody who is not the owner.
 - An owner who reloads the page, and a group that goes on without them.
 - Leaving while messages wait, with a message waiting in the chat with the same
   person.
@@ -389,17 +391,16 @@ server.
   with noise.
 - What one slow connection does to the others, which should be nothing.
 
-## To decide
+## Decided
 
-1. **Is it acceptable that the list is fixed once the owner is gone?** Reloading the
+1. **The list is fixed once the owner is gone.** Reloading the
    page is enough for that. Keeping the key on disk would go against goal 10, and
-   keeping it on the server would make the server know the group. Proposal: accept
-   it, and make starting a new group with the same people one click.
-2. **Is 8 the right limit?** It could be a setting of the server, as the cost is for
-   its administrator. Proposal: 8, and a setting when somebody asks.
-3. **Should a group call ring?** For eight people it can be more of a nuisance than a
+   keeping it on the server would make the server know the group. `New group with
+   these people` in the menu starts another one.
+2. **A group has at most 8 people.** It could become a setting of the server, as the
+   cost is for its administrator, when somebody asks.
+3. **A group call rings**, like any other. For eight people it can be more of a nuisance than a
    call from one. Showing `Join` with one notification is the alternative.
-   Proposal: ring, like any other call.
-4. **Does the order of messages matter?** Two people who write at once can see each
+4. **Messages can be in a different order for each.** Two people who write at once can see each
    other's message in a different order. The server could number them, but has no
-   group to count for. Proposal: accept it, as in a chat between two.
+   group to count for. It is the same in a chat between two.

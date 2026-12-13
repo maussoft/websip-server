@@ -60,24 +60,27 @@ func (h *Hub) pass(s *session, id int64, number, msg string, what map[string]any
 		s.answer(id, nil, errReplaced)
 		return false
 	}
-	// To somebody who is blocked the other is offline, and that is all.
-	blocked := h.accounts.HasBlocked(number, s.number)
 	me := place{s.number, s.device}
-	there := h.sessions[number] != nil && !blocked
-	known := h.waiting[number][me]
-	if !there && !known {
-		if h.waitingFrom(me) >= maxWaiting {
-			s.answer(id, nil, errLimit)
-			return false
-		}
-		h.remember(me, number)
+	blocked := h.accounts.HasBlocked(number, s.number)
+	if (h.sessions[number] == nil || blocked) && !h.waiting[number][me] && h.waitingFrom(me) >= maxWaiting {
+		s.answer(id, nil, errLimit)
+		return false
 	}
 	if what["type"] == "message" {
 		h.others(s, map[string]any{"type": "sent", "to": number, "username": h.accounts.Username(number), "msg": msg, "text": what["text"]})
 	}
 	s.answer(id, nil, nil)
-	if there {
-		what["from"], what["username"] = s.number, h.accounts.Username(s.number)
+	what["from"], what["username"] = s.number, h.accounts.Username(s.number)
+	return h.deliver(s, number, msg, what)
+}
+
+// deliver hands something to one person, or remembers that it is waiting, and
+// reports whether they are to be notified of it. The caller holds mu.
+func (h *Hub) deliver(s *session, number, msg string, what map[string]any) bool {
+	// To somebody who is blocked the other is offline, and that is all.
+	blocked := h.accounts.HasBlocked(number, s.number)
+	me := place{s.number, s.device}
+	if h.sessions[number] != nil && !blocked {
 		for _, to := range h.sessions[number] {
 			if len(to.unconfirmed) < maxUnconfirmed {
 				to.unconfirmed[passed{s.number, msg}] = s.device
@@ -85,6 +88,10 @@ func (h *Hub) pass(s *session, id int64, number, msg string, what map[string]any
 			to.send(what)
 		}
 		return false
+	}
+	known := h.waiting[number][me]
+	if !known {
+		h.remember(me, number)
 	}
 	s.send(map[string]any{"type": "waiting", "to": number, "msg": msg})
 	// Once for all that is waiting. They know that they have to look.

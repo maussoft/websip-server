@@ -2,7 +2,7 @@
 
 Calls, chat and files between people who have an account here. You confirm an
 email address and choose a username, which is all that others need to call you or
-write to you. You can be logged in on several devices at once. Whoever brings a SIP account of their own can call ordinary
+write to you. Up to eight people can chat and call in a group. You can be logged in on several devices at once. Whoever brings a SIP account of their own can call ordinary
 phone numbers with it as well.
 
 The page at `/` is the client, and this server is everything behind it. What the

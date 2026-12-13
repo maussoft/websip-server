@@ -9,7 +9,7 @@ edge, as the way to reach the telephone network through somebody's own provider.
 
 Two rules keep it simple:
 
-- The core knows accounts and calls between two ends. It knows nothing
+- The core knows accounts and calls, between two people or in a group. It knows nothing
   about SIP, and everything between websip users works with no SIP in sight.
 - The server passes things on. Message text and file contents are never
   stored, logged or traced.
@@ -57,7 +57,7 @@ client that has another one reloads itself. Older versions are not supported.
 
 ### Logging in
 
-    server  {"type": "hello", "version": 3, "server": "100", "audio": {"frameMs": 20, "bitrate": 24000}, "lines": true, "maxFile": 1073741824, "fileRate": 1000000}
+    server  {"type": "hello", "version": 4, "server": "100", "audio": {"frameMs": 20, "bitrate": 24000}, "lines": true, "maxFile": 1073741824, "fileRate": 1000000}
 
     client  {"type": "login", "id": 1, "number": "100482913", "key": "...", "device": "9f2c..."}
     server  {"type": "ok", "re": 1, "username": "mara", "email": "mara@example.com", "line": null, "call": null,
@@ -355,6 +355,108 @@ drops even that.
 `{"type": "typing", "to": "100100456"}` is passed on and never answered.
 
 Closing a chat is local. The other side is not told.
+
+## Groups
+
+A chat can have up to 8 people. The server keeps no groups: everything that is
+sent in one carries the list of who is in it, and the devices keep that.
+[GROUPS.md](GROUPS.md) says why.
+
+    {"id": "g7Qx...", "pub": "...", "version": 3, "owner": "100482913",
+     "name": "Friday layout", "members": ["100482913", "100100456", "100100789"], "sig": "..."}
+
+Whoever starts a group makes an ECDSA P-256 key pair for it and signs each list.
+`pub` is the public key as 65 bytes, beginning with 4, `id` the SHA-256 of those,
+and `sig` the signature as `r` and `s` of 32 bytes each, over the SHA-256 of these
+lines, with a line feed between them and none at the end:
+
+    websip group
+    the id
+    the version
+    the owner
+    the members, with commas between them
+    the name, or nothing
+
+All three are unpadded base64url. The owner is one of the members, and nobody is
+in the list twice. The name is left out if there is none. It has at most 40
+characters, and no control characters, line separators or characters that turn
+the direction of text. The server refuses anything else as `invalid`, but it
+cannot tell that a list is an old one. A client keeps the one with the highest
+version, if the owner is the same, and ignores what comes from somebody who is
+not on it.
+
+    sender    {"type": "message", "id": 8, "msg": "m1", "text": "hello",
+               "numbers": ["100100456", "100100789"], "group": {...}}
+    server    {"type": "ok", "re": 8, "gone": []}
+    receiver  {"type": "message", "from": "100482913", "username": "mara", "msg": "m1", "text": "hello",
+               "group": {...}, "usernames": [...]}
+
+`numbers` is who it is for, which can be some of the members when it is sent
+again. `gone` is who of them has no account any more. `usernames` are those of
+`members`, in the same order, with an empty one for who is gone. Each receiver
+confirms with `received`, and `waiting` and `ready` come for each person, as in a
+chat between two. The other devices of the sender get the same message, with
+their own number as `from`.
+
+    {"type": "group-list", "id": 9, "msg": "m2", "numbers": [...], "group": {...}}
+    {"type": "typing", "numbers": [...], "group": {"id": "g7Qx..."}}
+    {"type": "group-leave", "numbers": [...], "group": {"id": "g7Qx..."}}
+
+`group-list` is a new list, and only the owner can send it. It travels like a
+message, and `numbers` can have people who are not on it, because somebody who
+was removed has to hear of that. The other two are passed on with `from` to
+whoever is there, and never answered. `group-leave` goes to the sender's other
+devices too.
+
+A message in a group counts as one. Members who do not exist count as unknown
+numbers, once for each list. Blocking works on people: what somebody writes in a
+group does not reach those who blocked them.
+
+### Calls in a group
+
+    caller  {"type": "call", "id": 4, "numbers": ["100100456", "100100789"], "group": {...}}
+    server  {"type": "ok", "re": 4, "call": "c81f", "slot": 0}
+
+    all     {"type": "group-call", "call": "c81f", "from": "100482913", "username": "mara",
+             "group": {...}, "usernames": [...],
+             "people": [{"number": "100482913", "slot": 0, "muted": false}],
+             "ringing": ["100100456", "100100789"]}
+
+    member  {"type": "join", "id": 9, "call": "c81f"}
+    server  {"type": "ok", "re": 9, "call": "c81f", "slot": 1}
+
+    all     {"type": "group-call", "call": "c81f", "group": {"id": "g7Qx..."}, "over": true, "reason": "hangup"}
+
+`group-call` is how the call is now. It goes to everybody in the group, in the
+call or not, each time somebody comes, goes or stops being rung for, and to a
+device that logs in. `from` is who started the call, and `seconds` how long ago
+the second person came in. It rings for whoever is in `ringing`, for 30 seconds.
+Everybody else can still come in with `join`. Somebody who is in another call is
+not rung for.
+
+`hangup` is leaving the call and `decline` stops it ringing for that account. The
+call is over when one person is left and it rings for nobody. `reason` is
+`hangup`, `no-answer`, `declined`, `failed`, or `removed` for somebody who is not
+in the group any more. A `call` in a group that has one already joins that one.
+
+`mute` is passed on with the `number` of who it is. `call` in the answer to
+`login` is `{"call": "c81f", "group": "g7Qx...", "state": "up"}`, and a
+`group-call` follows. Somebody whose connection is lost has 20 seconds to come back.
+
+Whoever blocked the caller hears nothing of the call, and for the others it
+rings for them. A newer list that comes by during a call counts from then on:
+somebody who was added can join, and somebody who was removed is taken out.
+
+A client sends audio as in a call between two. What it gets says who it is from:
+
+    byte  0     6
+    byte  1     the slot of whoever is talking
+    bytes 2-5   sequence number, big endian
+    bytes 6..   Opus
+
+A slot is given out on joining, and on coming back after a lost connection, and is
+not used again soon. The queue for a slow connection is kept for each slot, so
+that one voice does not push out another. Delay is not measured in a group.
 
 ## Files
 

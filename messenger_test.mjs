@@ -6,6 +6,8 @@ import { readFileSync } from 'node:fs';
 import {
   Model, validNumber, clock, links, outsideId, outsideNumber, validOutside,
 } from './web/model.js';
+import { GroupModel, isGroup } from './web/groups.js';
+import * as lists from './web/lists.js';
 import { newKeys, sendFile, receiveFile, PIECE } from './web/files.js';
 import { Connection, VERSION } from './web/connection.js';
 
@@ -123,6 +125,41 @@ test('closing a chat leaves nothing of it', async () => {
   assert.ok(![...b.storage.all.values()].join().includes('between us'));
 });
 
+test('a chat that is saved', async () => {
+  const b = await bench();
+  b.now = new Date(2026, 11, 13, 9, 5).getTime();
+  b.model.message({ type: 'message', from: BOB, username: 'bob', msg: 'm1', text: 'one\n[09:06] alice: never said\u2028this' });
+  b.model.saveContact(BOB, 'Bob B.');
+  b.model.send(BOB, 'hello');
+  b.model.message({ type: 'received', from: BOB, msg: b.sent('message')[0].msg });
+  await settle();
+  b.now = new Date(2026, 11, 14, 23, 59).getTime();
+  b.model.add(BOB, { kind: 'call', label: 'Voice call', lasted: '11:48' });
+  b.model.add(BOB, { kind: 'file', mine: false, name: 'a.pdf', size: 4200000, stage: 'done' });
+  b.model.add(BOB, { kind: 'text', mine: true, text: 'later', state: 'waiting' });
+  b.model.add(BOB, { kind: 'text', mine: true, text: 'no', state: 'failed', why: 'Too much.' });
+  const { name, text } = b.model.transcript(BOB);
+  assert.equal(name, 'websip bob 2026-12-14 2359.txt');
+  assert.equal(text, `Chat of alice with Bob B. (bob)
+Saved on 2026-12-14 at 23:59
+
+2026-12-13
+
+[09:05] Bob B.: one
+        [09:06] alice: never said
+        this
+[09:05] alice: hello
+
+2026-12-14
+
+[23:59] Voice call · 11:48
+[23:59] Bob B.: File: a.pdf (4.2 MB, received)
+[23:59] alice: later (not delivered yet)
+[23:59] alice: no (not sent: Too much.)
+`);
+  assert.equal(b.storage.all.has('websip.chats'), false);
+});
+
 test('blocking closes the chat, once the server has agreed', async () => {
   const b = await bench();
   b.model.saveContact(BOB, 'Bob de Wit');
@@ -176,7 +213,7 @@ test('the delay of a call', async () => {
   a.receive(b.sent[0]);
   a.receive(b.sent[0]); // twice is once
   assert.equal(a.trips.length, 1);
-  a.buffered = 2;
+  a.far.buffered = 2;
   assert.ok(Math.abs(a.delay() - (20 + 60 + 20)) <= 3, String(a.delay()));
   a.codec = 'pcma';
   a.ask();
@@ -239,17 +276,18 @@ test('what is said while muted is not sent afterwards', async () => {
 
 test('who is talking', async () => {
   const b = await microphone();
-  const hear = (db) => b.a.play(new Float32Array(960).fill(10 ** (db / 20)), false);
-  assert.deepEqual(b.a.talking(), { me: false, them: false });
-  b.a.playback = { port: { postMessage() {} } };
+  const hear = (db) => b.a.far.play(new Float32Array(960).fill(10 ** (db / 20)), false);
+  const none = new Set();
+  assert.deepEqual(b.a.talking(), { me: false, them: false, slots: none });
+  b.a.far.playback = { port: { postMessage() {} } };
   b.say(-30, 20);
   hear(-65);
-  assert.deepEqual(b.a.talking(), { me: true, them: false });
+  assert.deepEqual(b.a.talking(), { me: true, them: false, slots: none });
   hear(-30);
   b.a.muted = true;
   b.say(-30, 20);
-  assert.deepEqual(b.a.talking(), { me: false, them: true });
-  b.a.theirAt -= 300; // nothing comes in any more
+  assert.deepEqual(b.a.talking(), { me: false, them: true, slots: none });
+  b.a.far.at -= 300; // nothing comes in any more
   assert.equal(b.a.talking().them, false);
 });
 
@@ -728,4 +766,276 @@ test('the page has every element the script asks for', () => {
   const script = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
   for (const [, id] of script.matchAll(/\$\('([\w-]+)'\)/g)) assert.ok(page.includes(`id="${id}"`) || script.includes(`'${id}' :`) || script.includes(`id: '${id}'`), id);
   for (const [, id] of (page + script).matchAll(/#(i-[\w-]+)/g)) assert.ok(page.includes(`symbol id="${id}"`), id);
+});
+
+// ---- groups ----
+
+// company is people with a messenger each, and a server between them that only
+// passes on.
+async function company(...names) {
+  const all = new Map();
+  const log = [];
+  const on = new Set();
+  for (const [i, name] of names.entries()) {
+    const number = '10010000' + (i + 1);
+    const w = { number, name, alerts: [], told: [], calls: [] };
+    const storage = new Storage();
+    storage.setItem('websip.account', JSON.stringify({ number, key: 'k', email: '' }));
+    const pass = (m) => {
+      w.told.push(m);
+      const { numbers, to, ...rest } = m;
+      for (const n of numbers || (to ? [to] : [])) {
+        if (on.has(n)) deliver(n, { ...rest, from: number, username: name });
+        else if (m.msg && m.type !== 'received') setImmediate(() => w.model.message({ type: 'waiting', to: n, msg: m.msg }));
+      }
+    };
+    const deliver = (n, m) => {
+      const g = m.group;
+      const usernames = g && g.members && g.members.map((x) => all.get(x)?.name || '');
+      all.get(n).model.message(JSON.parse(JSON.stringify({ ...m, ...(usernames && { usernames }) })));
+    };
+    w.model = new GroupModel({
+      storage,
+      net: {
+        ask(m) {
+          log.push({ from: number, ...m });
+          if (m.type === 'login') return Promise.resolve({ ...entry, username: name });
+          if (w.answer && w.answer[m.type]) return Promise.resolve(w.answer[m.type]);
+          if (m.type === 'message' || m.type === 'group-list') pass(m);
+          return Promise.resolve({ gone: w.gone || [] });
+        },
+        tell: pass,
+      },
+      courier: {},
+      on: { changed() {}, saved() {}, joined() {}, call(e) { w.calls.push(e); }, alert(number, kind, from) { w.alerts.push([kind, from]); return false; } },
+    });
+    w.texts = () => [...w.model.chats.values()].flatMap((c) => c.items.map((i) => i.text || i.label));
+    w.chat = () => w.model.groups()[0];
+    all.set(number, w);
+    on.add(number);
+    await w.model.login();
+  }
+  const quiet = async () => {
+    for (let i = 0; i < 12; i++) {
+      await new Promise((r) => setTimeout(r, 2));
+      await Promise.all([...all.values()].map((w) => w.model.work));
+    }
+  };
+  return { log, quiet, people: [...all.values()], away: (w) => on.delete(w.number), back(w) {
+    on.add(w.number);
+    for (const o of all.values()) if (o !== w) o.model.message({ type: 'ready', number: w.number });
+  } };
+}
+
+test('the list of a group is only of whoever signed it', async () => {
+  const keys = await lists.newKeys();
+  const list = await lists.sign(keys, { version: 1, owner: '100100001', members: ['100100001', '100100002'], name: 'Lunch' });
+  assert.ok(await lists.genuine(list));
+  for (const other of [{ name: 'Dinner' }, { name: undefined }, { version: 2 }, { owner: '100100002' }, { members: ['100100001'] },
+    { id: (await lists.newKeys()).id }, { sig: '' }, { pub: 'x' }, { members: 'x' }]) {
+    assert.equal(await lists.genuine({ ...list, ...other }), false, JSON.stringify(other));
+  }
+  // What is signed but cannot be.
+  const make = (more) => lists.sign(keys, { version: 2, owner: '100100001', members: ['100100001'], ...more });
+  for (const more of [{ name: 'a\u202eb' }, { name: 'a\nb' }, { name: 'x'.repeat(41) }, { owner: '100100009' },
+    { members: ['100100001', '100100001'] }, { members: Array.from({ length: 9 }, (_, i) => '10010000' + (i + 1)) }]) {
+    assert.equal(await lists.genuine(await make(more)), false, JSON.stringify(more));
+  }
+  assert.equal(await lists.genuine(null), false);
+  assert.equal(lists.cleanName('  a \u2028 b\n '), 'a b');
+  assert.equal([...lists.cleanName('\u{1f600}'.repeat(50))].length, 40);
+});
+
+test('a group is started, written in and confirmed by each', async () => {
+  const c = await company('alice', 'bob', 'carol');
+  const [alice, bob, carol] = c.people;
+  const key = await alice.model.start([bob.number, carol.number], '');
+  assert.ok(isGroup(key));
+  await c.quiet();
+  assert.equal(bob.model.groups().length, 0); // nobody knows yet
+  c.away(carol);
+  assert.equal(alice.model.send(key, 'hello'), '');
+  await c.quiet();
+  const [item] = alice.chat().items;
+  assert.equal(item.state, 'waiting');
+  assert.deepEqual(alice.model.waitingFor(key, item), [carol.number]);
+  assert.deepEqual(bob.texts(), ['hello']);
+  assert.equal(bob.model.name(key), 'alice and carol');
+  assert.deepEqual(bob.alerts, [['message', alice.number]]);
+  c.back(carol);
+  await c.quiet();
+  assert.equal(item.state, 'delivered');
+  assert.deepEqual(carol.texts(), ['hello']);
+  assert.deepEqual(bob.texts(), ['hello']); // not sent to him again
+  bob.model.send(key, 'hi both');
+  await c.quiet();
+  assert.deepEqual(alice.texts(), ['hello', 'hi both']);
+  assert.deepEqual(carol.texts(), ['hello', 'hi both']);
+  assert.equal(alice.chat().items[1].from, bob.number);
+  alice.model.typing(key);
+  await c.quiet();
+  assert.deepEqual(bob.model.typists(key), [alice.number]);
+  assert.match(alice.model.transcript(key).text, /Group chat of alice\r?\nWith alice, bob, carol/);
+});
+
+test('whoever started a group names it and says who is in it', async () => {
+  const c = await company('alice', 'bob', 'carol', 'dave');
+  const [alice, bob, carol, dave] = c.people;
+  const key = await alice.model.start([bob.number, carol.number], 'Lunch');
+  alice.model.send(key, 'one');
+  await c.quiet();
+  assert.equal(bob.model.name(key), 'Lunch');
+  assert.equal(bob.model.mine(key), false);
+  await alice.model.change(key, { name: 'Dinner' });
+  await alice.model.change(key, { others: [bob.number, dave.number] });
+  await c.quiet();
+  assert.deepEqual(bob.texts(), ['one', 'alice named the group “Dinner”', 'alice added dave', 'alice removed carol']);
+  assert.equal(carol.chat().out, true);
+  assert.notEqual(carol.model.send(key, 'still here?'), '');
+  assert.equal(alice.chat().list, null); // everybody has it
+  assert.equal(dave.model.name(key), 'Dinner');
+  bob.model.send(key, 'two');
+  await c.quiet();
+  assert.ok(!carol.texts().includes('two'));
+  assert.ok(dave.texts().includes('two'));
+  await alice.model.change(key, { name: 'Dinner' }); // nothing is different
+  assert.equal(alice.chat().group.version, 3);
+  await assert.rejects(alice.model.change(key, { others: Array.from({ length: 8 }, (_, i) => '20010000' + i) }));
+
+  // What somebody who was removed still sends is not shown.
+  const old = bob.told.find((m) => m.group && m.msg);
+  assert.equal(old.group.version, 3);
+  carol.model.chats.get(key).out = false;
+  carol.model.send(key, 'from outside');
+  await c.quiet();
+  assert.ok(!bob.texts().includes('from outside'));
+  assert.equal(bob.chat().group.version, 3);
+});
+
+test('a change waits for whoever is away', async () => {
+  const c = await company('alice', 'bob', 'carol');
+  const [alice, bob, carol] = c.people;
+  const key = await alice.model.start([bob.number, carol.number], '');
+  alice.model.send(key, 'one');
+  await c.quiet();
+  c.away(carol);
+  await alice.model.change(key, { others: [bob.number] });
+  await c.quiet();
+  assert.ok(alice.chat().list);
+  await alice.model.change(key, { name: 'Two of us' }); // and she is still to hear of the first
+  await c.quiet();
+  c.back(carol);
+  await c.quiet();
+  assert.equal(carol.chat().out, true);
+  assert.equal(alice.chat().list, null);
+});
+
+test('closing a group leaves it', async () => {
+  const c = await company('alice', 'bob', 'carol');
+  const [alice, bob, carol] = c.people;
+  const key = await alice.model.start([bob.number, carol.number], '');
+  alice.model.send(key, 'one');
+  await c.quiet();
+  carol.model.close(key);
+  await c.quiet();
+  assert.equal(carol.model.chats.size, 0);
+  assert.deepEqual(alice.texts(), ['one', 'carol left']);
+  assert.deepEqual(alice.model.others(key), [bob.number]);
+  assert.equal(alice.chat().items[0].state, 'delivered');
+  // Who has not heard of it is told again, and nothing opens.
+  bob.chat().left.clear();
+  bob.model.send(key, 'two');
+  await c.quiet();
+  assert.equal(carol.model.chats.size, 0);
+  assert.deepEqual(bob.model.others(key), [alice.number]);
+  assert.equal(bob.chat().items.find((i) => i.text === 'two').state, 'delivered');
+  // Only a new list brings her back.
+  await alice.model.change(key, { others: [bob.number, carol.number] });
+  await c.quiet();
+  assert.equal(carol.model.groups().length, 1);
+  alice.model.close(key);
+  await c.quiet();
+  assert.match(bob.texts().at(-1), /^alice left.*cannot be changed/);
+});
+
+test('a group of somebody who is blocked does not open', async () => {
+  const c = await company('alice', 'bob', 'carol');
+  const [alice, bob, carol] = c.people;
+  bob.model.blocked.add(alice.number);
+  const key = await alice.model.start([bob.number, carol.number], '');
+  alice.model.send(key, 'one');
+  await c.quiet();
+  carol.model.send(key, 'two');
+  await c.quiet();
+  assert.equal(bob.model.chats.size, 0);
+});
+
+test('whoever has no account any more is not waited for', async () => {
+  const c = await company('alice', 'bob', 'carol');
+  const [alice, bob, carol] = c.people;
+  const key = await alice.model.start([bob.number, carol.number], '');
+  alice.model.called(carol.number, 'carol');
+  c.away(carol);
+  alice.gone = [carol.number];
+  alice.model.send(key, 'one');
+  await c.quiet();
+  assert.equal(alice.chat().items[0].state, 'delivered');
+  assert.deepEqual(alice.texts(), ['one', 'carol has no account any more']);
+  assert.deepEqual(alice.model.others(key), [bob.number]);
+});
+
+test('a call in a group', async () => {
+  const c = await company('alice', 'bob', 'carol');
+  const [alice, bob, carol] = c.people;
+  const key = await alice.model.start([bob.number, carol.number], '');
+  const group = alice.chat().group;
+  const usernames = ['alice', 'bob', 'carol'];
+  const hear = async (people, ringing, more) => {
+    const m = { type: 'group-call', call: 'c1', from: alice.number, username: 'alice', group, usernames, ringing: ringing.map((w) => w.number),
+      people: people.map((w) => ({ number: w.number, slot: c.people.indexOf(w), muted: false })), ...more };
+    for (const w of c.people) w.model.message(structuredClone(m));
+    await c.quiet();
+  };
+  const over = async (reason) => {
+    for (const w of c.people) w.model.message({ type: 'group-call', call: 'c1', group: { id: group.id }, over: true, reason });
+    await c.quiet();
+  };
+  alice.answer = { call: { call: 'c1' } };
+  await alice.model.dial(key);
+  await hear([alice], [bob, carol]);
+  assert.equal(alice.model.call.state, 'ringing');
+  assert.equal(bob.model.call.state, 'incoming');
+  assert.deepEqual(bob.alerts, [['call', alice.number]]);
+  await bob.model.answer();
+  await hear([alice, bob], [carol], { seconds: 0 });
+  assert.equal(alice.model.call.state, 'up');
+  assert.equal(bob.model.call.state, 'up');
+  assert.equal(bob.calls[0], 'up');
+  assert.deepEqual(bob.model.voices().map((p) => p.number), [alice.number]);
+  bob.model.message({ type: 'mute', call: 'c1', number: alice.number, muted: true });
+  assert.equal(bob.model.voices()[0].muted, true);
+  carol.model.hangUp();
+  await hear([alice, bob], [], { seconds: 3 });
+  assert.equal(carol.model.call, null);
+  assert.equal(carol.chat().running.people.length, 2); // and can join after all
+  await carol.model.dial(key);
+  assert.equal(c.log.at(-1).type, 'join');
+  await hear([alice, bob, carol], [], { seconds: 4 });
+  assert.equal(carol.model.call.state, 'up');
+  bob.model.hangUp();
+  await hear([alice, carol], [], { seconds: 5 });
+  assert.equal(bob.model.call, null);
+  await over('hangup');
+  for (const w of c.people) {
+    assert.equal(w.model.call, null, w.name);
+    assert.equal(w.chat().running, null, w.name);
+  }
+  assert.equal(alice.texts().filter((t) => t === 'Group call').length, 1);
+
+  // Nobody joins.
+  await alice.model.dial(key);
+  await hear([alice], [bob, carol]);
+  bob.model.over = null;
+  await over('no-answer');
+  assert.equal(alice.model.call, null);
 });

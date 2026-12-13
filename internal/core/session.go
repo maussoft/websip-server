@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 )
@@ -32,8 +33,12 @@ type session struct {
 	// they came from. It is under hub.mu.
 	unconfirmed map[passed]string
 
+	// vouched is the signatures of the lists of people that were looked at on this
+	// connection. Only the reading goroutine touches it.
+	vouched map[string]bool
+
 	out       chan outgoing
-	audio     chan []byte
+	audio     *audioQueue
 	closed    chan struct{}
 	closeOnce sync.Once
 }
@@ -81,22 +86,67 @@ func (s *session) close(reason string) {
 	})
 }
 
-// sendAudio queues a frame. When the queue is full the oldest one goes: audio
-// that is late is worth less than audio that is not, and waiting would put
-// delay into the call that never leaves it again.
-func (s *session) sendAudio(frame []byte) {
-	for {
-		select {
-		case s.audio <- frame:
-			return
-		case <-s.closed:
-			return
-		default:
+// sendAudio queues a frame of one of the voices in a call.
+func (s *session) sendAudio(voice byte, frame []byte) { s.audio.push(voice, frame) }
+
+// audioQueue is the audio on its way to a client. When it is full the oldest frame
+// goes: audio that is late is worth less than audio that is not, and waiting would
+// put delay into the call that never leaves it again. What is full is counted for
+// each voice, or somebody who goes on and on would cost the others their words.
+type audioQueue struct {
+	mu     sync.Mutex
+	most   int // for each voice
+	frames []voiced
+	ready  chan struct{} // has something in it while there are frames
+}
+
+type voiced struct {
+	voice byte
+	frame []byte
+}
+
+func newAudioQueue(most int) *audioQueue {
+	return &audioQueue{most: most, ready: make(chan struct{}, 1)}
+}
+
+func (q *audioQueue) push(voice byte, frame []byte) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n, oldest := 0, -1
+	for i, f := range q.frames {
+		if f.voice == voice {
+			n++
+			if oldest < 0 {
+				oldest = i
+			}
 		}
-		select {
-		case <-s.audio:
-		default:
-		}
+	}
+	if n >= q.most {
+		q.frames = slices.Delete(q.frames, oldest, oldest+1)
+	}
+	q.frames = append(q.frames, voiced{voice, frame})
+	q.wake()
+}
+
+// pop takes the oldest frame, or nothing if there is none.
+func (q *audioQueue) pop() []byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.frames) == 0 {
+		return nil
+	}
+	frame := q.frames[0].frame
+	q.frames = slices.Delete(q.frames, 0, 1)
+	if len(q.frames) > 0 {
+		q.wake()
+	}
+	return frame
+}
+
+func (q *audioQueue) wake() {
+	select {
+	case q.ready <- struct{}{}:
+	default:
 	}
 }
 
@@ -140,8 +190,10 @@ func (s *session) write(ping time.Duration) {
 				return
 			}
 			err = s.conn.Write(false, o.data)
-		case frame := <-s.audio:
-			err = s.conn.Write(true, frame)
+		case <-s.audio.ready:
+			if frame := s.audio.pop(); frame != nil {
+				err = s.conn.Write(true, frame)
+			}
 		case <-t.C:
 			err = s.conn.Ping()
 		case <-s.closed:

@@ -153,7 +153,7 @@ func (h *Hub) place(s *session, id int64, c *call) bool {
 	case !h.here(s):
 		s.answer(id, nil, errReplaced)
 		return false
-	case h.calls[c.caller] != nil:
+	case h.occupied(c.caller):
 		s.answer(id, nil, errBusy)
 		return false
 	}
@@ -161,7 +161,7 @@ func (h *Hub) place(s *session, id int64, c *call) bool {
 	s.answer(id, map[string]any{"call": c.id}, nil)
 
 	blocked := h.accounts.HasBlocked(c.callee, c.caller)
-	if !blocked && h.calls[c.callee] != nil {
+	if !blocked && h.occupied(c.callee) {
 		c.ghost = true
 		h.end(c, "busy")
 		return false
@@ -242,6 +242,9 @@ func (h *Hub) answerCall(s *session, m *request) {
 func (h *Hub) hangUp(s *session, m *request) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.hangUpRoom(s, m) {
+		return
+	}
 	c := h.mine(s, m.Call)
 	if c == nil {
 		s.answer(m.ID, nil, errNoCall)
@@ -260,6 +263,10 @@ func (h *Hub) hangUp(s *session, m *request) {
 func (h *Hub) mute(s *session, m *request) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if r := h.joined[s.number]; r != nil {
+		h.muteRoom(s, r, m)
+		return
+	}
 	c := h.mine(s, m.Call)
 	if c == nil || !c.up || c.out != nil || c.muted[s.number] == m.Muted {
 		return
@@ -349,6 +356,7 @@ func (h *Hub) relay(s *session, frame []byte) {
 	h.mu.Lock()
 	var to *session
 	var out Outside
+	others, slot := h.listeners(s)
 	if c := h.calls[s.number]; c != nil && (c.up || c.early) && c.on[s.number] == s.device && h.here(s) {
 		if out = c.out; out == nil {
 			other := c.other(s.number)
@@ -360,6 +368,13 @@ func (h *Hub) relay(s *session, frame []byte) {
 		out.Audio(frame)
 	}
 	if to != nil && (measuring || frame[0] == frameOpus) {
-		to.sendAudio(frame)
+		to.sendAudio(0, frame)
+	}
+	if len(others) > 0 && frame[0] == frameOpus {
+		// The slot comes from here, so nobody can speak as somebody else.
+		voice := append([]byte{frameVoice, slot}, frame[1:]...)
+		for _, other := range others {
+			other.sendAudio(slot, voice)
+		}
 	}
 }
