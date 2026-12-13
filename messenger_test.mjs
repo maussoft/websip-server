@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import {
-  Model, validNumber, clock, outsideId, outsideNumber, validOutside,
+  Model, validNumber, clock, links, outsideId, outsideNumber, validOutside,
 } from './web/model.js';
 import { newKeys, sendFile, receiveFile, PIECE } from './web/files.js';
 import { Connection, VERSION } from './web/connection.js';
@@ -215,6 +215,21 @@ test('a call that is placed, answered and ended', async () => {
   assert.equal(b.model.call, null);
   assert.deepEqual([b.items()[0].label, b.items()[0].lasted], ['Voice call', '01:05']);
   assert.deepEqual(b.audio, ['up', 'up', 'ended']);
+});
+
+test('a notification that comes late does not ring', async () => {
+  const b = await bench();
+  b.model.message({ type: 'incoming', call: 'c1', from: BOB, username: 'bob' });
+  assert.equal(b.model.doneRinging('c1'), false);
+  b.model.message({ type: 'call-state', call: 'c1', state: 'up' });
+  assert.equal(b.model.doneRinging('c1'), true);
+  b.model.message({ type: 'call-state', call: 'c1', state: 'ended', reason: 'hangup' });
+  assert.equal(b.model.doneRinging('c1'), true);
+  b.model.message({ type: 'incoming', call: 'c2', from: BOB, username: 'bob' });
+  assert.equal(b.model.doneRinging('c2'), false);
+  b.model.message({ type: 'call-state', call: 'c2', state: 'ended', reason: 'elsewhere' });
+  assert.equal(b.model.doneRinging('c2'), true);
+  assert.equal(b.model.doneRinging(undefined), false);
 });
 
 test('how calls end', async () => {
@@ -593,6 +608,26 @@ test('another window takes over, and another version stops it', () => {
   const two = wired();
   two.socket().say({ type: 'hello', version: VERSION + 1 });
   assert.deepEqual(two.seen, ['outdated']);
+});
+
+test('links in a message', () => {
+  const found = (text) => {
+    const pieces = links(text);
+    assert.equal(pieces.map((p) => p.text).join(''), text);
+    return pieces.filter((p) => p.href).map((p) => p.href);
+  };
+  for (const [text, ...want] of [
+    ['hello'], [''],
+    ['https://example.com', 'https://example.com'],
+    ['See https://example.com/a?b=c&d=1#e, or http://localhost:8080.', 'https://example.com/a?b=c&d=1#e', 'http://localhost:8080'],
+    ['one\nwww.example.com\ntwo', 'https://www.example.com'],
+    ['(https://example.com/a)', 'https://example.com/a'],
+    ['https://example.com/a_(b)', 'https://example.com/a_(b)'],
+    ['<https://example.com/>!', 'https://example.com/'],
+    ['javascript:alert(1) data:text/html,x file:///etc/passwd'],
+    ['https:// www. http://... example.com'],
+    ['me@www.example.com'],
+  ]) assert.deepEqual(found(text), want, text);
 });
 
 test('the page has every element the script asks for', () => {

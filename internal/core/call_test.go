@@ -17,7 +17,7 @@ type notifier struct {
 	reachable map[string]bool
 }
 
-func (n *notifier) Ring(device, name, number, _ string) int {
+func (n *notifier) Ring(device, _, name, number, _ string) int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.rung = append(n.rung, fmt.Sprintf("%s: %s %s", device, name, number))

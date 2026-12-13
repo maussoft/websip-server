@@ -698,7 +698,7 @@ func TestRingerRingsAndForgets(t *testing.T) {
 	if !ringer.Subscribed("k7f3-9q2m-x4bt") {
 		t.Error("the phone it was told about is not subscribed")
 	}
-	if n := ringer.Ring("k7f3-9q2m-x4bt", "Alice", "+31201234567", "Front desk"); n != 2 {
+	if n := ringer.Ring("k7f3-9q2m-x4bt", "c81f", "Alice", "+31201234567", "Front desk"); n != 2 {
 		t.Errorf("rang %d browsers, want 2", n)
 	}
 	for i := 0; i < 2; i++ {
@@ -718,7 +718,7 @@ func TestRingerRingsAndForgets(t *testing.T) {
 	}
 	// Who it is from, and which line it came in on: the notification is
 	// often all somebody sees before deciding whether to answer.
-	if notice.Name != "Alice" || notice.Number != "+31201234567" || notice.To != "Front desk" {
+	if notice.Call != "c81f" || notice.Name != "Alice" || notice.Number != "+31201234567" || notice.To != "Front desk" {
 		t.Errorf("the caller id came through as %+v", notice)
 	}
 	// There is one address for the telephone, so that is where a tap on the
@@ -787,7 +787,7 @@ func TestRingerWithNobodyListening(t *testing.T) {
 		t.Fatal(err)
 	}
 	ringer := NewRinger(NewSender(key, "", &http.Client{}), NewStore(4, 4), 0, quietLogger())
-	if n := ringer.Ring("k7f3-9q2m-x4bt", "", "", ""); n != 0 {
+	if n := ringer.Ring("k7f3-9q2m-x4bt", "", "", "", ""); n != 0 {
 		t.Errorf("rang %d browsers in an empty phone", n)
 	}
 	if ringer.Subscribed("k7f3-9q2m-x4bt") {

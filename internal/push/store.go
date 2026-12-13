@@ -180,6 +180,9 @@ func (s *Store) evict() {
 // so it carries the caller id and the phone and not one thing more.
 type Notice struct {
 	Phone string `json:"phone"`
+	// Call is the call that is coming in. A push service may take its time, and
+	// a page can tell from this that the call was answered meanwhile.
+	Call string `json:"call,omitempty"`
 	// Name and Number are who this is from. Name is their username if they have
 	// an account here. Number is the telephone number of a caller from outside,
 	// or with Message the account, which is there to tell people apart and is
@@ -258,12 +261,12 @@ func (r *Ringer) Forget(phone string) { r.store.Forget(phone) }
 //
 // The sends run in the background: a push service is somebody else's server on
 // the far side of the internet, and a telephone call cannot wait on it.
-func (r *Ringer) Ring(phone, name, number, to string) int {
+func (r *Ringer) Ring(phone, call, name, number, to string) int {
 	subs := r.store.List(phone)
 	if len(subs) == 0 {
 		return 0
 	}
-	r.background(phone, Notice{Phone: phone, Name: name, Number: number, To: to, URL: "/"}, subs)
+	r.background(phone, Notice{Phone: phone, Call: call, Name: name, Number: number, To: to, URL: "/"}, subs)
 	return len(subs)
 }
 

@@ -137,7 +137,7 @@ func (h *Hub) startCall(s *session, m *request) {
 		// Also when they are connected: a phone that is asleep in a pocket
 		// often still is, and cannot ring by itself.
 		for _, d := range callee.Devices {
-			h.cfg.Notifier.Ring(d.ID, username, "", "")
+			h.cfg.Notifier.Ring(d.ID, id, username, "", "")
 		}
 	}
 }

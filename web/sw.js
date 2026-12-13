@@ -16,11 +16,18 @@ async function pushed(data) {
   } catch (e) {
     // A push that cannot be read is still a reason to look.
   }
+  let late = false;
   try {
-    // A page whose connection was lost hears from this that it is wanted.
-    for (const page of await pages()) page.postMessage({ type: 'pushed' });
+    late = (await Promise.all((await pages()).map((page) => tell(page, notice)))).includes(true);
   } catch (e) {
     // Whatever is wrong there, somebody is still calling.
+  }
+  if (late) {
+    // A browser wants to see a notification for every push, so it gets one that
+    // makes no sound and is gone at once.
+    await self.registration.showNotification(title(notice), { body: who(notice), tag: 'call', silent: true, icon: '/icon.svg' });
+    for (const n of await self.registration.getNotifications({ tag: 'call' })) n.close();
+    return;
   }
   // Also with a page open. Whether anybody is looking at it cannot be told from
   // here: a phone reports an app in a pocket as visible.
@@ -31,6 +38,19 @@ async function pushed(data) {
     requireInteraction: !notice.message && !notice.test,
     vibrate: notice.message || notice.test ? [200] : [400, 200, 400, 200, 400],
     icon: '/icon.svg',
+  });
+}
+
+// tell lets a page know that it is wanted, for one whose connection was lost,
+// and asks whether this is about a call that has been answered or is over. A
+// push can take seconds, and must not ring in the middle of that call. A page
+// that is asleep does not answer, and then it rings.
+function tell(page, notice) {
+  return new Promise((done) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = (e) => done(e.data === true);
+    setTimeout(done, 300, false);
+    page.postMessage({ type: 'pushed', call: notice.call }, [port2]);
   });
 }
 

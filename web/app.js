@@ -2,7 +2,7 @@
 
 import { Connection } from './connection.js';
 import {
-  Model, validNumber, validUsername, typedUsername, clock, isOutside, outsideId, outsideNumber, validOutside,
+  Model, validNumber, validUsername, typedUsername, clock, links, isOutside, outsideId, outsideNumber, validOutside,
 } from './model.js';
 import * as courier from './files.js';
 import { CallAudio, canCall } from './audio.js';
@@ -91,7 +91,7 @@ const model = new Model({
   },
 });
 
-const push = new Push(model.device, () => connection.wake());
+const push = new Push(model.device, () => connection.wake(), (call) => model.doneRinging(call));
 
 // ------------------------------------------------------------- the screens --
 
@@ -323,9 +323,13 @@ const looking = (number) => screen === 'main' && view === 'chat' && model.viewin
 function alert(number, kind) {
   if (kind === 'call') {
     $('email-dialog').close();
-    // Not in the middle of a message to somebody else, or the rest of it would
-    // go to the caller. The call is shown in every chat.
-    if (screen === 'main' && !(view === 'chat' && $('text').value)) open(number);
+    // The call is only shown in their chat, so that is where to be. What was being
+    // typed to somebody else waits in that chat, and the rest of it must not go
+    // to the caller.
+    if (screen === 'main') {
+      if (view !== 'chat' || model.viewing !== number) $('text').blur();
+      open(number);
+    }
     return true;
   }
   if (looking(number)) return true;
@@ -408,7 +412,7 @@ function paintPeople() {
   const chats = [...model.chats.values()].sort((a, b) => b.at - a.at).map((c) => c.number).filter(there);
   const rest = model.contacts.map((c) => c.number).filter((n) => !model.chats.has(n) && there(n)).sort(byName);
   const q = $('search').value.trim().toLowerCase();
-  const wanted = (n) => !q || model.name(n).toLowerCase().includes(q) || model.label(n).toLowerCase().includes(q);
+  const wanted = (n) => !q || inCall(n) || model.name(n).toLowerCase().includes(q) || model.label(n).toLowerCase().includes(q);
   const groups = [
     ['Open chats', chats],
     ['Online', rest.filter((n) => model.online.has(n))],
@@ -434,6 +438,11 @@ function paintPeople() {
   }
 }
 
+// inCall is whether the call is with them. Their row says so, because it is the
+// way back to the call from anywhere else.
+const inCall = (number) => !!model.call && model.call.number === number;
+const callTitle = () => ({ up: 'In call', incoming: 'Incoming call' }[model.call.state] || 'Calling');
+
 function person(number) {
   const chat = model.chats.get(number);
   const name = model.name(number);
@@ -443,6 +452,7 @@ function person(number) {
   },
   isOutside(number) ? icon('call') : h('i', { className: 'dot' + (model.online.has(number) ? ' on' : '') }),
   h('span', { className: 'name' }, name),
+  inCall(number) ? h('span', { className: 'calling', role: 'img', title: callTitle(), 'aria-label': callTitle() }, icon('call')) : '',
   chat && chat.unread ? h('span', { className: 'count', role: 'img', 'aria-label': chat.unread + ' unread' }, String(chat.unread)) : '',
   name === model.label(number) ? '' : h('span', { className: 'num' }, model.label(number)));
   b.dataset.number = number;
@@ -510,8 +520,9 @@ function paintChat() {
   $('chat-name').textContent = model.name(number);
   $('chat-state').replaceChildren(h('span', { className: 'mono' }, model.label(number)),
     blocked ? ' · blocked' : isOutside(number) ? ' · outside line' : contact ? (model.online.has(number) ? ' · online' : ' · offline') : '');
-  $('chat-call').hidden = !!call || blocked;
-  $('chat-call').disabled = !model.loggedIn || (isOutside(number) && !model.canDialOut());
+  $('chat-call').hidden = inCall(number) || blocked;
+  $('chat-call').title = call ? 'You are in a call with ' + model.short(call.number) : '';
+  $('chat-call').disabled = !!call || !model.loggedIn || (isOutside(number) && !model.canDialOut());
   $('chat-close').hidden = !chat;
   $('chat-block').hidden = isOutside(number);
   $('chat-block-text').textContent = 'Block ' + them;
@@ -571,13 +582,14 @@ function paintItems(number, items) {
   return out;
 }
 
+// paintPiece is a piece of a message. A link is only a link: nothing is fetched
+// for it until somebody opens it, and the other side is not told where from.
+const paintPiece = ({ text, href }) => (href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, text) : text);
+
 function paintItem(number, item, lastDelivered) {
-  const at = h('span', { className: 'at' }, time(item.at));
   if (item.kind === 'call') {
-    return h('div', { className: 'item call' + (item.missed ? ' missed' : '') }, at, h('div', { className: 'grow' },
-      h('span', { className: 'by' }, 'Call'),
-      h('div', { className: 'text' }, icon('call'), h('span', {}, item.label,
-        h('span', { className: 'phone-only' }, ' · ' + time(item.at)), item.lasted ? ' · ' + item.lasted : ''))));
+    return h('div', { className: 'item call' + (item.missed ? ' missed' : '') }, h('div', {},
+      h('div', { className: 'text' }, icon('call'), h('span', {}, item.label + ' · ' + time(item.at), item.lasted ? ' · ' + item.lasted : ''))));
   }
   let status = '';
   if (item.mine) {
@@ -587,9 +599,9 @@ function paintItem(number, item, lastDelivered) {
       status = h('div', { className: 'status' }, model.loggedIn ? 'Waiting until ' + them + ' is online' : 'Waiting for a connection');
     } else if (item.state === 'delivered' && lastDelivered) status = h('div', { className: 'status' }, 'Delivered');
   }
-  return h('div', { className: 'item' + (item.mine ? ' mine' : '') }, at, h('div', { className: 'grow' },
+  return h('div', { className: 'item' + (item.mine ? ' mine' : '') }, h('span', { className: 'at' }, time(item.at)), h('div', { className: 'grow' },
     h('span', { className: 'by' }, item.mine ? 'You' : model.short(number)),
-    item.kind === 'file' ? paintFile(number, item) : h('div', { className: 'text' }, item.text),
+    item.kind === 'file' ? paintFile(number, item) : h('div', { className: 'text' }, ...links(item.text).map(paintPiece)),
     item.kind === 'file' && item.stage !== 'offered' ? '' : status));
 }
 
@@ -614,26 +626,24 @@ const still = (s) => (s < 100 ? Math.ceil(s) + ' s left' : s < 6000 ? Math.round
 
 const moving = new Map(); // what shows how far a file is, so that only that is painted again
 
-function kind(f, className = '') {
+function kind(f) {
   const ext = ((/\.([a-z0-9]{1,4})$/i.exec(f.name) || [])[1] || 'file').toUpperCase();
-  return h('span', { className: 'kind ' + className + (ext === 'PDF' ? ' pdf' : ''), 'aria-hidden': 'true' }, ext);
+  return h('span', { className: 'kind' + (ext === 'PDF' ? ' pdf' : ''), 'aria-hidden': 'true' }, ext);
 }
 
-// paintFile is a card while there is something to do about a file. After that
-// it stays one among the bubbles of a phone, and is a line of text in a log.
+// paintFile is a card among the bubbles.
 function paintFile(number, f) {
   const them = model.short(number);
   const how = h('div', { className: 'how' }, size(f.size));
   const bar = h('progress', { max: 1, value: 0, 'aria-label': f.name });
   const foot = h('div', { className: 'foot' });
-  const round = (name, text, label, onclick) => h('button', { type: 'button', className: 'act', 'aria-label': label, onclick },
-    icon(name), h('span', { className: 'wide-only' }, text));
-  const cancel = () => round('cross', 'Cancel', 'Cancel ' + f.name, () => model.cancelFile(number, f));
-  const card = (...more) => h('div', { className: 'file ' + f.stage }, kind(f, 'phone-only'), h('div', { className: 'called' }, f.name), how, ...more);
+  const round = (name, label, onclick) => h('button', { type: 'button', className: 'act', 'aria-label': label, onclick }, icon(name));
+  const cancel = () => round('cross', 'Cancel ' + f.name, () => model.cancelFile(number, f));
+  const card = (...more) => h('div', { className: 'file ' + f.stage }, kind(f), h('div', { className: 'called' }, f.name), how, ...more);
   moving.delete(f);
 
   if (f.stage === 'moving') {
-    moving.set(f, { how, bar, foot, them });
+    moving.set(f, { how, bar, foot });
     return card(bar, foot, cancel());
   }
   if (f.stage === 'offered') {
@@ -649,17 +659,13 @@ function paintFile(number, f) {
   const done = f.stage === 'done';
   const end = done ? (f.mine ? 'Sent' : 'Received') : f.stage === 'failed' ? (f.mine ? 'Not sent' : 'Not received') : 'Cancelled';
   how.append(' · ' + end);
-  const again = 'Save ' + f.name + ' again';
-  const finished = card(f.blob ? round('save', 'Save again', again, () => save(f)) : '');
-  finished.classList.add('phone-only');
-  return h('div', {}, finished, h('div', { className: 'text wide-only' }, end + (done ? ' ' : ': ') + f.name + ' (' + size(f.size) + ')',
-    f.blob ? h('button', { type: 'button', className: 'link again', 'aria-label': again, onclick: () => save(f) }, 'Save again') : ''));
+  return card(f.blob ? round('save', 'Save ' + f.name + ' again', () => save(f)) : '');
 }
 
 const percent = (f) => (f.size ? Math.floor(100 * f.got / f.size) : 0) + '%';
 
 function paintProgress() {
-  for (const [f, { how, bar, foot, them }] of moving) {
+  for (const [f, { how, bar, foot }] of moving) {
     if (f.stage !== 'moving') {
       moving.delete(f);
       continue;
@@ -669,10 +675,8 @@ function paintProgress() {
     const left = speed > 0 ? still((f.size - f.got) / speed) : '';
     bar.value = f.size ? f.got / f.size : 0;
     how.textContent = inUnit(f.got, f.size) + ' / ' + size(f.size) + (speed > 0 ? ' · ' + size(speed) + '/s' : '');
-    const verb = f.mine ? 'Sending' : 'Receiving';
     foot.replaceChildren(
-      h('span', { className: 'phone-only' }, verb + ' · ' + percent(f)), h('span', { className: 'phone-only' }, left),
-      h('span', { className: 'wide-only' }, verb + (f.mine ? ' to ' : ' from ') + them + (left && ' · ' + left)));
+      h('span', {}, (f.mine ? 'Sending' : 'Receiving') + ' · ' + percent(f)), h('span', {}, left));
     const beside = besides.get(f);
     if (beside) beside.textContent = about(f);
   }
@@ -752,29 +756,37 @@ const canDrop = (e) => view === 'chat' && !$('compose').hidden && !$('attach').h
 
 function paintCall(number) {
   const call = model.call;
-  // A call with somebody else stays in view, or nobody could end it from here.
-  $('call-bar').hidden = !call;
-  if (!call) return;
+  $('call-bar').hidden = !inCall(number);
+  if (!inCall(number)) return;
   const them = model.short(call.number);
-  const here = call.number === number;
   const up = call.state === 'up';
   const incoming = call.state === 'incoming';
   const delay = isOutside(call.number) ? null : audio.delay();
-  $('call-title').textContent = up ? 'In call' : incoming ? 'Incoming call' : 'Calling';
+  $('call-title').textContent = callTitle();
   $('call-time').textContent = up ? clock(Date.now() - call.since) : '';
   $('call-text').textContent = !model.loggedIn ? 'Reconnecting…' :
     incoming ? them + ' is calling' + (isOutside(call.number) ? ' on your outside line' : '') : !up ? 'Waiting for ' + them + ' to answer' :
       !audio.up ? 'There is no sound yet' : call.muted ? 'You are muted' :
-        (here ? '' : 'With ' + them + ' · ') + (poor ? 'Poor connection' : isOutside(call.number) ? 'Outside line' : 'HD audio') + (delay === null ? '' : ' · ' + delay + ' ms');
+        (poor ? 'Poor connection' : isOutside(call.number) ? 'Outside line' : 'HD audio') + (delay === null ? '' : ' · ' + delay + ' ms');
   $('call-text').title = up && delay !== null ? 'You hear what was said about ' + delay + ' ms ago.' : '';
   $('call-keys').hidden = !up || !isOutside(call.number);
   $('call-mute').hidden = !up || !audio.up;
   $('call-mute').setAttribute('aria-pressed', String(call.muted));
   $('call-mute').querySelector('use').setAttribute('href', call.muted ? '#i-mic-off' : '#i-mic');
+  paintLevel();
   $('call-speaker').hidden = !up || speakers < 2;
   $('call-sound').hidden = !up || audio.up || !!audio.starting;
   $('call-decline').hidden = $('call-answer').hidden = !incoming;
   $('call-end').hidden = incoming;
+}
+
+// paintLevel fills the microphone on the button as far as it is loud, for as
+// long as the button is there to be seen.
+let levelling = 0;
+function paintLevel() {
+  cancelAnimationFrame(levelling);
+  $('mic-level').setAttribute('y', (14 - 12 * audio.level()).toFixed(1));
+  if (audio.up && $('call-mute').offsetParent) levelling = requestAnimationFrame(paintLevel);
 }
 
 let poor = false;

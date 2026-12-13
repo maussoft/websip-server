@@ -23,6 +23,32 @@ export const isOutside = (id) => id.startsWith(TEL);
 export const outsideId = (number) => TEL + number;
 export const outsideNumber = (s) => s.replace(/[\s().\/-]/g, '');
 export const validOutside = (s) => /^\+?[\d*#]{1,32}$/.test(s);
+
+// links splits a text into pieces, each with an href if it is a link. Only web
+// addresses are: anything else somebody sends must not run or open something.
+export function links(text) {
+  const pieces = [];
+  let from = 0;
+  for (const m of text.matchAll(/(?<![\p{L}\p{N}_@.\/-])(?:https?:\/\/|www\.)[^\s<>"]+/giu)) {
+    // What ends the sentence is not part of the link, and neither is a bracket
+    // that was opened before it.
+    let link = m[0];
+    for (;;) {
+      const last = link.at(-1);
+      const open = { ')': '(', ']': '[', '}': '{' }[last];
+      if (open ? link.split(last).length <= link.split(open).length : !/[.,;:!?'*\u2019\u201d\u2026]/.test(last)) break;
+      link = link.slice(0, -1);
+    }
+    const href = /^www\./i.test(link) ? 'https://' + link : link;
+    if (!/^https?:\/\/[^\/?#]/i.test(href) || !URL.canParse(href) || /^www\.?$/i.test(link)) continue;
+    if (m.index > from) pieces.push({ text: text.slice(from, m.index) });
+    pieces.push({ text: link, href });
+    from = m.index + link.length;
+  }
+  if (from < text.length) pieces.push({ text: text.slice(from) });
+  return pieces;
+}
+
 export const clock = (ms) => {
   const s = Math.max(0, Math.floor(ms / 1000));
   return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
@@ -697,6 +723,12 @@ export class Model {
     }
     this.endCall(call.state === 'incoming' ? 'declined' : 'hangup', true);
     this.on.changed();
+  }
+
+  // doneRinging is whether a call that rang here was answered or is over, also
+  // if another device did that.
+  doneRinging(id) {
+    return !!id && (this.over === id || (!!this.call && this.call.id === id && this.call.state === 'up'));
   }
 
   callState(m) {

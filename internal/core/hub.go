@@ -28,8 +28,9 @@ type Conn interface {
 // Notifier wakes a device that is not connected, or is and has gone to sleep.
 type Notifier interface {
 	// Ring says who is calling. name and line are empty for a call between
-	// accounts.
-	Ring(device, name, number, line string) int
+	// accounts. call is its id: this can arrive after the call was answered, and
+	// then a client has to know that it is about that one.
+	Ring(device, call, name, number, line string) int
 	// Message says who has written, and not what. It is for a device that is
 	// not connected. The number is there to tell people apart and not to show.
 	Message(device, number, username string) int
@@ -194,10 +195,10 @@ func NewHub(cfg Config) *Hub {
 // nobody is the notifier of a server that does not send notifications.
 type nobody struct{}
 
-func (nobody) Ring(_, _, _, _ string) int { return 0 }
-func (nobody) Message(_, _, _ string) int { return 0 }
-func (nobody) Reachable(string) bool      { return false }
-func (nobody) Forget(string)              {}
+func (nobody) Ring(_, _, _, _, _ string) int { return 0 }
+func (nobody) Message(_, _, _ string) int    { return 0 }
+func (nobody) Reachable(string) bool         { return false }
+func (nobody) Forget(string)                 {}
 
 // Stats is how busy it is, in counts only: who is here is nobody's business.
 type Stats struct {

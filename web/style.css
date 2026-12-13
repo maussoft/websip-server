@@ -97,6 +97,8 @@ body[data-screen=main] main { display: flex; height: 100dvh; position: relative;
 .person[aria-current=true] .name { font-weight: 600; }
 .person .num { font-family: var(--mono); color: var(--dim); }
 .person .count { border-radius: 10px; padding: 0 6px; background: var(--accent); color: #fff; font-weight: 600; display: flex; align-items: center; justify-content: center; flex: none; }
+.person .calling { width: 22px; height: 22px; border-radius: 50%; background: var(--green); color: #fff; display: flex; align-items: center; justify-content: center; flex: none; }
+.person .calling svg { width: 12px; height: 12px; }
 .person > svg { width: 12px; height: 12px; margin: 0 -1px 0 -2px; color: var(--dim); }
 .banner { display: flex; align-items: center; gap: 14px; padding: 8px 18px; font-size: 13px; color: #2A3150; background: var(--accent-soft); flex: none; }
 .banner span { flex: 1; }
@@ -116,12 +118,14 @@ body[data-screen=main] main { display: flex; height: 100dvh; position: relative;
 .chat .who h2 { font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat .who span { font-size: 12px; color: var(--dim); }
 
+.call-button:disabled { opacity: .4; }
 .call-bar { flex: none; background: var(--green-soft); border-bottom: 1px solid var(--green-line); display: flex; align-items: center; gap: 8px; padding: 8px 12px 8px 16px; }
 .call-bar .what { flex: 1; min-width: 0; font-size: 12px; color: var(--ink-2); }
 .call-bar .what b { display: flex; align-items: center; gap: 8px; color: var(--green-ink); font-size: 14px; font-weight: 600; white-space: nowrap; }
 .call-bar .what b svg { width: 15px; height: 15px; }
 .call-bar .icon { border-color: var(--green-line); border-radius: 50%; }
 .call-bar .icon[aria-pressed=true] { background: var(--ink); color: #fff; }
+#mic-level { fill: var(--accent); opacity: .4; stroke: none; }
 .call-bar .end { background: var(--red-strong); border: 0; color: #fff; }
 .call-bar .end svg { transform: rotate(135deg); }
 .pill { border: 0; border-radius: 22px; color: #fff; }
@@ -136,14 +140,15 @@ body[data-screen=main] main { display: flex; height: 100dvh; position: relative;
 .log .empty b { display: block; font-size: 16px; font-weight: 600; color: var(--ink); margin-bottom: 6px; overflow-wrap: anywhere; }
 .log .empty button { margin-top: 16px; padding: 0 18px; }
 .item .text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.item .text a { color: var(--accent); text-decoration: underline; }
+.item.mine .text a { color: inherit; }
 .item .status { font-size: 12px; color: var(--dim); }
 .item .status.red { color: var(--red); }
 .item.call svg { width: 14px; height: 14px; color: var(--green); }
 .item.missed svg { color: var(--red); }
-.typing { font-size: 12px; color: var(--dim); }
+.typing { padding-left: 4px; font-size: 12px; color: var(--dim); }
 .chat.drop .log { outline: 2px dashed var(--accent); outline-offset: -10px; }
 
-.file { display: grid; align-items: center; text-align: left; color: var(--ink); }
 .file .called { grid-area: called; font-size: 14px; font-weight: 600; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .file .how { grid-area: how; font-size: 12px; color: var(--dim); }
 .file.moving .how { font-family: var(--mono); }
@@ -157,6 +162,30 @@ body[data-screen=main] main { display: flex; height: 100dvh; position: relative;
 .file .acts button { flex: 1; min-height: 38px; }
 .kind { flex: none; background: var(--accent-soft); color: var(--accent); display: flex; align-items: center; justify-content: center; font-weight: 700; line-height: 1; }
 .kind.pdf { background: #FCE8E6; color: var(--red); }
+
+/* Which side it is on says whose it is, and this says it to a screen reader. */
+.item .by { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.item { position: relative; max-width: 85%; align-self: flex-start; }
+.item.mine { align-self: flex-end; text-align: right; }
+.item .text { display: inline-block; text-align: left; padding: 10px 13px; border-radius: 16px 16px 16px 4px; background: #fff; line-height: 1.4; }
+.item.mine .text { border-radius: 16px 16px 4px 16px; background: var(--accent); color: #fff; }
+.item.call { align-self: center; max-width: none; }
+.item.call .text { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 14px; border: 1px solid var(--line); background: #fff; color: var(--ink-2); font-size: 13px; }
+.item:has(.file) { max-width: 88%; }
+.file { width: 270px; max-width: 100%; padding: 12px; border-radius: 16px 16px 16px 4px; background: #fff; display: grid; align-items: center; text-align: left; color: var(--ink); column-gap: 12px; grid-template: "kind called act" "kind how act" "bar bar bar" "foot foot foot" "acts acts acts" / 44px 1fr auto; }
+.file .called { align-self: end; }
+.file .how { align-self: start; margin-top: 2px; }
+.file .kind { grid-area: kind; width: 44px; height: 52px; border-radius: 8px; font-size: 11px; }
+.file .foot { margin-top: 6px; }
+.file .act { width: 36px; height: 36px; min-height: 36px; padding: 0; border-radius: 50%; }
+.file .act svg { width: 16px; height: 16px; }
+.mine .file { border-radius: 16px 16px 4px 16px; background: var(--accent); color: #fff; }
+.mine .file .how, .mine .file .foot { color: rgba(255,255,255,.88); }
+.mine .file .kind { background: rgba(255,255,255,.18); color: #fff; }
+.mine .file .act { border: 0; background: rgba(255,255,255,.2); color: #fff; }
+.mine .file progress, .mine .file progress::-webkit-progress-bar { background: rgba(255,255,255,.25); }
+.mine .file progress::-webkit-progress-value { background: #fff; }
+.mine .file progress::-moz-progress-bar { background: #fff; }
 
 .compose textarea::placeholder { white-space: nowrap; }
 .compose { flex: none; background: #fff; border-top: 1px solid var(--line); display: flex; align-items: flex-end; gap: 8px; }
@@ -261,7 +290,7 @@ dialog p { margin: 8px 0 20px; font-size: 14px; line-height: 1.5; color: var(--i
 .danger:disabled { background: var(--line); color: var(--dim); }
 .toast { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 40px); background: var(--ink); color: #fff; padding: 12px 16px; border-radius: 12px; font-size: 14px; z-index: 5; }
 
-/* ---- a window: both sides at once, and the chat as a log ---- */
+/* ---- a window: the contacts and the chat at once ---- */
 
 @media (min-width: 760px) {
   .phone-only { display: none !important; }
@@ -297,19 +326,12 @@ dialog p { margin: 8px 0 20px; font-size: 14px; line-height: 1.5; color: var(--i
   .call-bar .icon { width: 38px; height: 38px; min-height: 38px; border-radius: 9px; }
   .call-bar .pill { min-height: 38px; border-radius: 9px; }
   .chat .banner { padding: 8px 24px; }
-  .log { padding: 20px 24px; gap: 14px; }
-  .item { display: flex; gap: 12px; }
-  .item .at { width: 44px; flex: none; font: 400 12px/1.4 var(--mono); color: var(--dim); padding-top: 2px; }
-  .item .by { font-size: 13px; font-weight: 600; color: #7A3DB8; }
-  .item.mine .by { color: var(--accent); }
-  .item.call .by { color: var(--green); }
-  .item.call svg { display: none; }
-  .file { max-width: 450px; margin-top: 4px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: #fff; grid-template: "called how" "bar bar" "acts acts" "foot act" / 1fr auto; column-gap: 12px; }
-  .file .foot { margin-top: 8px; }
-  .file .act { justify-self: end; margin-top: 8px; min-height: 0; padding: 0; border: 0; background: none; font-size: 12px; color: var(--red); }
-  .file .act svg { display: none; }
-  .again { min-height: 0; margin-left: 10px; font-size: 13px; }
-  .typing { margin-left: 56px; }
+  .log { padding: 20px 24px; gap: 8px; }
+  .item { display: flex; align-items: flex-start; gap: 8px; max-width: min(75%, 640px); }
+  .item.mine { flex-direction: row-reverse; }
+  .item .at { flex: none; order: 1; padding-top: 12px; font-size: 12px; color: var(--dim); }
+  .item .text { font-size: 15px; }
+  .file { width: 320px; }
   .compose { padding: 14px 20px 18px; gap: 10px; }
   .compose textarea { border-radius: 9px; min-height: 40px; padding: 9px 12px; font-size: 14px; }
   #attach { width: 40px; height: 40px; min-height: 40px; border-radius: 9px; }
@@ -348,7 +370,7 @@ dialog p { margin: 8px 0 20px; font-size: 14px; line-height: 1.5; color: var(--i
 @media (min-width: 1100px) { .side { width: 240px; flex: none; } }
 @media (max-width: 1099px) { .side { display: none; } }
 
-/* ---- a phone: one thing at a time, and the chat as bubbles ---- */
+/* ---- a phone: one thing at a time ---- */
 
 @media (max-width: 759px) {
   .wide-only { display: none !important; }
@@ -386,29 +408,7 @@ dialog p { margin: 8px 0 20px; font-size: 14px; line-height: 1.5; color: var(--i
   .call-button svg, .round svg { width: 20px; height: 20px; }
   .call-bar { gap: 6px; }
   .log { padding: 12px 14px; gap: 8px; }
-  .item .at, .item .by { display: none; }
-  .item { max-width: 85%; align-self: flex-start; }
-  .item.mine { align-self: flex-end; text-align: right; }
-  .item .text { display: inline-block; text-align: left; padding: 10px 13px; border-radius: 16px 16px 16px 4px; background: #fff; line-height: 1.4; }
-  .item.mine .text { border-radius: 16px 16px 4px 16px; background: var(--accent); color: #fff; }
-  .item.call { align-self: center; max-width: none; }
-  .item.call .text { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 14px; border: 1px solid var(--line); background: #fff; color: var(--ink-2); font-size: 13px; }
-  .item:has(.file) { max-width: 88%; }
-  .file { width: 270px; max-width: 100%; padding: 12px; border-radius: 16px 16px 16px 4px; background: #fff; column-gap: 12px; grid-template: "kind called act" "kind how act" "bar bar bar" "foot foot foot" "acts acts acts" / 44px 1fr auto; }
-  .file .called { align-self: end; }
-  .file .how { align-self: start; margin-top: 2px; }
-  .file .kind { grid-area: kind; width: 44px; height: 52px; border-radius: 8px; font-size: 11px; }
-  .file .foot { margin-top: 6px; }
-  .file .act { width: 36px; height: 36px; min-height: 36px; padding: 0; border-radius: 50%; }
-  .file .act svg { width: 16px; height: 16px; }
-  .mine .file { border-radius: 16px 16px 4px 16px; background: var(--accent); color: #fff; }
-  .mine .file .how, .mine .file .foot { color: rgba(255,255,255,.88); }
-  .mine .file .kind { background: rgba(255,255,255,.18); color: #fff; }
-  .mine .file .act { border: 0; background: rgba(255,255,255,.2); color: #fff; }
-  .mine .file progress, .mine .file progress::-webkit-progress-bar { background: rgba(255,255,255,.25); }
-  .mine .file progress::-webkit-progress-value { background: #fff; }
-  .mine .file progress::-moz-progress-bar { background: #fff; }
-  .typing { padding-left: 4px; }
+  .item .at { display: none; }
   .compose { padding: 10px 12px max(12px, env(safe-area-inset-bottom)); }
   .compose textarea { border-radius: 22px; border-color: var(--line); background: #F7F8FA; font-size: 16px; }
   #attach { border: 0; border-radius: 50%; background: var(--page); }

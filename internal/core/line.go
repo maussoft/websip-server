@@ -329,7 +329,7 @@ func (t *trunk) LineIncoming(out Outside, from, name, codec string) {
 	}) {
 		a, _ := t.hub.accounts.Get(t.number)
 		for _, d := range a.Devices {
-			t.hub.cfg.Notifier.Ring(d.ID, printable(name), printable(from), "Outside line")
+			t.hub.cfg.Notifier.Ring(d.ID, id, printable(name), printable(from), "Outside line")
 		}
 	}
 }

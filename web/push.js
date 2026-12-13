@@ -14,10 +14,12 @@ const sameKey = (stored, wanted) => {
 };
 
 export class Push {
-  // woken is called when a notification came in while the page was there.
-  constructor(device, woken) {
+  // woken is called when a notification came in while the page was there. late
+  // tells whether the call it is about has been answered or is over.
+  constructor(device, woken, late) {
     this.device = device;
     this.woken = woken;
+    this.late = late;
     this.worker = null;
     this.failed = null; // why it does not work
   }
@@ -36,7 +38,9 @@ export class Push {
     this.worker = await navigator.serviceWorker.register('/sw.js');
     this.worker.update().catch(() => {});
     navigator.serviceWorker.addEventListener('message', (e) => {
-      if (e.data && e.data.type === 'pushed') this.woken();
+      if (!e.data || e.data.type !== 'pushed') return;
+      if (e.ports[0]) e.ports[0].postMessage(this.late(e.data.call));
+      this.woken();
     });
   }
 

@@ -57,6 +57,8 @@ export class CallAudio {
     this.stream = this.ctx = this.encoder = this.decoder = this.playback = null;
     this.txSeq = 0;
     this.micAt = 0;
+    this.loud = 0; // how loud the microphone is, from 0 to 1
+    this.loudAt = 0;
     this.codec = 'opus';
     this.narrow = {}; // a G.711 converter for each law and direction
     this.restarted();
@@ -197,6 +199,7 @@ export class CallAudio {
   captured(pcm) {
     const timestamp = this.micAt;
     this.micAt += this.settings.frameMs * 1000;
+    this.meter(pcm);
     if (!this.up || this.muted) return;
     if (this.codec !== 'opus') {
       this.frame(this.codec, this.law(this.codec, 'out').encode(pcm));
@@ -208,6 +211,24 @@ export class CallAudio {
     });
     this.encoder.encode(data);
     data.close();
+  }
+
+  // meter goes up at once and comes down slowly, so that there is something to
+  // see. Loudness is heard in decibels: -60 is a quiet room, and -10 is as loud
+  // as speech gets.
+  meter(pcm) {
+    let sum = 0;
+    for (const v of pcm) sum += v * v;
+    const db = 10 * Math.log10(sum / pcm.length + 1e-10);
+    const loud = Math.min(1, Math.max(0, (db + 60) / 50));
+    this.loud = Math.max(loud, this.loud - this.settings.frameMs / 400);
+    this.loudAt = performance.now();
+  }
+
+  // level is how loud what is being sent is, from 0 to 1. A microphone that was
+  // pulled out gives nothing any more, and not silence.
+  level() {
+    return this.up && !this.muted && performance.now() - this.loudAt < 250 ? this.loud : 0;
   }
 
   encoded(chunk) {

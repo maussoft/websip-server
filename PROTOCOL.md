@@ -256,7 +256,8 @@ An account has one call at a time, on one of its devices.
 
 `{"type": "decline", "id": 6, "call": "c81f"}` declines. Every incoming call
 also sends a notification, because a device that is connected may still be
-asleep. It rings for 30 seconds and then ends with `no-answer`. A device that
+asleep. The notification has the id of the call, so that one that arrives late
+does not ring for a call that was answered already. A call rings for 30 seconds and then ends with `no-answer`. A device that
 logs in during that time gets `incoming` as usual.
 
 The caller sees `ringing` whether or not anybody is there. Saying more would
