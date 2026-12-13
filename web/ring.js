@@ -25,7 +25,9 @@ export class Ringer {
   async ready() {
     if (!this.ctx) this.ctx = new AudioContext();
     if (this.ctx.state === 'suspended') {
-      await Promise.race([this.ctx.resume().catch(() => {}), new Promise((r) => setTimeout(r, 250))]);
+      // A slow device still gets to ring, when it is there.
+      const running = this.ctx.resume().then(() => this.sound()).catch(() => {});
+      await Promise.race([running, new Promise((r) => setTimeout(r, 250))]);
     }
     return this.ctx.state === 'running';
   }

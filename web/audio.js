@@ -95,18 +95,26 @@ export class CallAudio {
     const still = () => { if (this.turn !== turn) throw new Error('The call was over before it began.'); };
     // Before the microphone: on a phone this decides which speaker is used.
     this.session('play-and-record');
+    // Also before it, because by the time somebody has allowed the microphone
+    // the browser may have forgotten the click.
+    const ctx = this.ctx = new AudioContext({ sampleRate: RATE, latencyHint: 'interactive' });
+    ctx.resume().catch(() => {});
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, sampleRate: RATE, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
     if (this.turn !== turn) stream.getTracks().forEach((t) => t.stop());
     still();
     this.stream = stream;
-    const ctx = this.ctx = new AudioContext({ sampleRate: RATE, latencyHint: 'interactive' });
-    if (ctx.state === 'suspended') {
-      // Without a click behind it this may wait for one for ever.
-      await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 500))]);
+    if (ctx.state !== 'running') {
+      // Without a click behind it this may wait for one for ever. With one it is
+      // the device that takes its time, and a headset can need seconds.
+      const clicked = !navigator.userActivation || navigator.userActivation.hasBeenActive;
+      await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, clicked ? 8000 : 500))]);
       still();
-      if (ctx.state !== 'running') throw new Error('The browser wants a click before it plays sound.');
+      if (ctx.state !== 'running') {
+        throw new Error(clicked ? 'The sound did not start. Check the speaker or headset of this device.'
+          : 'The browser wants a click before it plays sound.');
+      }
     }
     await ctx.audioWorklet.addModule('/worklets/capture-processor.js');
     await ctx.audioWorklet.addModule('/worklets/playback-processor.js');
