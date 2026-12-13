@@ -25,7 +25,13 @@ type Account struct {
 	Expires     int  // requested registration lifetime, in seconds
 	Register    bool // false makes this an outbound only line
 	PublicHost  string
+	// Permit is asked before anything is sent to the server, with the address
+	// its name turned out to have. Without one every address will do.
+	Permit func(ip net.IP) error
 }
+
+// ErrNotPermitted is the server having an address that Permit refused.
+var ErrNotPermitted = errors.New("sip: that address is not permitted")
 
 // authUser is the name to authenticate as, which is usually but not always the
 // name the phone answers to.
@@ -306,7 +312,7 @@ func (p *Phone) emit(fn func()) {
 
 // Start opens the transport and, if the account asks for it, registers.
 func (p *Phone) Start() error {
-	tp, err := Dial(p.acct.Transport, p.acct.serverAddr(), 0, Events{
+	tp, err := dialPermitted(p.acct.Transport, p.acct.serverAddr(), 0, p.acct.Permit, Events{
 		Message: func(m *Message, from net.Addr) { p.post(func() { p.receive(m, from) }) },
 		Up:      func() { p.post(p.transportUp) },
 		Down:    func(err error) { p.post(func() { p.transportDown(err) }) },
@@ -707,6 +713,12 @@ func (p *Phone) response(m *Message) {
 	if !ok {
 		return // a response to something we already finished with
 	}
+	if _, method := m.CSeq(); method != tx.method {
+		// A CANCEL has the branch of the INVITE it cancels, and so has the
+		// answer to it. Taken for the answer to the INVITE, that would be a call
+		// that was picked up.
+		return
+	}
 	if m.Status < 200 {
 		// A provisional response stops the retransmission of an INVITE: the
 		// far end has it, it is just taking its time.
@@ -1034,7 +1046,7 @@ func (p *Phone) sendInvite(c *Call, offer []byte) {
 }
 
 func (p *Phone) onInviteResponse(c *Call, invite, res *Message) {
-	if c.state == callEnded {
+	if c.state == callEnded && (!c.cancelled || res.Status >= 300) {
 		return
 	}
 	// The far end's tag turns a request into a dialog, and everything after

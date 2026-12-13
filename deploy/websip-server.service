@@ -2,19 +2,26 @@
 #
 #   install -m 0755 websip-server /usr/local/bin/
 #   install -m 0644 deploy/websip-server.service /etc/systemd/system/
+#   install -m 0600 deploy/websip-server.conf /etc/
 #   systemctl daemon-reload && systemctl enable --now websip-server
 #
 # Apache terminates TLS, so this listens on the loopback only and speaks plain
 # HTTP. Nothing outside the machine can reach it directly.
 
 [Unit]
-Description=websip-server, a SIP telephone in a browser
+Description=websip-server, calls, chat and files in a browser
 Documentation=https://github.com/mevdschee/websip-server
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/websip-server -addr 127.0.0.1:8080
+# All settings are in /etc/websip-server.conf. It has secrets in it, so only root
+# can read it, and systemd hands the service a copy. To not have it on this disk
+# in plain sight at all, encrypt it and say LoadCredentialEncrypted= here:
+#
+#   systemd-creds encrypt --name=websip-server.conf websip-server.conf /etc/websip-server.conf
+LoadCredential=websip-server.conf:/etc/websip-server.conf
+ExecStart=/usr/local/bin/websip-server -config %d/websip-server.conf
 Restart=on-failure
 RestartSec=2
 
@@ -25,16 +32,9 @@ RestartSec=2
 # vapid.key is the keypair the push notifications are signed with. Replace it
 # and every browser that had subscribed has to subscribe again.
 #
-# state.json is the accounts and the subscriptions, so that a restart does not
-# silence every telephone until somebody opens the page again. The accounts on
-# our own switchboard exist nowhere else, so back it up together with state.key.
-# It has the SIP passwords in it, so it is encrypted with the key in state.key and written
-# 0600. A key beside the thing it encrypts keeps the state file safe in a
-# backup and nowhere else; to keep the key off this disk entirely, put a base64
-# 32 byte key in STATE_KEY, which systemd can supply from an encrypted
-# credential:
-#
-#   LoadCredentialEncrypted=state.key:/etc/credstore.encrypted/state.key
+# state.json is the accounts and how to notify them. They exist nowhere else, so
+# back it up. It has email addresses and the SIP passwords of the outside lines in
+# it, so encrypt the backup.
 #
 # Without a writable StateDirectory the server does not start, or starts and
 # cannot give anybody an account.

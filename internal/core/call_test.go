@@ -10,9 +10,11 @@ import (
 
 // notifier writes down who was rung.
 type notifier struct {
-	mu     sync.Mutex
-	rung   []string
-	forgot []string
+	mu        sync.Mutex
+	rung      []string
+	wrote     []string
+	forgot    []string
+	reachable map[string]bool
 }
 
 func (n *notifier) Ring(device, name, number, _ string) int {
@@ -20,6 +22,17 @@ func (n *notifier) Ring(device, name, number, _ string) int {
 	defer n.mu.Unlock()
 	n.rung = append(n.rung, fmt.Sprintf("%s: %s %s", device, name, number))
 	return 1
+}
+func (n *notifier) Message(device, name, number string) int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.wrote = append(n.wrote, fmt.Sprintf("%s: %s %s", device, name, number))
+	return 1
+}
+func (n *notifier) Reachable(device string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.reachable[device]
 }
 func (n *notifier) Forget(device string) {
 	n.mu.Lock()
@@ -269,6 +282,17 @@ func TestABlockedCallerReachesNothing(t *testing.T) {
 	carol := p.person("cccccccccccccccc")
 	carol.dial(p.bob.number)
 	p.bob.expect(map[string]any{"type": "incoming", "from": carol.number})
+}
+
+func TestMeasuringTheDelay(t *testing.T) {
+	p := newParty(t)
+	p.alice.speak <- []byte{frameAsk, 0, 0, 0, 1} // with no call it goes nowhere
+	p.talking()
+	p.alice.speak <- []byte{frameAsk, 0, 0, 0, 2, 9} // not a way to move anything else
+	p.alice.speak <- []byte{frameAsk, 0, 0, 0, 3}
+	p.bob.hears([]byte{frameAsk, 0, 0, 0, 3})
+	p.bob.speak <- []byte{frameReply, 0, 0, 0, 3}
+	p.alice.hears([]byte{frameReply, 0, 0, 0, 3})
 }
 
 func TestBlockingSomebodyWhoIsRinging(t *testing.T) {

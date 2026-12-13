@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 
 	"github.com/mevdschee/websip-server/internal/core"
+	"github.com/mevdschee/websip-server/internal/mail"
 	"github.com/mevdschee/websip-server/internal/push"
 	"github.com/mevdschee/websip-server/internal/ws"
 )
@@ -52,6 +54,36 @@ func restoreCore(raw json.RawMessage, accounts *core.Accounts, ringer *push.Ring
 			}
 		}
 	}
+	return nil
+}
+
+// newMailer is how codes are sent. Without a key there is none, except in
+// development, where they are in the log.
+func newMailer(key, from string, dev bool, log *slog.Logger) (core.Mailer, error) {
+	if key != "" {
+		sender, err := mail.New(key, from)
+		if err != nil {
+			return nil, err // and not a nil *Sender, which is not a nil Mailer
+		}
+		return sender, nil
+	}
+	if dev {
+		return logMailer{log}, nil
+	}
+	log.Warn("no way to send mail, so nobody can confirm an email address; set resend-key and mail-from")
+	return nil, nil
+}
+
+// logMailer is for development only: whoever reads the log can log in.
+type logMailer struct{ log *slog.Logger }
+
+func (l logMailer) SendCode(_, code string) error {
+	l.log.Warn("no mail is sent, so here is the code", "code", code)
+	return nil
+}
+
+func (l logMailer) SendChanged(_, number string) error {
+	l.log.Warn("no mail is sent, so the old address is not told of the new one", "number", number)
 	return nil
 }
 

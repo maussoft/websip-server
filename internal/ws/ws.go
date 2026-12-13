@@ -69,16 +69,6 @@ func (e *CloseError) Error() string {
 	return fmt.Sprintf("ws: closed with status %d: %s", e.Code, e.Reason)
 }
 
-// IsClean reports whether err is a close that needs no operator attention: the
-// peer navigated away, reloaded, or hung up.
-func IsClean(err error) bool {
-	var ce *CloseError
-	if errors.As(err, &ce) {
-		return ce.Code == CloseNormal || ce.Code == CloseGoingAway || ce.Code == CloseNoStatus
-	}
-	return errors.Is(err, io.EOF)
-}
-
 // Upgrader turns an HTTP request into a Conn.
 type Upgrader struct {
 	// MaxMessageSize caps a single (possibly fragmented) message. Zero means 1 MiB.

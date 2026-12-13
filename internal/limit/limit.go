@@ -1,4 +1,4 @@
-// Package limit rations what one address may do in a minute.
+// Package limit rations what one address may do in some time.
 package limit
 
 import (
@@ -7,12 +7,13 @@ import (
 	"time"
 )
 
-// Limiter is a bucket per key that refills over a minute.
+// Limiter is a bucket per key that refills over a window.
 type Limiter struct {
-	perMinute int
-	mu        sync.Mutex
-	buckets   map[string]*bucket
-	swept     time.Time
+	count   float64
+	window  time.Duration
+	mu      sync.Mutex
+	buckets map[string]*bucket
+	swept   time.Time
 }
 
 type bucket struct {
@@ -21,8 +22,11 @@ type bucket struct {
 }
 
 // New makes one that allows perMinute of something per key.
-func New(perMinute int) *Limiter {
-	return &Limiter{perMinute: perMinute, buckets: map[string]*bucket{}, swept: time.Now()}
+func New(perMinute int) *Limiter { return Per(perMinute, time.Minute) }
+
+// Per makes one that allows count of something per key in every window.
+func Per(count int, window time.Duration) *Limiter {
+	return &Limiter{count: float64(count), window: window, buckets: map[string]*bucket{}, swept: time.Now()}
 }
 
 // Allow takes one, and reports whether there was one to take.
@@ -33,11 +37,11 @@ func (l *Limiter) Allow(key string) bool {
 	l.sweep(now)
 	b, ok := l.buckets[key]
 	if !ok {
-		b = &bucket{tokens: float64(l.perMinute), seen: now}
+		b = &bucket{tokens: l.count, seen: now}
 		l.buckets[key] = b
 	}
-	refill := now.Sub(b.seen).Minutes() * float64(l.perMinute)
-	b.tokens = min(b.tokens+refill, float64(l.perMinute))
+	refill := float64(now.Sub(b.seen)) / float64(l.window) * l.count
+	b.tokens = min(b.tokens+refill, l.count)
 	b.seen = now
 	if b.tokens < 1 {
 		return false
@@ -53,19 +57,21 @@ func (l *Limiter) Refund(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if b, ok := l.buckets[key]; ok {
-		b.tokens = min(b.tokens+1, float64(l.perMinute))
+		b.tokens = min(b.tokens+1, l.count)
 	}
 }
 
 // sweep forgets the keys that have gone quiet, so the map is bounded by how
-// many are asking now rather than by how many ever have.
+// many are asking now rather than by how many ever have. A bucket that has been
+// left alone for a whole window is full again, so nothing is lost with it.
 func (l *Limiter) sweep(now time.Time) {
-	if now.Sub(l.swept) < 5*time.Minute {
+	quiet := max(l.window, 5*time.Minute)
+	if now.Sub(l.swept) < quiet {
 		return
 	}
 	l.swept = now
 	for key, b := range l.buckets {
-		if now.Sub(b.seen) > 5*time.Minute {
+		if now.Sub(b.seen) > quiet {
 			delete(l.buckets, key)
 		}
 	}

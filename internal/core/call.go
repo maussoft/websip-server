@@ -1,16 +1,17 @@
 package core
 
-import (
-	"crypto/rand"
-	"encoding/hex"
-	"time"
-)
+import "time"
 
 const (
 	// frameOpus is the first byte of an Opus frame, and frameHeader what comes
 	// before the audio: that byte and a sequence number.
 	frameOpus   = 1
 	frameHeader = 5
+	// frameAsk and frameReply measure the delay of a call. They are a header
+	// and nothing else, and wait in line with the audio, because that is the
+	// wait they are there to measure.
+	frameAsk   = 4
+	frameReply = 5
 	// maxFrame is far above what speech needs and below what would let a call
 	// be used to move something else quickly.
 	maxFrame = 1500
@@ -19,6 +20,9 @@ const (
 // call is one conversation, from the moment it is dialled. It knows numbers
 // rather than connections, which is what lets a connection come and go under
 // it. Everything in it is covered by Hub.mu.
+//
+// An outside call has one number, as the caller or as the callee. The other one
+// is empty and out is there instead.
 type call struct {
 	id             string
 	caller, callee string
@@ -29,6 +33,12 @@ type call struct {
 	ghost bool
 	ring  *time.Timer
 	away  map[string]*time.Timer // by number, for a connection that was lost
+
+	out          Outside
+	far, farName string // who is at the other end of out
+	codec        string
+	early        bool   // there is sound already, though nobody has answered
+	detail       string // why it failed, in the words of the provider
 }
 
 func (c *call) other(number string) string {
@@ -43,17 +53,35 @@ func state(c *call, what, reason string) map[string]any {
 	if reason != "" {
 		m["reason"] = reason
 	}
+	if c.detail != "" {
+		m["detail"] = c.detail
+	}
 	return m
 }
 
 // connected tells a number that the call is up, and with whom. The caller holds
 // mu.
 func (h *Hub) connected(c *call, number string) {
+	if number == "" {
+		return
+	}
 	m := state(c, "up", "")
-	m["codec"] = "opus"
-	a, _ := h.accounts.Get(c.other(number))
-	m["name"] = a.Name
+	if c.far != "" || c.out != nil {
+		m["codec"] = c.codec
+	} else {
+		m["codec"] = "opus"
+		a, _ := h.accounts.Get(c.other(number))
+		m["name"] = a.Name
+	}
 	h.tell(number, m)
+}
+
+// ringingAt tells the caller of an outside call that there is something to hear
+// before it is answered, and in what. The caller holds mu.
+func (h *Hub) ringingAt(c *call) {
+	m := state(c, "ringing", "")
+	m["early"], m["codec"] = true, c.codec
+	h.tell(c.caller, m)
 }
 
 // tell sends to a number, if it is here. The caller holds mu.
@@ -65,7 +93,7 @@ func (h *Hub) tell(number string, v any) {
 
 func (h *Hub) startCall(s *session, m *request) {
 	if m.Via == "line" {
-		s.answer(m.ID, nil, errNoLine)
+		h.startOutside(s, m)
 		return
 	}
 	if m.Via != "" || !validNumber(m.To) || m.To == s.number {
@@ -83,13 +111,13 @@ func (h *Hub) startCall(s *session, m *request) {
 	}
 	h.unknown.Refund(s.number)
 
-	id := make([]byte, 8)
-	if _, err := rand.Read(id); err != nil {
+	id, err := newCallID()
+	if err != nil {
 		s.answer(m.ID, nil, err)
 		return
 	}
 	c := &call{
-		id: hex.EncodeToString(id), caller: s.number, callee: callee.Number,
+		id: id, caller: s.number, callee: callee.Number,
 		away: map[string]*time.Timer{},
 	}
 	if h.place(s, m.ID, c) {
@@ -122,13 +150,7 @@ func (h *Hub) place(s *session, id int64, c *call) bool {
 		return false
 	}
 	s.send(state(c, "ringing", ""))
-	c.ring = time.AfterFunc(h.cfg.RingFor, func() {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if !c.up {
-			h.end(c, "no-answer")
-		}
-	})
+	c.ring = h.ringing(c)
 	if blocked {
 		c.ghost = true
 		return false
@@ -138,8 +160,22 @@ func (h *Hub) place(s *session, id int64, c *call) bool {
 	return true
 }
 
+// ringing ends a call that nobody answers.
+func (h *Hub) ringing(c *call) *time.Timer {
+	return time.AfterFunc(h.cfg.RingFor, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if !c.up {
+			h.end(c, "no-answer")
+		}
+	})
+}
+
 // incoming is a call as it is announced to the callee.
 func (h *Hub) incoming(c *call) map[string]any {
+	if c.out != nil {
+		return map[string]any{"type": "incoming", "call": c.id, "from": c.far, "name": c.farName, "via": "line"}
+	}
 	a, _ := h.accounts.Get(c.caller)
 	return map[string]any{"type": "incoming", "call": c.id, "from": c.caller, "name": a.Name}
 }
@@ -149,6 +185,16 @@ func (h *Hub) describe(c *call, number string) map[string]any {
 	now := "ringing"
 	if c.up {
 		now = "up"
+	}
+	if c.out != nil {
+		m := map[string]any{
+			"call": c.id, "state": now, "number": c.far, "name": c.farName, "incoming": number == c.callee,
+			"via": "line", "codec": c.codec,
+		}
+		if c.early {
+			m["early"] = true
+		}
+		return m
 	}
 	a, _ := h.accounts.Get(c.other(number))
 	m := map[string]any{"call": c.id, "state": now, "number": c.other(number), "incoming": number == c.callee}
@@ -170,6 +216,9 @@ func (h *Hub) answerCall(s *session, m *request) {
 	}
 	c.up = true
 	c.ring.Stop()
+	if c.out != nil {
+		c.out.Answer()
+	}
 	s.answer(m.ID, nil, nil)
 	h.connected(c, c.caller)
 	h.connected(c, c.callee)
@@ -213,6 +262,9 @@ func (h *Hub) end(c *call, reason string) {
 	for _, t := range c.away {
 		t.Stop()
 	}
+	if c.out != nil {
+		c.out.Hangup(reason)
+	}
 	numbers := []string{c.caller, c.callee}
 	if c.ghost {
 		numbers = numbers[:1]
@@ -249,23 +301,35 @@ func (h *Hub) returned(c *call, number string) {
 		t.Stop()
 		delete(c.away, number)
 	}
-	if c.up {
+	if c.out != nil {
+		c.out.Restarted()
+	} else if c.up {
 		h.connected(c, c.other(number))
 	}
 }
 
 // relay passes audio to the other side. What is in it is between the clients.
 func (h *Hub) relay(s *session, frame []byte) {
-	if len(frame) <= frameHeader || len(frame) > maxFrame || frame[0] != frameOpus {
+	if len(frame) < frameHeader || len(frame) > maxFrame {
+		return
+	}
+	measuring := frame[0] == frameAsk || frame[0] == frameReply
+	if measuring != (len(frame) == frameHeader) {
 		return
 	}
 	h.mu.Lock()
 	var to *session
-	if c := h.calls[s.number]; c != nil && c.up && h.sessions[s.number] == s {
-		to = h.sessions[c.other(s.number)]
+	var out Outside
+	if c := h.calls[s.number]; c != nil && (c.up || c.early) && h.sessions[s.number] == s {
+		if out = c.out; out == nil {
+			to = h.sessions[c.other(s.number)]
+		}
 	}
 	h.mu.Unlock()
-	if to != nil {
+	if out != nil && !measuring {
+		out.Audio(frame)
+	}
+	if to != nil && (measuring || frame[0] == frameOpus) {
 		to.sendAudio(frame)
 	}
 }

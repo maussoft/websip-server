@@ -1,6 +1,10 @@
 # Local development certificates and keys are generated, never committed.
 deploy/certs/
 websip-server
+deploy.sh
 
 # The push signing key, generated on first run.
 vapid.key
+
+# The accounts, in plain text.
+state.json

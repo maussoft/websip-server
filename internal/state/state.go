@@ -1,34 +1,18 @@
-// Package state is what a restart would otherwise cost.
+// Package state is what has to survive a restart: the accounts, and how to
+// notify the devices they are on. The accounts exist nowhere else.
 //
-// Everything this server holds is memory: the accounts a browser handed over,
-// the registrations standing on them, and the push subscriptions that are the
-// only way to reach a telephone whose page is shut. A restart drops all three,
-// and every phone goes quiet until somebody opens the page again. On a machine
-// that gets deployed to, that is the difference between a telephone and a
-// telephone that works on Tuesdays.
+// It is one file, JSON, replaced atomically, mode 0600, written before an
+// account is confirmed to anybody, every few minutes, and once on the way out.
 //
-// So it is written down. One file, JSON, replaced atomically, mode 0600,
-// rewritten every few minutes and once on the way out, so a crash costs what
-// arrived since the last write rather than everything.
+// The SIP passwords of the outside lines are in it. There is no way around that
+// part: sending a REGISTER means answering a digest challenge, answering a
+// digest challenge means having the password, and a server that has to register
+// after a restart with nobody there to tell it anything has to have kept one.
 //
-// The accounts are in it, which means the SIP passwords are in it. There is no
-// way around that part: sending a REGISTER means answering a digest challenge,
-// answering a digest challenge means having the password, and a server that
-// has to register after a restart with nobody there to tell it anything has to
-// have kept one.
-//
-// So the contents are encrypted, AES-256-GCM under a key of their own, with a
-// fresh nonce on every write. What that is worth depends entirely on where the
-// key is, and it is worth saying which is which. Against somebody who can read
-// the directory, a key in the file next to it is decoration and this buys
-// nothing. Against the state file turning up somewhere the key did not, which
-// is a backup, a snapshot, an rsync or a support bundle, it is the difference
-// between a credential leak and an opaque blob. Hand the key over through the
-// environment instead, as systemd can from a TPM sealed credential, and the
-// first case is covered too.
-//
-// Being an AEAD, it also means a state file that has been altered is refused
-// rather than half believed, which a plain file could not tell you.
+// It is not encrypted. The server has to be able to read it by itself, so the key
+// would be on the same machine, and whoever can read the one can read the other.
+// What protects it is that nobody else may read the file. A copy of it, such as
+// a backup, needs protection of its own.
 //
 // There is no database here on purpose. This is a few kilobytes with no
 // queries in it, read once at startup and rewritten on a timer, by one
@@ -37,10 +21,6 @@
 package state
 
 import (
-	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,75 +29,34 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
-
-	"github.com/mevdschee/websip-server/internal/push"
 )
-
-// version is the shape of what is inside. Any other is refused rather than
-// half read.
-const version = 2
-
-// magic marks an encrypted file and says which format it is, so that one
-// written by a later build is refused rather than decrypted into nonsense. It
-// is also the additional data the seal is bound to, which is what stops a file
-// being passed off as a different format by rewriting its first ten bytes.
-var magic = []byte("WSASSTATE1")
-
-// nonceSize is what GCM wants, and a fresh one is drawn for every write.
-const nonceSize = 12
-
-// Phone is one browser as it survives a restart: which telephone it is, what
-// it configured, when it was last seen, and where to notify it.
-type Phone struct {
-	ID       string              `json:"id"`
-	Accounts string              `json:"accounts"`
-	Seen     time.Time           `json:"seen"`
-	Subs     []push.Subscription `json:"subscriptions,omitempty"`
-}
 
 // Contents is everything that is kept.
 type Contents struct {
-	Phones []Phone
-	// Switchboard belongs to our own switchboard, which is the only thing that
-	// knows what is in it. A server running without one has to hand back what
-	// it was given: these are accounts, and nobody else has the passwords.
-	Switchboard json.RawMessage
-	// Core is the accounts of the new protocol, with how to notify them.
+	// Core is the accounts, with how to notify them. Only the server's main
+	// program knows what is in it.
 	Core json.RawMessage
 }
 
 type contents struct {
-	Version     int             `json:"version"`
-	Written     string          `json:"written"`
-	Phones      []Phone         `json:"phones"`
-	Switchboard json.RawMessage `json:"switchboard,omitempty"`
-	Core        json.RawMessage `json:"core,omitempty"`
+	Written string          `json:"written"`
+	Core    json.RawMessage `json:"core,omitempty"`
 }
 
-// File is the state on disk, encrypted under key.
+// File is the state on disk.
 type File struct {
 	path string
-	aead cipher.AEAD
 	log  *slog.Logger
 	mu   sync.Mutex
 }
 
-// Open names the file and the key its contents are sealed under. It is not
-// read or created here; a server with nowhere to write should still start, and
-// say so.
-func Open(path string, key []byte, log *slog.Logger) (*File, error) {
+// Open names the file. It is not read or created here; a server with nowhere to
+// write should still start, and say so.
+func Open(path string, log *slog.Logger) *File {
 	if log == nil {
 		log = slog.Default()
 	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, fmt.Errorf("state: %w", err)
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("state: %w", err)
-	}
-	return &File{path: path, aead: aead, log: log}, nil
+	return &File{path: path, log: log}
 }
 
 // Path is where the state is kept.
@@ -136,19 +75,15 @@ func (f *File) Load() (Contents, error) {
 	if err != nil {
 		return Contents{}, err
 	}
-	plain, err := f.open(b)
-	if err != nil {
-		return Contents{}, err
-	}
 	var c contents
-	if err := json.Unmarshal(plain, &c); err != nil {
+	if err := json.Unmarshal(b, &c); err != nil {
 		return Contents{}, fmt.Errorf("state: %s is not readable: %w", f.path, err)
 	}
-	if c.Version != version {
-		return Contents{}, fmt.Errorf("state: %s was written by version %d, this build reads %d",
-			f.path, c.Version, version)
+	// Taking that for a first run would write over whatever it is.
+	if len(c.Core) == 0 {
+		return Contents{}, fmt.Errorf("state: there are no accounts in %s, not even an empty list", f.path)
 	}
-	return Contents{Phones: c.Phones, Switchboard: c.Switchboard, Core: c.Core}, nil
+	return Contents{Core: c.Core}, nil
 }
 
 // Save replaces the file, or leaves the old one exactly as it was.
@@ -156,22 +91,15 @@ func (f *File) Load() (Contents, error) {
 // The write goes to a temporary file beside it and is renamed over the top,
 // which on any filesystem this runs on is atomic. Writing in place would mean
 // a machine that lost power mid-write came back to half a file, and half a
-// file here is every telephone silent rather than the last few minutes lost.
+// file here is every account gone.
 func (f *File) Save(c Contents) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	b, err := json.MarshalIndent(contents{
-		Version:     version,
-		Written:     time.Now().UTC().Format(time.RFC3339),
-		Phones:      c.Phones,
-		Switchboard: c.Switchboard,
-		Core:        c.Core,
+		Written: time.Now().UTC().Format(time.RFC3339),
+		Core:    c.Core,
 	}, "", "  ")
-	if err != nil {
-		return err
-	}
-	sealed, err := f.seal(b)
 	if err != nil {
 		return err
 	}
@@ -189,7 +117,7 @@ func (f *File) Save(c Contents) error {
 		tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(sealed); err != nil {
+	if _, err := tmp.Write(b); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -204,45 +132,12 @@ func (f *File) Save(c Contents) error {
 	return os.Rename(name, f.path)
 }
 
-// seal encrypts one whole file: the marker, a fresh nonce, and the sealed
-// contents. The marker is bound in as additional data, so it cannot be swapped
-// for another format's without the seal failing.
-func (f *File) seal(plain []byte) ([]byte, error) {
-	nonce := make([]byte, nonceSize)
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
-	}
-	out := make([]byte, 0, len(magic)+nonceSize+len(plain)+f.aead.Overhead())
-	out = append(out, magic...)
-	out = append(out, nonce...)
-	return f.aead.Seal(out, nonce, plain, magic), nil
-}
-
-// open is seal backwards, and says which of the several ways it can fail this
-// was, because they mean different things: a key that has changed, a file from
-// a later build, and a file somebody edited are three different conversations.
-func (f *File) open(b []byte) ([]byte, error) {
-	if !bytes.HasPrefix(b, magic) {
-		return nil, fmt.Errorf("state: %s is not a state file this build wrote", f.path)
-	}
-	rest := b[len(magic):]
-	if len(rest) < nonceSize+f.aead.Overhead() {
-		return nil, fmt.Errorf("state: %s is too short to be one", f.path)
-	}
-	plain, err := f.aead.Open(nil, rest[:nonceSize], rest[nonceSize:], magic)
-	if err != nil {
-		return nil, fmt.Errorf("state: %s will not decrypt, so either the key has "+
-			"changed or the file has", f.path)
-	}
-	return plain, nil
-}
-
 // ------------------------------------------------------------- the keeper --
 
 // Every is how often the file is rewritten. It is a compromise with a crash:
-// what is lost is whatever arrived since the last write, and five minutes of
-// subscriptions is a handful of browsers having to visit again rather than all
-// of them. It is not a setting, because there is no interesting answer to what
+// what is lost is whatever arrived since the last write that did not ask for one
+// itself, and five minutes of subscriptions is a handful of browsers having to
+// visit again rather than all of them. It is not a setting, because there is no interesting answer to what
 // it should be on one machine as against another.
 const Every = 5 * time.Minute
 

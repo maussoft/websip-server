@@ -12,7 +12,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"net"
 	"strconv"
 	"strings"
 )
@@ -61,16 +60,6 @@ func (ps *Params) Set(name, value string) {
 		}
 	}
 	*ps = append(*ps, Param{name, value})
-}
-
-func (ps *Params) Del(name string) {
-	out := (*ps)[:0]
-	for _, p := range *ps {
-		if !strings.EqualFold(p.Name, name) {
-			out = append(out, p)
-		}
-	}
-	*ps = out
 }
 
 func (ps Params) String() string {
@@ -206,19 +195,6 @@ func (u URI) String() string {
 	}
 	b.WriteString(u.Params.String())
 	return b.String()
-}
-
-// HostPort is the URI's address in the form the net package wants, filling in
-// the default port for the scheme.
-func (u URI) HostPort() string {
-	port := u.Port
-	if port == 0 {
-		port = 5060
-		if u.Scheme == "sips" {
-			port = 5061
-		}
-	}
-	return net.JoinHostPort(u.Host, strconv.Itoa(port))
 }
 
 // ------------------------------------------------------------------ addr ---
@@ -393,21 +369,6 @@ func (h *Header) Set(name, value string) {
 
 func (h *Header) Add(name, value string) {
 	*h = append(*h, Field{canonical(name), value})
-}
-
-// Prepend puts a header at the front, which is where a new Via goes.
-func (h *Header) Prepend(name, value string) {
-	*h = append(Header{{canonical(name), value}}, *h...)
-}
-
-func (h *Header) Del(name string) {
-	out := (*h)[:0]
-	for _, f := range *h {
-		if !strings.EqualFold(f.Name, name) {
-			out = append(out, f)
-		}
-	}
-	*h = out
 }
 
 // compactForms are the single letter header names RFC 3261 allows, which small

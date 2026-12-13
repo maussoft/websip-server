@@ -1,0 +1,711 @@
+// Everything the messenger knows: the account, the contacts, and the open chats
+// with what is in them. There is nothing about the page in here.
+//
+// Chats are in memory only, by design. Closing one removes it, and so does
+// closing the page. Only the account and the contacts are kept.
+
+const MAX_TEXT = 4000;
+const TYPING_LASTS = 5000;
+const TYPING_EVERY = 3000;
+const RETRY_AFTER = 15000;
+const JOIN_WITHIN = 70000; // the server gives up on a file after a minute
+
+export const validNumber = (s) => /^[1-9]\d{5}$/.test(s);
+
+// Somebody on the telephone network is called tel: and their number here. Six
+// digits can be a telephone number too, and the two are not to be confused.
+const TEL = 'tel:';
+export const isOutside = (id) => id.startsWith(TEL);
+export const outsideId = (number) => TEL + number;
+export const outsideNumber = (s) => s.replace(/[\s().\/-]/g, '');
+export const validOutside = (s) => /^\+?[\d*#]{1,32}$/.test(s);
+export const spaced = (id) => (isOutside(id) ? id.slice(TEL.length) || 'Unknown number' : id.replace(/^(\d{3})(\d{3})$/, '$1 $2'));
+export const clock = (ms) => {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+};
+
+const bytes = (s) => new TextEncoder().encode(s).length;
+
+function randomHex(n) {
+  const b = crypto.getRandomValues(new Uint8Array(n));
+  return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+// Kept is what stays on the device.
+class Kept {
+  constructor(storage) { this.storage = storage; }
+  get(key, otherwise) {
+    try {
+      return JSON.parse(this.storage.getItem('websip.' + key)) ?? otherwise;
+    } catch (e) {
+      return otherwise;
+    }
+  }
+  set(key, value) {
+    if (value === null) this.storage.removeItem('websip.' + key);
+    else this.storage.setItem('websip.' + key, JSON.stringify(value));
+  }
+}
+
+export class Model {
+  // net has ask and tell. on has changed(), alert(number, kind) for something
+  // that asks for attention, and call(event) for the audio: 'early', 'up' and
+  // 'ended'. courier has newKeys, sendFile and receiveFile.
+  constructor({ storage, net, on, courier, now = Date.now }) {
+    this.courier = courier;
+    this.kept = new Kept(storage);
+    this.net = net;
+    this.on = on;
+    this.now = now;
+
+    this.device = this.kept.get('device', null);
+    if (!this.device) {
+      this.device = randomHex(16);
+      this.kept.set('device', this.device);
+    }
+    this.account = this.kept.get('account', null); // number, key, email, name
+    this.contacts = this.kept.get('contacts', []); // number, name, theirs
+    this.blocked = new Set();
+    this.online = new Set();
+    this.chats = new Map();
+    this.viewing = null; // the number whose chat is being looked at
+    this.call = null;
+    this.line = null; // the outside line: address, account, state, detail
+    this.loggedIn = false;
+    this.lastTyping = new Map();
+    this.seen = new Set(); // messages shown already, the newest last
+    this.over = null; // the last call that ended here
+    this.retrying = new Map();
+  }
+
+  // ------------------------------------------------------------- account --
+
+  login(move = false) {
+    const { number, key } = this.account;
+    return this.net.ask({ type: 'login', number, key, device: this.device, ...(move && { move }) })
+      .then((a) => { this.entered(a); return a; });
+  }
+
+  askCode(email) {
+    return this.net.ask({ type: 'email', email, device: this.device });
+  }
+
+  confirm(email, code, move = false) {
+    return this.net.ask({ type: 'confirm', email, code, device: this.device, ...(move && { move }) })
+      .then((a) => {
+        this.account = { number: a.number, key: a.key };
+        this.entered(a);
+        return a;
+      });
+  }
+
+  // changeEmail gives this number another address, with a code that was sent
+  // there.
+  changeEmail(email, code) {
+    return this.net.ask({ type: 'confirm', email, code }).then((a) => {
+      this.account.email = a.email;
+      this.kept.set('account', this.account);
+      this.on.changed();
+    });
+  }
+
+  entered(a) {
+    Object.assign(this.account, { email: a.email, name: a.name });
+    this.kept.set('account', this.account);
+    this.blocked = new Set(a.blocked);
+    this.line = a.line || null;
+    this.loggedIn = true;
+    this.online.clear();
+    this.sendContacts();
+    this.reconcileCall(a.call);
+    for (const number of this.chats.keys()) {
+      this.flush(number);
+      // The server forgets what is on offer when this connection goes.
+      for (const f of this.files(number)) {
+        if (f.mine && f.stage === 'offered' && f.state === 'delivered') this.offer(number, f, true).catch(() => {});
+      }
+    }
+    this.on.changed();
+  }
+
+  // lost is the connection being gone. A call goes on: the server keeps it for
+  // a while, and login says whether it is still there.
+  lost() {
+    this.loggedIn = false;
+    this.online.clear();
+    for (const chat of this.chats.values()) chat.typing = 0;
+    this.on.changed();
+  }
+
+  rename(name) {
+    return this.net.ask({ type: 'name', name }).then(() => {
+      this.account.name = name.trim();
+      this.kept.set('account', this.account);
+      this.on.changed();
+    });
+  }
+
+  // logout forgets the account here, because it is gone or is somewhere else.
+  logout() {
+    this.account = null;
+    this.loggedIn = false;
+    this.line = null;
+    for (const number of this.chats.keys()) {
+      for (const f of this.files(number)) this.endFile(f, 'failed');
+    }
+    this.kept.set('account', null);
+    this.online.clear();
+    this.endCall('failed');
+    this.on.changed();
+  }
+
+  deleteAccount() {
+    return this.net.ask({ type: 'delete', key: this.account.key }).then(() => {
+      this.chats.clear();
+      this.viewing = null;
+      this.contacts = [];
+      this.kept.set('contacts', null);
+      this.logout();
+    });
+  }
+
+  // ------------------------------------------------------------ contacts --
+
+  contact(number) { return this.contacts.find((c) => c.number === number); }
+
+  // name is what to call somebody: what they are called here, or else what they
+  // call themselves, or else their number.
+  name(number) {
+    const c = this.contact(number);
+    const chat = this.chats.get(number);
+    return (c && c.name) || (chat && chat.theirs) || (c && c.theirs) || spaced(number);
+  }
+
+  // short is the name as one would say it, where the whole of it is in view
+  // already.
+  short(number) {
+    const name = this.name(number);
+    return /^[\d+*# ]+$/.test(name) || isOutside(number) ? name : name.split(/\s+/)[0];
+  }
+
+  saveContact(number, name) {
+    const c = this.contact(number);
+    if (c) c.name = name.trim();
+    else {
+      const chat = this.chats.get(number);
+      this.contacts.push({ number, name: name.trim(), theirs: chat ? chat.theirs : '' });
+      this.sendContacts();
+    }
+    this.kept.set('contacts', this.contacts);
+    this.on.changed();
+  }
+
+  removeContact(number) {
+    this.contacts = this.contacts.filter((c) => c.number !== number);
+    this.online.delete(number);
+    this.kept.set('contacts', this.contacts);
+    this.sendContacts();
+    this.on.changed();
+  }
+
+  sendContacts() {
+    if (!this.loggedIn) return;
+    this.net.ask({ type: 'watch', numbers: this.contacts.map((c) => c.number).filter(validNumber) }).catch(() => {});
+  }
+
+  // block also closes the chat, but not before the server has agreed, or it
+  // would be gone with nobody blocked. A call has ended by then, and a caller
+  // who was ringing has not been told.
+  block(number, on = true) {
+    return this.net.ask({ type: on ? 'block' : 'unblock', number }).then(() => {
+      if (on) {
+        this.blocked.add(number);
+        this.close(number);
+      } else this.blocked.delete(number);
+      this.on.changed();
+    });
+  }
+
+  // callsThemselves remembers the name somebody gave.
+  callsThemselves(number, theirs) {
+    if (!theirs) return;
+    const chat = this.chats.get(number);
+    if (chat) chat.theirs = theirs;
+    const c = this.contact(number);
+    if (c && c.theirs !== theirs) {
+      c.theirs = theirs;
+      this.kept.set('contacts', this.contacts);
+    }
+  }
+
+  // --------------------------------------------------------------- chats --
+
+  chat(number) {
+    let chat = this.chats.get(number);
+    if (!chat) {
+      chat = { number, theirs: '', items: [], unread: 0, typing: 0, at: this.now() };
+      this.chats.set(number, chat);
+    }
+    return chat;
+  }
+
+  view(number) {
+    this.viewing = number;
+    const chat = this.chats.get(number);
+    if (chat) chat.unread = 0;
+    this.on.changed();
+  }
+
+  add(number, item) {
+    const chat = this.chat(number);
+    chat.at = item.at = this.now();
+    chat.items.push(item);
+    return chat;
+  }
+
+  undelivered(number) {
+    const chat = this.chats.get(number);
+    return chat ? chat.items.filter((i) => i.mine && (i.kind === 'text' || (i.kind === 'file' && i.stage === 'offered')) &&
+      i.state !== 'delivered' && i.state !== 'failed') : [];
+  }
+
+  // send returns what is wrong with a text, if anything.
+  send(number, text) {
+    text = text.trim();
+    if (!text) return '';
+    if (bytes(text) > MAX_TEXT) return 'That message is too long. Send it in parts.';
+    const item = { kind: 'text', mine: true, text, msg: randomHex(8), state: 'sending' };
+    this.add(number, item);
+    this.lastTyping.delete(number);
+    this.transmit(number, item);
+    this.on.changed();
+    return '';
+  }
+
+  transmit(number, item) {
+    if (!this.loggedIn) return; // goes along after logging in
+    const sent = item.kind === 'file' ? this.offer(number, item) :
+      this.net.ask({ type: 'message', to: number, msg: item.msg, text: item.text });
+    sent.then(() => {
+      if (item.state === 'sending') item.state = 'sent';
+      this.on.changed();
+    }, (e) => {
+      if (item.state === 'delivered' || e.code === 'offline') return;
+      if (e.code === 'limit' || e.code === 'failed') {
+        this.retryLater(number);
+        return;
+      }
+      item.state = 'failed';
+      item.why = e.message;
+      if (item.kind === 'file') this.endFile(item, 'failed');
+      this.on.changed();
+    });
+  }
+
+  // flush sends again all that has not been confirmed. The other side shows a
+  // message once, however often it comes.
+  flush(number) {
+    for (const item of this.undelivered(number)) this.transmit(number, item);
+  }
+
+  retryLater(number) {
+    if (this.retrying.has(number)) return;
+    this.retrying.set(number, setTimeout(() => {
+      this.retrying.delete(number);
+      this.flush(number);
+    }, RETRY_AFTER));
+  }
+
+  typing(number) {
+    const now = this.now();
+    if (!this.chats.has(number) || now - (this.lastTyping.get(number) || 0) < TYPING_EVERY) return;
+    this.lastTyping.set(number, now);
+    this.net.tell({ type: 'typing', to: number });
+  }
+
+  isTyping(number) {
+    const chat = this.chats.get(number);
+    return !!chat && chat.typing > this.now();
+  }
+
+  // close removes a chat, and with it everything that was said.
+  close(number) {
+    const chat = this.chats.get(number);
+    if (this.call && this.call.number === number) this.hangUp();
+    if (!chat) return;
+    if (this.undelivered(number).length) this.net.tell({ type: 'forget', to: number });
+    for (const f of this.files(number)) this.cancelFile(number, f);
+    clearTimeout(this.retrying.get(number));
+    this.retrying.delete(number);
+    this.lastTyping.delete(number);
+    chat.items.length = 0;
+    this.chats.delete(number);
+    this.on.changed();
+  }
+
+  // ------------------------------------------------------- from the server --
+
+  message(m) {
+    switch (m.type) {
+      case 'presence':
+        if (m.online) this.online.add(m.number);
+        else {
+          this.online.delete(m.number);
+          const chat = this.chats.get(m.number);
+          if (chat) chat.typing = 0;
+        }
+        break;
+      case 'message': this.received(m); break;
+      case 'received': this.delivered(m); break;
+      case 'waiting': {
+        const item = this.find(m.to, m.msg);
+        if (item && item.state !== 'delivered') item.state = 'waiting';
+        break;
+      }
+      case 'ready': this.flush(m.number); break;
+      case 'typing': {
+        const chat = this.chats.get(m.from);
+        if (chat) {
+          chat.typing = this.now() + TYPING_LASTS;
+          setTimeout(() => this.on.changed(), TYPING_LASTS + 50);
+        }
+        break;
+      }
+      case 'file-offer': this.offered(m); break;
+      case 'file-accept': {
+        const f = this.file(m.from, m.file, true);
+        if (f && f.stage === 'offered') {
+          f.theirs = m.pub;
+          this.moving(f);
+        }
+        break;
+      }
+      case 'file-go': this.carry(m); break;
+      case 'file-cancel': {
+        const f = this.file(m.from, m.file);
+        if (f) this.endFile(f, m.reason === 'failed' ? 'failed' : 'cancelled');
+        break;
+      }
+      case 'line': this.line = m; break;
+      case 'incoming': this.incoming(m); break;
+      case 'call-state': this.callState(m); break;
+      default: return;
+    }
+    this.on.changed();
+  }
+
+  find(number, msg) {
+    const chat = this.chats.get(number);
+    return chat && chat.items.find((i) => i.mine && i.msg === msg);
+  }
+
+  // first confirms that something has arrived, and reports whether it is new.
+  first(from, msg) {
+    this.net.tell({ type: 'received', to: from, msg });
+    const key = from + ' ' + msg;
+    if (this.seen.has(key)) return false;
+    this.seen.add(key);
+    if (this.seen.size > 500) this.seen.delete(this.seen.keys().next().value);
+    return true;
+  }
+
+  received(m) {
+    if (!this.first(m.from, m.msg)) return;
+    const chat = this.add(m.from, { kind: 'text', mine: false, text: m.text });
+    chat.typing = 0;
+    this.callsThemselves(m.from, m.name);
+    this.attention(chat, 'message');
+  }
+
+  delivered(m) {
+    const item = this.find(m.from, m.msg);
+    if (item) item.state = 'delivered';
+  }
+
+  // attention counts something as unread, unless it is being looked at.
+  attention(chat, kind) {
+    const seen = this.on.alert(chat.number, kind);
+    if (!seen) chat.unread++;
+  }
+
+  // --------------------------------------------------------------- files --
+  //
+  // A file is an item with a stage: offered, moving, done, failed or cancelled.
+  // Until the offer has arrived it is sent again like any message.
+
+  files(number) {
+    const chat = this.chats.get(number);
+    return chat ? chat.items.filter((i) => i.kind === 'file') : [];
+  }
+
+  file(number, id, mine) {
+    return this.files(number).find((f) => f.msg === id && (mine === undefined || f.mine === mine));
+  }
+
+  // busyFiles are those that closing would cut off.
+  busyFiles(number) { return this.files(number).filter((f) => f.stage === 'offered' && f.mine || f.stage === 'moving'); }
+
+  async sendFile(number, blob) {
+    const keys = await this.courier.newKeys();
+    const item = {
+      kind: 'file', mine: true, msg: randomHex(8), name: blob.name, size: blob.size, blob, keys,
+      state: 'sending', stage: 'offered', got: 0,
+    };
+    this.add(number, item);
+    this.transmit(number, item);
+    this.on.changed();
+  }
+
+  offer(number, f, known = false) {
+    return this.net.ask({
+      type: 'file-offer', to: number, file: f.msg, name: f.name, size: f.size, pub: f.keys.pub, ...(known && { known }),
+    });
+  }
+
+  offered(m) {
+    if (!this.first(m.from, m.file)) return;
+    const chat = this.add(m.from, {
+      kind: 'file', mine: false, msg: m.file, name: m.name, size: m.size, theirs: m.pub, stage: 'offered', got: 0,
+    });
+    this.callsThemselves(m.from, m.who);
+    this.attention(chat, 'message');
+  }
+
+  async acceptFile(number, f) {
+    if (f.stage !== 'offered') return;
+    f.keys = f.keys || await this.courier.newKeys();
+    this.moving(f);
+    this.on.changed();
+    try {
+      await this.net.ask({ type: 'file-accept', to: number, file: f.msg, pub: f.keys.pub });
+    } catch (e) {
+      clearTimeout(f.timer);
+      f.stage = e.code === 'no-file' ? 'cancelled' : 'offered';
+      this.on.changed();
+      if (e.code !== 'no-file') throw e;
+    }
+  }
+
+  moving(f) {
+    f.stage = 'moving';
+    f.began = this.now();
+    f.timer = setTimeout(() => {
+      this.endFile(f, 'failed');
+      this.on.changed();
+    }, JOIN_WITHIN);
+  }
+
+  carry(m) {
+    // Who is sent a token for which side follows from whose file it is. The
+    // same id on both sides would be a client that picks them badly.
+    const f = this.files(m.with).find((x) => x.msg === m.file && x.stage === 'moving' && !x.carrier);
+    if (!f) return;
+    clearTimeout(f.timer);
+    const progress = (n) => { f.got = Math.max(0, n); };
+    const common = { token: m.token, keys: f.keys, theirs: f.theirs, file: f.msg, progress };
+    f.carrier = f.mine ? this.courier.sendFile({ ...common, blob: f.blob }) :
+      this.courier.receiveFile({ ...common, size: f.size });
+    f.carrier.done.then((blob) => {
+      if (f.stage !== 'moving') return;
+      f.stage = 'done';
+      f.got = f.size;
+      f.blob = f.mine ? null : blob;
+      f.keys = null;
+      if (!f.mine) this.on.saved(f);
+      this.on.changed();
+    }, () => {
+      this.endFile(f, 'failed');
+      this.on.changed();
+    });
+  }
+
+  // endFile is a file not arriving.
+  endFile(f, stage) {
+    if (f.stage !== 'offered' && f.stage !== 'moving') return;
+    clearTimeout(f.timer);
+    f.stage = stage;
+    f.blob = f.keys = null;
+    if (f.carrier) f.carrier.stop();
+  }
+
+  cancelFile(number, f) {
+    if (f.stage !== 'offered' && f.stage !== 'moving') return;
+    this.net.tell({ type: 'file-cancel', to: number, file: f.msg });
+    this.endFile(f, 'cancelled');
+    this.on.changed();
+  }
+
+  // --------------------------------------------------------- outside line --
+
+  // canDialOut reports whether the line works now.
+  canDialOut() { return !!this.line && (this.line.state === 'registered' || this.line.state === 'outbound'); }
+
+  // setLine attaches a SIP account. The password goes beside it, so that it
+  // needs no quoting.
+  setLine({ server, user, password, login, port, transport, incoming }) {
+    const account = '<sip:' + user + '@' + server + (port ? ':' + port : '') + ';transport=' + transport + '>' +
+      (login ? ';auth_user=' + login : '') + ';regint=' + (incoming ? 300 : 0);
+    return this.net.ask({ type: 'line-set', account, password });
+  }
+
+  removeLine() {
+    return this.net.ask({ type: 'line-remove' }).then(() => {
+      this.line = null;
+      this.on.changed();
+    });
+  }
+
+  digits(digits) {
+    if (this.call && this.call.id) this.net.ask({ type: 'digits', call: this.call.id, digits }).catch(() => {});
+  }
+
+  // --------------------------------------------------------------- calls --
+
+  // dial starts a call. The microphone has to be open already.
+  dial(number) {
+    const call = { id: null, number, incoming: false, state: 'dialing', since: 0, muted: false };
+    this.call = call;
+    this.chat(number);
+    this.on.changed();
+    const to = isOutside(number) ? { to: number.slice(TEL.length), via: 'line' } : { to: number };
+    return this.net.ask({ type: 'call', ...to }).then((a) => {
+      if (this.call !== call) { // given up on before it had begun
+        this.net.ask({ type: 'hangup', call: a.call }).catch(() => {});
+        return;
+      }
+      call.id = a.call;
+      call.state = 'ringing';
+      this.on.changed();
+    }, (e) => {
+      if (this.call === call) this.drop();
+      throw e;
+    });
+  }
+
+  incoming(m) {
+    if (this.call && this.call.id === m.call) {
+      this.call.unsure = false;
+      return;
+    }
+    if (m.call === this.over) { // declined while there was no connection
+      this.net.ask({ type: 'decline', call: m.call }).catch(() => {});
+      return;
+    }
+    if (this.call) this.endCall('failed'); // one that the server has no more
+    const number = m.via === 'line' ? outsideId(m.from) : m.from;
+    this.call = { id: m.call, number, incoming: true, state: 'incoming', since: 0, muted: false };
+    this.chat(number);
+    this.callsThemselves(number, m.name);
+    this.on.alert(number, 'call');
+  }
+
+  answer() {
+    const call = this.call;
+    if (!call || call.state !== 'incoming') return Promise.resolve();
+    return this.net.ask({ type: 'answer', call: call.id });
+  }
+
+  hangUp() {
+    const call = this.call;
+    if (!call) return;
+    if (call.id) {
+      const type = call.state === 'incoming' ? 'decline' : 'hangup';
+      this.net.ask({ type, call: call.id }).catch(() => {});
+    }
+    this.endCall(call.state === 'incoming' ? 'declined' : 'hangup', true);
+    this.on.changed();
+  }
+
+  callState(m) {
+    const call = this.call;
+    // The answer to a call comes before anything else about it, so one with
+    // another id is over here already.
+    if (!call || call.id !== m.call) return;
+    if (m.state === 'ended') {
+      this.endCall(m.reason, false, m.detail);
+      return;
+    }
+    if (m.codec) call.codec = m.codec;
+    if (m.state === 'up') {
+      if (call.state !== 'up') call.since = this.now();
+      call.state = 'up';
+      this.callsThemselves(call.number, m.name);
+      this.on.call('up');
+      return;
+    }
+    call.state = m.state;
+    if (m.early) {
+      call.early = true; // the other side makes its own ringing tone
+      this.on.call('early');
+    }
+  }
+
+  // reconcileCall brings the call here in line with what login said.
+  reconcileCall(there) {
+    const call = this.call;
+    if (there && there.call === this.over) { // ended while there was no connection
+      this.net.ask({ type: 'hangup', call: there.call }).catch(() => {});
+      there = null;
+    }
+    if (there) {
+      const number = there.via === 'line' ? outsideId(there.number) : there.number;
+      if (call && call.id === there.call) {
+        if (there.state === 'up' && call.state !== 'up') call.since = this.now();
+        call.state = there.state;
+      } else {
+        if (call) this.endCall('failed');
+        this.call = {
+          id: there.call, number, incoming: there.incoming,
+          state: there.state, since: this.now(), muted: false,
+        };
+        this.chat(number);
+        this.callsThemselves(number, there.name);
+      }
+      this.call.codec = there.codec;
+      this.call.early = !!there.early;
+      if (there.state === 'up' || there.early) this.on.call(there.state === 'up' ? 'up' : 'early');
+      return;
+    }
+    if (!call) return;
+    if (call.state !== 'incoming') {
+      this.endCall('failed');
+      return;
+    }
+    // One that still rings is announced again right after this.
+    call.unsure = true;
+    setTimeout(() => {
+      if (this.call === call && call.unsure) {
+        this.endCall('no-answer');
+        this.on.changed();
+      }
+    }, 2000);
+  }
+
+  endCall(reason, here = false, detail = '') {
+    const call = this.call;
+    if (!call) return;
+    const was = call.state;
+    this.drop();
+    const lasted = was === 'up' ? clock(this.now() - call.since) : '';
+    const missed = was === 'incoming' && !here;
+    let label;
+    if (was === 'up') label = reason === 'failed' ? 'Call lost' : reason === 'moved' ? 'Call moved' : 'Voice call';
+    else if (missed) label = reason === 'declined' ? 'Declined call' : 'Missed call';
+    else if (was === 'incoming') label = 'Declined call';
+    else {
+      label = {
+        busy: 'Busy', declined: 'Call declined', 'no-answer': 'No answer', hangup: 'Cancelled call',
+      }[reason] || 'Call failed' + (detail ? ' (' + detail + ')' : '');
+    }
+    const chat = this.add(call.number, { kind: 'call', label, lasted, missed: label === 'Missed call' });
+    if (label === 'Missed call') this.attention(chat, 'missed');
+  }
+
+  // drop is the end of a call without a trace of it in the chat.
+  drop() {
+    this.over = this.call.id;
+    this.call = null;
+    this.on.call('ended');
+  }
+}

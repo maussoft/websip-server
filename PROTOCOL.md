@@ -1,8 +1,7 @@
 # The websip protocol
 
-A proposal, not yet what the code does. It describes how a client talks to the
-server once SIP is no longer used inside it. SIP stays at one edge, as the way
-to reach the telephone network through somebody's own provider.
+This is what the client in `web` and `internal/core` speak. SIP stays at one
+edge, as the way to reach the telephone network through somebody's own provider.
 
     browser --+                    +-- browser
               +-- WebSocket: core -+
@@ -17,11 +16,10 @@ Two rules keep it simple:
 
 ## Numbers
 
-An account is a six digit **number**, the **email address** it was made with,
+An account is a six digit **number**, an **email address** that was confirmed,
 and a **key**, 144 random bits that the server hands out once. The server keeps
 only a SHA-256 hash of the key. That is enough for a key this long, and it means
-the state file no longer holds anything one can log in with. (It can today,
-because SIP needs the password itself.)
+the state file holds nothing one can log in here with.
 
 An email address has one number. It is there to get an account and to get it
 back, and nobody but its owner is ever shown it.
@@ -50,13 +48,17 @@ client that has another one reloads itself. Older versions are not supported.
 
 ### Logging in
 
-    server  {"type": "hello", "version": 1, "audio": {"frameMs": 20, "bitrate": 24000}}
+    server  {"type": "hello", "version": 2, "audio": {"frameMs": 20, "bitrate": 24000}, "lines": true, "maxFile": 1073741824}
 
     client  {"type": "login", "id": 1, "number": "482913", "key": "...", "device": "9f2c..."}
     server  {"type": "ok", "re": 1, "email": "mara@example.com", "name": "Front desk", "line": null, "call": null, "blocked": []}
 
+`lines` is whether this server has outside lines, and `maxFile` the largest file
+it passes on in bytes, or 0 if it passes on none.
+
 A device without a key gets one by confirming an email address, described
-below. Nothing but `login`, `email` and `confirm` is accepted before logging in.
+below. Nothing but `login`, `email` and `confirm` is accepted before logging in,
+and `login` is not accepted after it.
 
 The key is never in a URL, where it would end up in an access log. Failed logins
 are limited per network address, and an unknown number gets the same answer as a
@@ -64,7 +66,9 @@ wrong key. They are not limited per number: the key is too long to guess, and
 such a limit would let anybody lock somebody else out.
 
 A device that logs in while it still has an older connection replaces it. That
-is what a phone changing networks looks like. `call` is then the call it was
+is what a phone changing networks looks like, and also a second window of the
+same browser. The old connection is closed with the reason `logged in again`, and
+a client that sees that does not come back by itself. `call` is then the call it was
 on, which carries on:
 
     {"call": "c81f", "state": "up", "number": "100456", "name": "Jan", "incoming": false}
@@ -123,6 +127,27 @@ described next, except that the old device, if it was not connected, gets `login
 instead of `elsewhere` when it comes back, because its key is no longer valid.
 
 Name, blocked numbers and outside line come along. Contacts do not.
+
+### Changing the email address
+
+Once logged in, the same two messages give the number another address:
+
+    client  {"type": "email", "id": 4, "email": "mara@new.example.com"}
+    server  {"type": "ok", "re": 4}
+
+    client  {"type": "confirm", "id": 5, "email": "mara@new.example.com", "code": "PLDQXA"}
+    server  {"type": "ok", "re": 5, "email": "mara@new.example.com"}
+
+The code goes to the new address. `device` is left out, since the server knows
+which one is logged in. Number, key and everything else stay as they are, and
+the old address is free for another number.
+
+An address that has a number of its own gives the error `taken`. That is said
+only after the right code, so to somebody who can read its mail. `email` itself
+answers `ok` as always.
+
+The old address gets a mail that says it was changed. It cannot undo it: whoever
+has the device logged in can change it back there.
 
 ### Moving to another device
 
@@ -201,9 +226,9 @@ When it does, the other side gets `up` once more.
 
 ### Audio
 
-As it is today:
+Every binary frame is one piece of audio:
 
-    byte  0     1 Opus, 2 G.711 mu-law, 3 G.711 A-law
+    byte  0     1 Opus, 2 G.711 mu-law, 3 G.711 A-law, 4 and 5 see below
     bytes 1-4   sequence number, big endian
     bytes 5..   the payload
 
@@ -214,6 +239,21 @@ dropped and never queued, so that delay cannot build up.
 
 Numbering may start again after an `up`, since a client that was reloaded does
 not know where it was.
+
+### Delay
+
+Between websip users a client can measure how long the way to the other side is.
+It sends a frame of type 4 with a number of its own choosing in bytes 1-4 and no
+payload, and the other client sends the same number straight back as type 5. The
+server passes both on in line with the audio, so that they wait where the audio
+waits, and looks at neither. One with a payload is dropped.
+
+The client asks every two seconds. The delay it shows is half of the middle one
+of the last five round trips, plus one frame, what is waiting in its jitter
+buffer, and what the browser says the way to the speaker takes. The way from the
+microphone is not in it, because no browser tells. So it is an estimate, and the
+real delay is a little longer. An outside line has no other client to answer, and
+shows no delay.
 
 ## Notifications
 
@@ -233,7 +273,8 @@ it is never shown to others.
 `msg` is chosen by the sender. A message is delivered when the receiving client
 says so, not when the server has passed it on. A client that sees the same
 `msg` from the same person twice confirms it again and shows it once. Text is at
-most 4000 bytes.
+most 4000 bytes. With an `id` a `message` is answered like anything else, and
+`ok` then only says that it was understood.
 
 If nobody is there, the server does not keep the message:
 
@@ -242,7 +283,14 @@ If nobody is there, the server does not keep the message:
 
 It remembers, in memory, only that this device has something for that number. It
 sends a notification saying who wrote, without any text, and says `ready` when
-the number comes online. The client then sends its waiting messages again.
+the number comes online. The client then sends its waiting messages again. That
+is one notification for all that is waiting, and not one for each message.
+
+A connection can be dead for a while before anybody notices. If it ends with
+messages that were passed on and not confirmed, they count as waiting too. So on
+`ready`, and after logging in, a client sends again everything that has not been
+confirmed, and not only what was answered with `waiting`.
+
 Closing the chat sends `{"type": "forget", "to": "100456"}`, and the server
 drops even that.
 
@@ -253,20 +301,40 @@ Closing a chat is local. The other side is not told.
 ## Files
 
     sender    {"type": "file-offer", "to": "100456", "file": "f1", "name": "report.pdf", "size": 1048576, "pub": "..."}
+    receiver  {"type": "file-offer", "from": "482913", "who": "Front desk", "file": "f1", ...}
     receiver  {"type": "file-accept", "to": "482913", "file": "f1", "pub": "..."}
-    server    {"type": "file-go", "file": "f1", "token": "..."}        to both
+    sender    {"type": "file-accept", "from": "100456", "file": "f1", "pub": "..."}
+    both      {"type": "file-go", "with": "...", "file": "f1", "token": "..."}
 
-An offer waits for an offline receiver the way a message does. Either side can
-send `file-cancel` at any time, and closing the chat does so.
+An offer travels like a message, with the file id as its `msg`: it is confirmed
+with `received`, waits for an offline receiver, and is sent again until it is
+confirmed. The server has the open offers in memory, and forgets those of a
+sender whose connection ends. After logging in the sender therefore repeats each
+offer that was confirmed and not yet accepted, with `"known": true`, which is not
+passed on. Accepting while the sender is not there gives the error `away`.
+
+Either side can send `file-cancel` at any time, and closing the chat does so. The
+other side is told, and both are when a file fails:
+
+    {"type": "file-cancel", "from": "482913", "file": "f1", "reason": "cancelled"}
+
+`reason` is `cancelled` or `failed`.
 
 After `file-go` each side opens `/file` and sends its token as the first
 message. The token works once and for one minute. What follows is binary
 messages of at most 64 KiB. The server reads one only when it has passed on the
-previous one, so a slow receiver slows the sender down and nothing piles up.
+previous one, so a slow receiver slows the sender down and nothing piles up. It
+passes on no more than the size that was offered. When the receiver has it all it
+sends the text `done`, and the server closes both connections with `done` as the
+reason. Any other end is a failure.
 
-Each side makes a new X25519 key pair per file, with `pub` the public half. The
-pieces are encrypted with AES-256-GCM under a key derived from both, numbered,
-and the last one marked, so that missing, swapped or cut off pieces are noticed.
+Each side makes a new X25519 key pair per file, with `pub` the public half in
+unpadded base64url. The key is HKDF-SHA256 of the shared secret, with both public
+halves as the salt, the sender's first, and `websip file ` and the file id as the
+info. Every piece has 65520 bytes of the file, except the last, and is encrypted
+with AES-256-GCM. The nonce is 12 bytes: 1 for the last piece or else 0, seven
+zeros, and the number of the piece, big endian. A missing, swapped or cut off
+piece then does not decrypt. An empty file is one empty piece.
 
 The server cannot read what passes through. It does hand over the public keys,
 though, so a server that set out to could put itself in between. The client must
@@ -276,19 +344,22 @@ not claim more than that.
 
 Somebody with a SIP account at a provider can attach it to their number:
 
-    client  {"type": "line-set", "id": 6, "account": "\"Jan\" <sip:1001:secret@provider.example;transport=tcp>"}
-    server  {"type": "ok", "re": 6}
-    server  {"type": "line", "address": "sip:1001@provider.example", "state": "registered"}
+    client  {"type": "line-set", "id": 6, "account": "\"Jan\" <sip:1001@provider.example;transport=tcp>", "password": "secret"}
+    server  {"type": "ok", "re": 6, "address": "sip:1001@provider.example"}
+    server  {"type": "line", "address": "sip:1001@provider.example", "state": "registered", "account": {...}}
 
     client  {"type": "line-remove", "id": 7}
 
 `state` is `registering`, `registered` or `failed`, with the provider's words in
-`detail`.
+`detail`. A line with `regint=0` only calls out. It does not register, and is
+`outbound`. Registering again now and then is not reported.
 
-The line is written the way baresip writes it, which people can paste from a
-softphone. The server stores it with the account, encrypted, because a SIP
-provider needs the password itself. It is never sent back to the client. A
-number has at most one line for now.
+The line is written the way baresip writes it. The password can be in there too,
+but beside it there is no need to quote anything. The server stores both with the
+account, and not as a hash, because a SIP provider needs the password itself. It is never
+sent back. `account` has the rest, for a form to change it with: `server`, `port`,
+`user`, `login`, `transport` and `incoming`. `login` (and `confirm`) returns the
+same as `line`. A number has at most one line for now.
 
 The line belongs to the number, so it moves along to another device. The server
 registers it while the device is connected or can be woken by a notification, as
@@ -304,6 +375,18 @@ client asks or shows which one it is going to use. The call is on the user's
 own account and at their own cost. Keypad tones are
 `{"type": "digits", "call": "d410", "digits": "1#"}`.
 
+`codec` in `up` is what the client has to send from then on. There can be sound
+before anybody answers, such as the ringing of the network itself or the reason
+why a call will not go through. The caller then gets `ringing` once more, and
+stops making a ringing tone of its own:
+
+    {"type": "call-state", "call": "d410", "state": "ringing", "early": true, "codec": "pcma"}
+
+How long an outgoing call rings is up to the provider. If it fails, `detail` has
+what the provider said. The number of an outside caller is whatever the telephone
+network says, so it can look like somebody's websip number. Only `via` tells them
+apart.
+
 Outside calls are encrypted as far as the server and no further, and the client
 shows that.
 
@@ -313,30 +396,25 @@ A line makes the server connect to an address somebody typed in. It therefore:
 
 - refuses loopback, private and link local addresses, judged on the address the
   name resolves to and not on the name. An administrator with a PBX on their own
-  network can allow it with a flag
-- tries a wrong password three times and then waits, as it does now
+  network can allow it with `-outside-local`. The same goes for where the
+  other side wants its audio
+- does not ask a provider again within a minute after it refused a password
 - limits how often a line can be changed
-- writes no SIP traffic to the log. The trace in the page shows only that
-  user's own line
+- writes no SIP traffic to the log
 
 ## Inside the server
 
-A call has two ends, and the core sees only this:
+`internal/core` sees an outside line through two small interfaces in `line.go`:
+`Line`, which can dial and be closed, and `Outside`, the far side of one call,
+which can be answered, hung up and sent audio and keypad tones. What happens
+comes back through `LineOwner`. Nothing in them waits, since the core uses them
+while holding its lock.
 
-    type End interface {
-        Ring(from Caller)
-        Answered(codec Codec)
-        Audio(frame []byte)
-        Digits(digits string)
-        Ended(reason Reason)
-    }
+`internal/outside` implements them with `internal/sip`, `internal/sdp`,
+`internal/rtp` and `internal/baresip`. Once the telephone at `/` is gone nothing
+else imports those, and `internal/phone` and `internal/switchboard` disappear.
 
-A number is one kind of end and an outside line is the
-other. The line uses today's `internal/sip`, `internal/sdp`, `internal/rtp` and
-`internal/baresip`. Nothing else may import those. `internal/switchboard`
-disappears.
-
-A server started with `-outside=false` has no lines and opens no UDP ports.
+A server started with `-outside=false` has no such lines.
 
 ## What the server stores
 
@@ -345,7 +423,8 @@ A server started with `-outside=false` has no lines and opens no UDP ports.
     the numbers it has blocked
     the outside line, if there is one
 
-All of it is encrypted on disk and goes when the account is deleted. The email
+Only the server can read the file it is in, and all of it goes when the account is
+deleted. The email
 address can then be used for a new number. Contacts, presence, messages, calls
 and files are not stored.
 
@@ -354,6 +433,7 @@ and files are not stored.
     login       unknown number or wrong key
     code        wrong or expired code, with the attempts left in left
     mail        the mail could not be sent
+    taken       that email address has a number of its own
     elsewhere   the account is in use on another device
     limit       too often, try again later
     full        the server has no room for another account
@@ -362,6 +442,9 @@ and files are not stored.
     busy        you are in a call already
     no-call     that call is over
     no-line     there is no outside line, or it is not registered
+    away        the sender is not here now, and the file is with them
+    no-file     that file is no longer on offer
+    too-large   the file is larger than this server passes on
     line        the SIP account cannot be used, with the reason in text
     invalid     the message is not one this protocol has
     failed      something went wrong on the server

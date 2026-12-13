@@ -111,10 +111,45 @@ type bench struct {
 	// broken makes saving fail.
 	broken atomic.Bool
 	saves  atomic.Int32
+	post   *postbox
 }
 
+// postbox is everybody's mailbox.
+type postbox struct {
+	mu   sync.Mutex
+	last map[string]string // the latest code, by address
+	told map[string]string // the number that no longer has it, by address
+	sent int
+	err  error
+}
+
+func (p *postbox) SendCode(to, code string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.err != nil {
+		return p.err
+	}
+	p.last[to] = code
+	p.sent++
+	return nil
+}
+
+func (p *postbox) SendChanged(to, number string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.told[to] = number
+	return nil
+}
+
+func (p *postbox) code(address string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.last[address]
+}
+func (p *postbox) fail(err error) { p.mu.Lock(); defer p.mu.Unlock(); p.err = err }
+
 func newBench(t *testing.T, tune func(*Config)) *bench {
-	b := &bench{t: t}
+	b := &bench{t: t, post: &postbox{last: map[string]string{}, told: map[string]string{}}}
 	cfg := Config{
 		Accounts: NewAccounts(0, func() error {
 			if b.broken.Load() {
@@ -123,7 +158,8 @@ func newBench(t *testing.T, tune func(*Config)) *bench {
 			b.saves.Add(1)
 			return nil
 		}),
-		CreatePerMinute: 100, FailuresPerMinute: 100,
+		Mailer:          b.post,
+		CreatePerMinute: 100, FailuresPerMinute: 100, CodesPerNetwork: 100,
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	if tune != nil {
@@ -150,8 +186,19 @@ func (b *bench) connect() *client { b.t.Helper(); return b.connectFrom("192.0.2.
 func (b *bench) newcomer(device string) (c *client, number, key string) {
 	b.t.Helper()
 	c = b.connect()
-	got := c.ok(map[string]any{"type": "create", "device": device})
+	got := c.ok(b.coded(c, device+"@example.com", device))
 	return c, got["number"].(string), got["key"].(string)
+}
+
+// coded asks for a code and returns the message that confirms it.
+func (b *bench) coded(c *client, email, device string) map[string]any {
+	b.t.Helper()
+	c.ok(map[string]any{"type": "email", "email": email, "device": device})
+	return confirm(email, b.post.code(strings.ToLower(strings.TrimSpace(email))), device)
+}
+
+func confirm(email, code, device string) map[string]any {
+	return map[string]any{"type": "confirm", "email": email, "code": code, "device": device}
 }
 
 func login(number, key, device string) map[string]any {
@@ -234,9 +281,10 @@ func TestNothingIsPossibleBeforeLoggingInAndNoSecondLoginAfter(t *testing.T) {
 	for _, typ := range []string{"name", "block", "delete", "nonsense", ""} {
 		c.refused("invalid", map[string]any{"type": typ, "number": "100789"})
 	}
-	c.refused("invalid", map[string]any{"type": "create", "device": "short"})
-	c.ok(map[string]any{"type": "create", "device": laptop})
-	c.refused("invalid", map[string]any{"type": "create", "device": laptop})
+	c.refused("invalid", map[string]any{"type": "email", "email": "a@example.com", "device": "short"})
+	again := b.coded(c, "a@example.com", laptop)
+	c.ok(again)
+	c.refused("invalid", login("482913", "key", laptop))
 	c.refused("invalid", map[string]any{"type": "nonsense"})
 
 	c.in <- []byte("{not json")
@@ -248,9 +296,12 @@ func TestNothingIsPossibleBeforeLoggingInAndNoSecondLoginAfter(t *testing.T) {
 func TestAConnectionThatNeverLogsInIsClosed(t *testing.T) {
 	b := newBench(t, func(c *Config) { c.LoginWithin = 100 * time.Millisecond })
 	in := b.connect()
-	in.ok(map[string]any{"type": "create", "device": laptop})
+	in.ok(b.coded(in, "a@example.com", laptop))
+	waiting := b.connect()
+	code := b.coded(waiting, "b@example.com", mobile)
 	b.connect().ended()
 	time.Sleep(100 * time.Millisecond)
+	waiting.ok(code) // somebody looking for their mail is given the time
 	in.ok(map[string]any{"type": "name", "name": "still here"})
 }
 
@@ -360,7 +411,8 @@ func TestAChangeThatCannotBeSavedIsUndone(t *testing.T) {
 	move := login(number, key, mobile)
 	move["move"] = true
 	other.refused("failed", move)
-	got := other.ask(map[string]any{"type": "create", "device": mobile})
+	newcomer := b.coded(other, "new@example.com", mobile)
+	got := other.ask(newcomer)
 	if got["code"] != "failed" || strings.Contains(got["text"].(string), "secret") {
 		t.Errorf("told %v", got)
 	}
@@ -371,16 +423,29 @@ func TestAChangeThatCannotBeSavedIsUndone(t *testing.T) {
 	}
 	b.broken.Store(false)
 	c.ok(map[string]any{"type": "name", "name": "after"})
+	other.ok(newcomer) // the code was not used up by it
 }
 
 func TestCreatingIsLimited(t *testing.T) {
 	b := newBench(t, func(c *Config) { c.CreatePerMinute = 2; c.Accounts = NewAccounts(3, nil) })
-	create := map[string]any{"type": "create", "device": laptop}
-	b.connect().ok(create)
-	b.connect().ok(create)
-	b.connect().refused("limit", create)
-	b.connectFrom("198.51.100.7").ok(create)
-	b.connectFrom("198.51.100.7").refused("full", create)
+	join := func(from, who string) (*client, map[string]any) {
+		c := b.connectFrom(from)
+		return c, b.coded(c, who+"@example.com", laptop)
+	}
+	const here, there = "192.0.2.1", "198.51.100.7"
+	for _, who := range []string{"a", "b"} {
+		c, m := join(here, who)
+		c.ok(m)
+	}
+	c, m := join(here, "c")
+	c.refused("limit", m)
+	// Getting a number back is not making one.
+	c, m = join(here, "a")
+	c.ok(m)
+	c, m = join(there, "d")
+	c.ok(m)
+	c, m = join(there, "e")
+	c.refused("full", m)
 }
 
 func TestNames(t *testing.T) {
@@ -395,10 +460,12 @@ func TestNames(t *testing.T) {
 }
 
 func TestADoubtfulStateIsRefused(t *testing.T) {
-	good := Account{Number: "100123", KeyHash: hashKey("x"), Device: laptop}
+	good := Account{Number: "100123", Email: "a@example.com", KeyHash: hashKey("x"), Device: laptop}
 	bad := func(change func(*Account)) []Account { a := good; change(&a); return []Account{a} }
 	for name, list := range map[string][]Account{
 		"twice":     {good, good},
+		"one email": {good, func() Account { a := good; a.Number = "100124"; return a }()},
+		"no email":  bad(func(a *Account) { a.Email = "" }),
 		"number":    bad(func(a *Account) { a.Number = "12" }),
 		"no hash":   bad(func(a *Account) { a.KeyHash = "" }),
 		"half hash": bad(func(a *Account) { a.KeyHash = a.KeyHash[:32] }),

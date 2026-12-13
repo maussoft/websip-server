@@ -72,6 +72,12 @@ func (h *Hub) blocked(number, other string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.refresh(other, number)
+	if h.accounts.HasBlocked(number, other) {
+		h.endFiles(number, other)
+	}
+	if h.sessions[number] != nil {
+		h.ready(other, number)
+	}
 	c := h.calls[number]
 	if c == nil || c.other(number) != other || !h.accounts.HasBlocked(number, other) {
 		return

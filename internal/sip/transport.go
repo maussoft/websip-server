@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -60,11 +61,17 @@ const keepalive = 30 * time.Second
 
 // Dial opens a transport to addr, which is a host:port.
 func Dial(protocol, addr string, localPort int, ev Events, log *slog.Logger) (Transport, error) {
+	return dialPermitted(protocol, addr, localPort, nil, ev, log)
+}
+
+// dialPermitted is Dial to an address that permit agrees with, each time it is
+// looked up.
+func dialPermitted(protocol, addr string, localPort int, permit func(net.IP) error, ev Events, log *slog.Logger) (Transport, error) {
 	switch strings.ToUpper(protocol) {
 	case "", "UDP":
-		return dialUDP(addr, localPort, ev, log)
+		return dialUDP(addr, localPort, permit, ev, log)
 	case "TCP":
-		return dialTCP(addr, ev, log)
+		return dialTCP(addr, permit, ev, log)
 	}
 	return nil, fmt.Errorf("sip: unsupported transport %q", protocol)
 }
@@ -80,10 +87,13 @@ type udpTransport struct {
 	closed    chan struct{}
 }
 
-func dialUDP(addr string, localPort int, ev Events, log *slog.Logger) (Transport, error) {
+func dialUDP(addr string, localPort int, permit func(net.IP) error, ev Events, log *slog.Logger) (Transport, error) {
 	remote, err := net.ResolveUDPAddr("udp4", addr)
 	if err != nil {
 		return nil, fmt.Errorf("sip: resolving %s: %w", addr, err)
+	}
+	if permit != nil && permit(remote.IP) != nil {
+		return nil, ErrNotPermitted
 	}
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: localPort})
 	if err != nil {
@@ -174,9 +184,10 @@ func (t *udpTransport) Close() error {
 // so the connection is the registration: losing it means registering again,
 // which is what the Up callback is for.
 type tcpTransport struct {
-	addr string
-	log  *slog.Logger
-	ev   Events
+	addr   string
+	dialer *net.Dialer
+	log    *slog.Logger
+	ev     Events
 
 	mu    sync.Mutex
 	conn  net.Conn
@@ -195,9 +206,20 @@ type tcpTransport struct {
 // also happens sooner than the dual stack dial's own timer does.
 const sipTCP = "tcp4"
 
-func dialTCP(addr string, ev Events, log *slog.Logger) (Transport, error) {
-	t := &tcpTransport{addr: addr, log: log, ev: ev, closed: make(chan struct{})}
-	conn, err := net.DialTimeout(sipTCP, addr, 10*time.Second)
+func dialTCP(addr string, permit func(net.IP) error, ev Events, log *slog.Logger) (Transport, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	if permit != nil {
+		// After the name was looked up and before anything is sent.
+		dialer.Control = func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil || permit(net.ParseIP(host)) != nil {
+				return ErrNotPermitted
+			}
+			return nil
+		}
+	}
+	t := &tcpTransport{addr: addr, dialer: dialer, log: log, ev: ev, closed: make(chan struct{})}
+	conn, err := dialer.Dial(sipTCP, addr)
 	if err != nil {
 		return nil, fmt.Errorf("sip: connecting to %s: %w", addr, err)
 	}
@@ -230,7 +252,7 @@ func (t *tcpTransport) run() {
 			case <-time.After(backoff):
 			}
 			backoff = min(backoff*2, 30*time.Second)
-			next, err := net.DialTimeout(sipTCP, t.addr, 10*time.Second)
+			next, err := t.dialer.Dial(sipTCP, t.addr)
 			if err != nil {
 				t.log.Info("sip: reconnect failed", "addr", t.addr, "err", err)
 				continue

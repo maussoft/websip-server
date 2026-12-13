@@ -1,10 +1,10 @@
-// Command websip-server is a telephone in a browser.
+// Command websip-server serves a messenger and is the server behind it: calls,
+// chat and files between people who have a number here, and calls to the
+// telephone network for whoever brings a SIP account.
 //
-// A page opens one WebSocket to this process, hands it the SIP accounts it was
-// configured with, and this server registers them. Calls that arrive ring the
-// page; the dialer places calls out over whichever account is picked. The
-// audio goes over that same socket, and the server never decodes any of it, so
-// it needs no cgo and no dependencies outside the standard library.
+// A client has one WebSocket to this process, with another for each file. The
+// server passes audio on and never decodes it, so it needs no cgo and no
+// dependencies outside the standard library. PROTOCOL.md is what it speaks.
 package main
 
 import (
@@ -37,24 +37,25 @@ import (
 	"time"
 
 	"github.com/mevdschee/websip-server/internal/core"
-	"github.com/mevdschee/websip-server/internal/phone"
+	"github.com/mevdschee/websip-server/internal/outside"
 	"github.com/mevdschee/websip-server/internal/push"
 	"github.com/mevdschee/websip-server/internal/state"
-	"github.com/mevdschee/websip-server/internal/switchboard/sdp"
 	"github.com/mevdschee/websip-server/internal/ws"
 )
+
+// maxControl is the largest message taken on the WebSocket.
+const maxControl = 32 << 10
 
 //go:embed web
 var embeddedWeb embed.FS
 
-// validPhoneID checks the identifier a browser gives itself.
+// validDevice checks the identifier a browser gives itself.
 //
-// It is generated in the browser and kept in its local storage; the server
-// never issues one and never writes one down. It is opaque here, so only its
-// shape matters: enough of it to be unguessable, because anyone who has it can
-// make that telephone ring, and short enough not to be a place to put anything
-// else.
-func validPhoneID(id string) bool {
+// It is generated in the browser and kept in its local storage. It is opaque
+// here, so only its shape matters: enough of it to be unguessable, because
+// anyone who has it can arrange the notifications of that device, and short
+// enough not to be a place to put anything else.
+func validDevice(id string) bool {
 	if len(id) < 16 || len(id) > 64 {
 		return false
 	}
@@ -75,27 +76,27 @@ func main() {
 	keyFile := flag.String("key", "", "TLS key file")
 	selfTLS := flag.Bool("tls", false, "serve https with a self-signed certificate generated at startup")
 	tlsHosts := flag.String("tls-hosts", "localhost,127.0.0.1,::1", "comma separated names and IPs to put in the self-signed certificate")
-	maxPhones := flag.Int("max-phones", 0, "how many browsers may hold accounts at once, 0 for no limit")
-	maxSubscribed := flag.Int("max-subscribed", 10000, "how many phones to remember notification subscriptions for; this one is fed by unauthenticated posts, so it is bounded")
-	maxAccounts := flag.Int("max-accounts", 10, "how many SIP accounts one browser may configure")
+	maxSubscribed := flag.Int("max-subscribed", 10000, "how many devices to remember notification subscriptions for; this one is fed by unauthenticated posts, so it is bounded")
+	maxAccounts := flag.Int("max-accounts", 1000, "how many numbers may be given out in total, 0 for no limit")
+	mintRate := flag.Int("mint-rate", 10, "how many numbers one network address may be given per minute")
 	bitrate := flag.Int("bitrate", 16000, "Opus bitrate in bits per second")
 	frameMs := flag.Int("frame-ms", 20, "Opus frame duration in milliseconds")
-	sipPorts := flag.String("sip-rtp", "40000-40200", "UDP port range for call audio")
-	sipHost := flag.String("sip-host", "", "public address to advertise to the SIP server, when it cannot be worked out")
-	ownSwitchboard := flag.Bool("switchboard", true, "run a switchboard of our own, which gives a browser with no account a number and puts calls through between them")
-	domain := flag.String("domain", "ws.belfabriek.app", "the SIP domain the switchboard's accounts belong to; changing it changes who every account is")
-	sipAddr := flag.String("sip", "127.0.0.1:5060", "address the switchboard answers SIP on, UDP and TCP both")
-	maxExtensions := flag.Int("max-extensions", 1000, "how many accounts the switchboard may hand out in total, 0 for no limit")
-	mintRate := flag.Int("mint-rate", 10, "how many accounts one address may be given per minute")
-	opusBitrate := flag.Int("opus-bitrate", 12000, "Opus bitrate the switchboard asks for in a call, in bits per second")
-	opusRate := flag.Int("opus-rate", 8000, "sample rate the switchboard asks for in a call, in hertz; 8000 is narrowband speech")
-	sipPark := flag.Duration("sip-park", 180*24*time.Hour, "how long to keep the accounts registered after their page closes, so a call can still wake it")
-	sipRing := flag.Duration("sip-ring", 30*time.Second, "how long to hold an incoming call ringing while a notified phone wakes up")
-	pushEnabled := flag.Bool("push", true, "let a browser subscribe to be notified when its telephone rings")
+	sipPorts := flag.String("sip-rtp", "40000-40200", "UDP port range for the audio of outside lines")
+	sipHost := flag.String("sip-host", "", "public address to advertise to a SIP provider, when it cannot be worked out")
+	ringFor := flag.Duration("ring", 30*time.Second, "how long a call rings before nobody answered it, which has to leave a notified device time to wake up")
+	pushEnabled := flag.Bool("push", true, "let a browser subscribe to be notified of calls and messages")
 	pushKey := flag.String("push-key", defaultKeyPath(), "file holding the VAPID keypair, generated on first use")
 	pushSubject := flag.String("push-subject", "", "contact address for the VAPID token, a mailto: or https: url; empty uses the site the browser subscribed on")
 	pushLocal := flag.Bool("push-local", false, "allow push endpoints on private addresses, for a push service on a test bench")
-	flag.Parse()
+	outsideLines := flag.Bool("outside", true, "let people attach a SIP account of their own to their number, to call the telephone network")
+	outsideLocal := flag.Bool("outside-local", false, "allow such an account on a private address, for a PBX on your own network")
+	maxFile := flag.Int64("max-file", 1024, "largest file people may send each other, in megabytes, 0 for none")
+	resendKey := flag.String("resend-key", "", "key for the Resend API, to mail codes with; without one nobody can get a number; only in the -config file")
+	mailFrom := flag.String("mail-from", "", "address the codes are sent from, such as \"websip <no-reply@example.com>\"")
+	if err := parseSettings(flag.CommandLine, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "websip-server:", err)
+		os.Exit(2)
+	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -124,151 +125,99 @@ func main() {
 			path:       *pushKey,
 			subject:    *pushSubject,
 			allowLocal: *pushLocal,
-			maxPhones:  *maxSubscribed,
-			ttl:        *sipRing,
+			maxDevices: *maxSubscribed,
+			ttl:        *ringFor,
 		}, log)
 	}
-	// A typed nil in an interface is not nil, and a phone that thinks it has
-	// somewhere to push would ring nobody, forever.
-	var pusher phone.Pusher
-	if ringer != nil {
-		pusher = ringer
-	}
 
-	// Where what a restart would otherwise cost is kept. It is not a setting:
-	// a telephone that stops working when the machine reboots is not a
-	// telephone, and there is no interesting answer to whether that should be
-	// true on one server and not another.
-	stateFile, err := openState(log)
-	if err != nil {
-		log.Error("cannot keep state, so a restart will silence every phone", "err", err)
-		os.Exit(1)
-	}
-
+	// Where the accounts are kept. They exist nowhere else, so it is not a
+	// setting whether to.
+	stateFile := state.Open(defaultStatePath(), log)
 	saved, err := stateFile.Load()
 	if err != nil {
-		// Accounts on our own switchboard exist nowhere but in this file, so it
-		// is not for this program to decide to go on without it.
-		log.Error("cannot read the state, so nothing was touched; put back the state.key it "+
-			"was written with, or move the file away to start with no accounts",
+		// The accounts exist nowhere but in this file, so it is not for this
+		// program to decide to go on without it.
+		log.Error("cannot read the state, so nothing was touched; put back a copy that can be read, "+
+			"or move the file away to start with no accounts",
 			"path", stateFile.Path(), "err", err)
 		os.Exit(1)
 	}
 
-	// Somewhere to get an account for a browser that has never had one. It is
-	// left as a nil interface rather than a nil pointer when there is nowhere
-	// to ask, because a typed nil in an interface is not nil and would be
-	// called.
-	var minter phone.Minter
-	var board *exchange
 	var keeper *state.Keeper
-	if *ownSwitchboard {
-		// Before any phone is brought back, so that the first thing a restored
-		// phone does, which is register, finds somebody answering.
-		board, err = startExchange(exchangeConfig{
-			domain: *domain, addr: *sipAddr, maxAccounts: *maxExtensions, mintRate: *mintRate,
-			opus:  sdp.Options{PlaybackRate: *opusRate, Bitrate: *opusBitrate, FEC: true},
-			saved: saved.Switchboard,
-			save:  func() error { return keeper.Write() },
-		}, log)
-		if err != nil {
-			log.Error("the switchboard cannot run; pass -switchboard=false to do without it", "err", err)
-			os.Exit(1)
-		}
-		minter = board.minter
-	}
-
-	// The accounts of the new protocol. See PROTOCOL.md.
-	people := core.NewAccounts(*maxExtensions, func() error { return keeper.Write() })
+	people := core.NewAccounts(*maxAccounts, func() error { return keeper.Write() })
 	if err := restoreCore(saved.Core, people, ringer); err != nil {
 		log.Error("cannot use the accounts in the state, so nothing was touched",
 			"path", stateFile.Path(), "err", err)
 		os.Exit(1)
 	}
+	// A typed nil in an interface is not nil, and would be called.
 	var notifier core.Notifier
 	if ringer != nil {
 		notifier = ringer
 	}
+	mailer, err := newMailer(*resendKey, *mailFrom, *dev, log)
+	if err != nil {
+		log.Error("cannot send mail with these settings", "err", err)
+		os.Exit(1)
+	}
+	coreAudio := core.Audio{FrameMs: *frameMs, Bitrate: *bitrate}
+	var provider *outside.Lines
+	var lines core.Lines
+	if *outsideLines {
+		provider = outside.New(outside.Config{
+			RTPLow: low, RTPHigh: high, PublicHost: *sipHost, AllowLocal: *outsideLocal, Audio: coreAudio,
+		})
+		lines = provider
+	}
 	hub := core.NewHub(core.Config{
-		Accounts: people, Notifier: notifier,
-		Audio:           core.Audio{FrameMs: *frameMs, Bitrate: *bitrate},
-		CreatePerMinute: *mintRate, RingFor: *sipRing, Log: log,
+		Accounts: people, Notifier: notifier, Mailer: mailer, Lines: lines,
+		Audio: coreAudio, MaxFile: *maxFile << 20,
+		CreatePerMinute: *mintRate, RingFor: *ringFor, Log: log,
 	})
 
-	phones := phone.New(phone.Config{
-		Audio: phone.AudioConfig{
-			SampleRate: 48000,
-			Channels:   1,
-			FrameMs:    *frameMs,
-			Bitrate:    *bitrate,
-		},
-		RTPLow:       low,
-		RTPHigh:      high,
-		PublicHost:   *sipHost,
-		MaxAccounts:  *maxAccounts,
-		MaxPhones:    *maxPhones,
-		PingInterval: 10 * time.Second,
-		Park:         *sipPark,
-		RingWait:     *sipRing,
-		Minter:       minter,
-		Pusher:       pusher,
-		Logger:       log,
-	})
-	log.Info("sip ready", "rtp_ports", *sipPorts, "park", *sipPark, "max_accounts", *maxAccounts)
-
-	// The way back out of a parked registration. Accounts are held after the
-	// page closes only because a notification can bring it back, so when the
-	// last subscription for a phone goes the reason to hold them goes with it.
+	// An outside line stays registered while its owner is away only because a
+	// notification can bring them back, so when the last subscription goes the
+	// reason to hold it goes as well.
 	if ringer != nil {
-		ringer.Store().WhenEmpty(phones.Unsubscribed)
+		ringer.Store().WhenEmpty(func(string) { hub.CloseIdleLines() })
 	}
 
-	restore(saved.Phones, phones, ringer, log)
 	keeper = state.NewKeeper(stateFile, func() (state.Contents, error) {
-		c, err := collect(phones, ringer, board, saved.Switchboard)
-		if err == nil {
-			c.Core, err = saveCore(people, ringer)
-		}
-		return c, err
+		raw, err := saveCore(people, ringer)
+		return state.Contents{Core: raw}, err
 	}, state.Every, log)
 	// Write once now rather than leaving the first attempt five minutes away:
 	// a directory this cannot write to should be a line in the log at startup,
 	// not a surprise after the next reboot.
 	if err := keeper.Write(); err != nil {
-		log.Error("cannot write the state file, so a restart will silence every phone",
+		log.Error("cannot write the state file, so nobody can be given an account",
 			"path", stateFile.Path(), "err", err)
 		log.Error("give the service somewhere to write it, with StateDirectory= in the " +
 			"systemd unit, or run it from a directory it owns")
 	}
+	hub.OpenLines()
 	log.Info("keeping state", "path", stateFile.Path(), "every", state.Every)
 
 	upgrader := &ws.Upgrader{
-		// An Opus packet at these settings is well under 200 bytes, and the
-		// accounts text is a few lines of SIP addresses; 8 KiB is generous and
-		// still refuses anything that looks like an attack.
-		MaxMessageSize: 8 << 10,
+		// The largest there is to say is a message of 4000 bytes with all of it
+		// escaped, or a list of a thousand contacts. 32 KiB has room for both
+		// and still refuses anything that looks like an attack.
+		MaxMessageSize: maxControl,
 		ReadTimeout:    30 * time.Second,
 		WriteTimeout:   10 * time.Second,
 	}
 
-	page, err := fs.ReadFile(webFS, "index.html")
-	if err != nil && !*dev {
-		log.Error("index.html missing from assets", "err", err)
-		os.Exit(1)
-	}
+	files := fileUpgrader()
 
 	build := buildStamp(webFS)
 	log.Info("serving web assets", "build", build, "revision", revision())
 
 	mux := routes(serverDeps{
 		hub:      hub,
-		phones:   phones,
 		upgrader: upgrader,
+		files:    files,
 		webFS:    webFS,
-		dev:      *dev,
-		page:     page,
 		ringer:   ringer,
-		board:    board,
 		build:    build,
 		log:      log,
 	})
@@ -321,37 +270,22 @@ func main() {
 
 	<-ctx.Done()
 	log.Info("shutting down")
-	// Write before unregistering, because Shutdown empties the manager and
-	// there would be nothing left to write down afterwards.
+	// The state first, and then the lines: a provider that is not told that a
+	// line is gone keeps sending calls to a process that is not there.
 	keeper.Stop()
 	hub.Close()
-	last, lastErr := collect(phones, ringer, board, saved.Switchboard)
-	if lastErr == nil {
-		last.Core, lastErr = saveCore(people, ringer)
-	}
-	// Unregister next. A registrar that is not told keeps sending calls at a
-	// process that has gone, and the caller hears nothing at all.
-	phones.Shutdown()
-	// The switchboard goes after the phones, because it is the registrar most
-	// of them have just said goodbye to.
-	if board != nil {
-		board.stop()
-		// And once more, now that the phones in here have signed off. Their
-		// ports are gone, and a registration for one would send the first
-		// callers after a restart to nobody.
-		if lastErr == nil {
-			last.Switchboard, lastErr = board.snapshot()
-		}
-		if lastErr == nil {
-			lastErr = stateFile.Save(last)
-		}
-		if lastErr != nil {
-			log.Error("could not write the state file", "path", stateFile.Path(), "err", lastErr)
-		}
+	if provider != nil {
+		provider.Wait(3 * time.Second)
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+}
+
+// fileUpgrader is for the connections that files go over. A piece may take long
+// on a slow network, and that is no reason to give up on it.
+func fileUpgrader() *ws.Upgrader {
+	return &ws.Upgrader{MaxMessageSize: 64 << 10, ReadTimeout: time.Minute, WriteTimeout: time.Minute}
 }
 
 // displayHost turns a listen address into one that can be typed into a browser.
@@ -362,69 +296,6 @@ func displayHost(addr string) string {
 		return "localhost" + addr
 	}
 	return addr
-}
-
-// collect is everything worth surviving a restart, gathered from the places
-// that hold it. Without a switchboard of our own, what one left in the file
-// earlier is passed through as it was.
-func collect(phones *phone.Manager, ringer *push.Ringer, board *exchange, idle json.RawMessage) (state.Contents, error) {
-	var subs map[string][]push.Subscription
-	if ringer != nil {
-		subs = ringer.Store().All()
-	}
-	saved := phones.Export()
-	out := make([]state.Phone, 0, len(saved))
-	for _, s := range saved {
-		out = append(out, state.Phone{
-			ID: s.ID, Accounts: s.Accounts, Seen: s.Seen, Subs: subs[s.ID],
-		})
-	}
-	c := state.Contents{Phones: out, Switchboard: idle}
-	if board != nil {
-		var err error
-		if c.Switchboard, err = board.snapshot(); err != nil {
-			return state.Contents{}, err
-		}
-	}
-	return c, nil
-}
-
-// restore puts back what the last run was holding.
-//
-// The subscriptions go in first, because whether an account is worth bringing
-// back is decided by whether there is anywhere to notify: a registration held
-// for a browser that cannot be woken only means a caller waits on it. That is
-// the same rule a page closing goes through, which is the point. A restart
-// should look, from the outside, like nothing happened.
-func restore(saved []state.Phone, phones *phone.Manager, ringer *push.Ringer, log *slog.Logger) {
-	if len(saved) == 0 {
-		return
-	}
-	back, skipped := 0, 0
-	for _, p := range saved {
-		if !validPhoneID(p.ID) {
-			continue
-		}
-		if ringer != nil {
-			for _, sub := range p.Subs {
-				if sub.Valid() == nil {
-					ringer.Store().Add(p.ID, sub)
-				}
-			}
-		}
-		if ringer == nil || !ringer.Subscribed(p.ID) {
-			// Nothing to wake, so holding the registration would only mean a
-			// caller waiting on a telephone that cannot ring.
-			skipped++
-			continue
-		}
-		if phones.Restore(phone.Saved{ID: p.ID, Accounts: p.Accounts, Seen: p.Seen}) {
-			back++
-		} else {
-			skipped++
-		}
-	}
-	log.Info("brought back the phones from the state file", "phones", back, "skipped", skipped)
 }
 
 // parsePortRange reads a "low-high" pair of UDP ports for call audio.
@@ -543,13 +414,10 @@ func revision() string {
 // the same handler main does.
 type serverDeps struct {
 	hub      *core.Hub
-	phones   *phone.Manager
 	upgrader *ws.Upgrader
+	files    *ws.Upgrader
 	webFS    fs.FS
-	dev      bool
-	page     []byte
 	ringer   *push.Ringer
-	board    *exchange // nil without a switchboard of our own
 	build    string
 	log      *slog.Logger
 }
@@ -559,7 +427,7 @@ type pushConfig struct {
 	path       string
 	subject    string
 	allowLocal bool
-	maxPhones  int
+	maxDevices int
 	ttl        time.Duration
 }
 
@@ -568,7 +436,7 @@ type pushConfig struct {
 // The keypair is this server's own identity to the push services, and every
 // subscription a browser has made is bound to it, so it is generated once and
 // then kept. Not being able to keep it is not a reason to refuse to run: the
-// telephone is the service and this is an extra on top of it, so a key that
+// calls are the service and this is an extra on top of it, so a key that
 // cannot be written costs the extra and says so loudly, rather than taking
 // every call on the machine down with it.
 func newRinger(cfg pushConfig, log *slog.Logger) *push.Ringer {
@@ -584,7 +452,7 @@ func newRinger(cfg pushConfig, log *slog.Logger) *push.Ringer {
 	}
 	sender := push.NewSender(key, cfg.subject, push.Client(cfg.allowLocal))
 	log.Info("push enabled", "key", key.Public())
-	return push.NewRinger(sender, push.NewStore(cfg.maxPhones, 8), cfg.ttl, log)
+	return push.NewRinger(sender, push.NewStore(cfg.maxDevices, 8), cfg.ttl, log)
 }
 
 // defaultKeyPath is where the push keypair lives when nobody says otherwise.
@@ -593,36 +461,6 @@ func newRinger(cfg pushConfig, log *slog.Logger) *push.Ringer {
 // the key lands in the working directory.
 func defaultKeyPath() string {
 	return filepath.Join(stateDir(), "vapid.key")
-}
-
-// openState finds the key the state is sealed under and opens the file with
-// it. The key lives beside the state unless the environment supplied one, in
-// which case it is not written down at all.
-func openState(log *slog.Logger) (*state.File, error) {
-	key, created, err := state.LoadKey(defaultKeyStatePath())
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case os.Getenv(state.KeyEnv) != "":
-		log.Info("the state is encrypted with the key from the environment", "env", state.KeyEnv)
-	case created:
-		log.Info("generated a key to encrypt the state with", "path", defaultKeyStatePath())
-		fallthrough
-	default:
-		// Worth saying once at startup rather than leaving somebody to work it
-		// out from a hexdump: what is protected, and what is not.
-		log.Info("the state holds the SIP accounts and is encrypted beside its own key, "+
-			"which protects it in a backup and not from anyone who can read the directory; "+
-			"set "+state.KeyEnv+" to keep the key off this disk", "key", defaultKeyStatePath())
-	}
-	return state.Open(defaultStatePath(), key, log)
-}
-
-// defaultKeyStatePath is where the key to the state file lives when nothing
-// else supplies one.
-func defaultKeyStatePath() string {
-	return filepath.Join(stateDir(), "state.key")
 }
 
 // defaultStatePath is where the accounts and subscriptions are kept, and it
@@ -704,56 +542,24 @@ func overTLS(r *http.Request) bool {
 	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 }
 
-// routes wires the three things this server does: serve the telephone, carry
-// its calls, and report what it is carrying.
+// routes wires the three things this server does: serve the page, be the server
+// behind it, and report what it is carrying.
 func routes(d serverDeps) *http.ServeMux {
 	mux := http.NewServeMux()
 
-	// Everything not matched below is a static asset.
-	mux.Handle("GET /", http.FileServer(http.FS(d.webFS)))
-
-	// The service worker is the one asset that must never be served stale. A
-	// browser goes on running the copy it already has until it fetches a
-	// different one, and it only looks when it is not told to use the cache,
-	// so a handset can sit on a worker from a deploy ago and ring for nobody.
-	mux.HandleFunc("GET /sw.js", func(w http.ResponseWriter, r *http.Request) {
-		b, err := fs.ReadFile(d.webFS, "sw.js")
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Write(b)
-	})
-
-	// The telephone. There is one page and one address for it: which phone
-	// this browser is, is kept in the browser, so there is nothing in the URL
-	// to be shared, bookmarked, or read over somebody's shoulder.
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		page := d.page
-		if d.dev {
-			// Reread on every request so edits show up without a restart.
-			if b, err := fs.ReadFile(d.webFS, "index.html"); err == nil {
-				page = b
-			}
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// Everything not matched below is the page or something it needs. An
+	// embedded file has no date, so a browser cannot ask whether there is a
+	// newer one. A page with the scripts of another version is worse than
+	// fetching them again, and a service worker from a deploy ago would go on
+	// announcing calls the old way.
+	assets := http.FileServer(http.FS(d.webFS))
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		w.Write(page)
+		assets.ServeHTTP(w, r)
 	})
 
-	// The one socket. Accounts, registrations, the SIP log, the caller id and
-	// the audio all travel on it.
+	// The one socket. Everything but files travels on it.
 	mux.HandleFunc("GET /ws", func(w http.ResponseWriter, r *http.Request) {
-		// For as long as both are here, a phone id in the address means the
-		// protocol that is on its way out.
-		old := r.URL.Query().Has("p")
-		id := r.URL.Query().Get("p")
-		if old && !validPhoneID(id) {
-			http.Error(w, "that is not a phone", http.StatusBadRequest)
-			return
-		}
 		conn, err := d.upgrader.Upgrade(w, r)
 		if err != nil {
 			d.log.Info("handshake failed", "err", err, "addr", r.RemoteAddr)
@@ -769,11 +575,17 @@ func routes(d serverDeps) *http.ServeMux {
 			}
 			return
 		}
-		if !old {
-			d.hub.Serve(socket{conn}, browserAddr(r))
+		d.hub.Serve(socket{conn}, browserAddr(r))
+	})
+
+	// One side of a file on its way to somebody. It has a connection of its own
+	// so that it cannot hold up a call.
+	mux.HandleFunc("GET /file", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := d.files.Upgrade(w, r)
+		if err != nil {
 			return
 		}
-		d.phones.Serve(id, phone.OverWebSocket(conn), browserAddr(r))
+		d.hub.ServeFile(socket{conn})
 	})
 
 	// What is actually running here. One curl, and no more guessing at whether
@@ -791,24 +603,20 @@ func routes(d serverDeps) *http.ServeMux {
 	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		out := map[string]any{"phones": d.phones.Snapshot()}
+		out := map[string]any{"core": d.hub.Stats()}
 		if d.ringer != nil {
-			phones, subs := d.ringer.Store().Count()
-			out["push"] = map[string]int{"phones": phones, "subscriptions": subs}
-		}
-		out["core"] = d.hub.Stats()
-		if d.board != nil {
-			out["switchboard"] = d.board.stats()
+			devices, subs := d.ringer.Store().Count()
+			out["push"] = map[string]int{"devices": devices, "subscriptions": subs}
 		}
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		enc.Encode(out)
 	})
 
-	// Notifications, so a telephone can ring a page that is asleep or shut.
-	// The phone id is the credential here: knowing it is what entitles you to
-	// be told about that telephone, and it never leaves the browser except to
-	// come here.
+	// Notifications, so a call can reach a page that is asleep or shut. The
+	// device id is the credential here: knowing it is what entitles you to be
+	// told about that device, and it never leaves the browser except to come
+	// here.
 	if d.ringer != nil {
 		// The application server key. A browser has to hand this to
 		// PushManager.subscribe, and so does the service worker when the
@@ -825,14 +633,14 @@ func routes(d serverDeps) *http.ServeMux {
 				return
 			}
 			var body struct {
-				Phone string            `json:"phone"`
-				Sub   push.Subscription `json:"subscription"`
+				Device string            `json:"device"`
+				Sub    push.Subscription `json:"subscription"`
 			}
 			if err := readJSON(w, r, &body); err != nil {
 				http.Error(w, "that is not a subscription", http.StatusBadRequest)
 				return
 			}
-			if !validPhoneID(body.Phone) {
+			if !validDevice(body.Device) {
 				http.NotFound(w, r)
 				return
 			}
@@ -841,12 +649,12 @@ func routes(d serverDeps) *http.ServeMux {
 				return
 			}
 			body.Sub.Origin = siteOrigin(r)
-			d.ringer.Store().Add(body.Phone, body.Sub)
+			d.ringer.Store().Add(body.Device, body.Sub)
 			d.log.Info("push: a browser subscribed")
 			w.WriteHeader(http.StatusNoContent)
 		})
 
-		// The one tap that says why a telephone is silent. It goes all the way
+		// The one tap that says why a device is silent. It goes all the way
 		// out to the push service and waits for the answer, which is nearly
 		// always a sentence explaining itself, and hands that back rather than
 		// leaving somebody to wait for a real call to find out.
@@ -856,15 +664,15 @@ func routes(d serverDeps) *http.ServeMux {
 				return
 			}
 			var body struct {
-				Phone string `json:"phone"`
+				Device string `json:"device"`
 			}
-			if err := readJSON(w, r, &body); err != nil || !validPhoneID(body.Phone) {
+			if err := readJSON(w, r, &body); err != nil || !validDevice(body.Device) {
 				http.NotFound(w, r)
 				return
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 			defer cancel()
-			tried := d.ringer.Test(ctx, body.Phone)
+			tried := d.ringer.Test(ctx, body.Device)
 			d.log.Info("push: a browser asked for a test", "sent", len(tried))
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Cache-Control", "no-store")
@@ -877,18 +685,18 @@ func routes(d serverDeps) *http.ServeMux {
 				return
 			}
 			var body struct {
-				Phone    string `json:"phone"`
+				Device   string `json:"device"`
 				Endpoint string `json:"endpoint"`
 			}
 			if err := readJSON(w, r, &body); err != nil {
 				http.Error(w, "that is not an endpoint", http.StatusBadRequest)
 				return
 			}
-			if !validPhoneID(body.Phone) {
+			if !validDevice(body.Device) {
 				http.NotFound(w, r)
 				return
 			}
-			d.ringer.Store().Remove(body.Phone, body.Endpoint)
+			d.ringer.Store().Remove(body.Device, body.Endpoint)
 			w.WriteHeader(http.StatusNoContent)
 		})
 	}

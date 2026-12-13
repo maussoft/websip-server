@@ -16,10 +16,18 @@ type session struct {
 	// number is set once, on the reading goroutine and under hub.mu.
 	number string
 
+	// late ends the connection if nobody logs in on it. Only the reading
+	// goroutine touches it.
+	late *time.Timer
+
 	// watch is the contact list, and shown who in it this client was last told
 	// is online. Both are under hub.mu.
 	watch map[string]bool
 	shown map[string]bool
+
+	// unconfirmed is how many messages were passed on to this client that it has
+	// not said it received, by who they are from. It is under hub.mu.
+	unconfirmed map[string]int
 
 	out       chan outgoing
 	audio     chan []byte
@@ -86,8 +94,12 @@ func (s *session) sendAudio(frame []byte) {
 	}
 }
 
-// answer replies to a request: ok with whatever goes with it, or an error.
+// answer replies to a request: ok with whatever goes with it, or an error. Who
+// gave no id is not waiting for an ok.
 func (s *session) answer(id int64, with map[string]any, err error) {
+	if err == nil && id == 0 {
+		return
+	}
 	if err == nil {
 		m := map[string]any{"type": "ok", "re": id}
 		for k, v := range with {
@@ -102,7 +114,11 @@ func (s *session) answer(id int64, with map[string]any, err error) {
 		s.hub.log.Error("a request failed", "number", s.number, "err", err)
 		p = errFailed
 	}
-	s.send(map[string]any{"type": "error", "re": id, "code": p.code, "text": p.text})
+	m := map[string]any{"type": "error", "re": id, "code": p.code, "text": p.text}
+	for k, v := range p.with {
+		m[k] = v
+	}
+	s.send(m)
 }
 
 // write is the only thing that writes to the connection.
