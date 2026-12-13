@@ -376,8 +376,8 @@ server behind a firewall you control needs the `-sip-rtp` range opened.
 
 ## Requirements
 
-WebCodecs, which means Chrome, Edge, or Firefox 130 and later. Go 1.22 for the
-routing patterns.
+WebCodecs, which means Chrome, Edge, or Firefox 130 and later. Building it
+takes Go 1.27; an older Go from 1.21 on downloads that by itself.
 
 Notifications need a service worker and a push subscription, which those same
 browsers have. On iOS it is Safari 16.4 and later, and only for a page that has

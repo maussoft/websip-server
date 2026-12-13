@@ -170,8 +170,8 @@ a different project.
 
 So the practical route is `github.com/quic-go/webtransport-go` on
 `github.com/quic-go/quic-go`. As of July 2026 that is quic-go v0.62.0, and its
-go.mod asks for Go 1.26. This repository declares `go 1.22` and builds with
-go1.22.2, so the toolchain moves too. The modules that would enter the build
+go.mod asks for Go 1.26. This repository declares `go 1.27`, so the
+toolchain can stay as it is. The modules that would enter the build
 graph, leaving aside test only ones, are quic-go, webtransport-go, qpack,
 httpsfv, and four `golang.org/x` modules: crypto, net, sync and sys.
 
