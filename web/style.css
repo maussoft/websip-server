@@ -81,7 +81,7 @@ body[data-screen=username] [data-for=username], body[data-screen=window] [data-f
 body[data-screen=main] main { display: flex; height: 100dvh; position: relative; overflow: hidden; }
 .contacts { display: flex; flex-direction: column; min-height: 0; }
 .me { display: flex; align-items: center; gap: 10px; }
-.me .who, .chat .who { flex: 1; min-width: 0; }
+.me .who { flex: 1; min-width: 0; }
 .me b { display: block; font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .me .who > span { font-size: 12px; color: var(--dim); display: flex; align-items: center; gap: 6px; }
 .find, .quick-add { display: flex; gap: 8px; }
@@ -114,7 +114,8 @@ body[data-screen=main] main { display: flex; height: 100dvh; position: relative;
 
 .chat { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
 .chat > header { flex: none; background: #fff; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 8px; }
-.chat .who { border: 0; background: none; padding: 0 4px; display: block; text-align: left; font-weight: 400; }
+/* Only as wide as the name, so that a click that misses Call does nothing. */
+.chat .who { border: 0; background: none; padding: 0 4px; display: block; flex: 0 1 auto; min-width: 0; margin-right: auto; text-align: left; font-weight: 400; }
 .chat .who h2 { font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat .who span { font-size: 12px; color: var(--dim); }
 
