@@ -151,7 +151,8 @@ Build for the server's architecture, from this directory:
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
         -o websip-server .
 
-Copy it, the unit and the vhost in `deploy/` to the machine:
+The first time, copy it, the unit, the settings and the vhost in `deploy/` to the
+machine, as a user that may write there:
 
     scp websip-server root@ws.belfabriek.app:/usr/local/bin/
     scp deploy/websip-server.service root@ws.belfabriek.app:/etc/systemd/system/
@@ -172,8 +173,29 @@ Then, on the machine:
 
 Set `resend-key` and `mail-from` in `/etc/websip-server.conf`.
 
-Redeploying later is `scp` the new binary and `systemctl restart
-websip-server`. Clients come back by themselves, and a call in progress between
+Redeploying later is one command:
+
+    ./deploy.sh
+
+It builds the binary, copies it to the home folder of your ssh user, and lets
+`sudo` move it into `/usr/local/bin` and restart the service. That user needs
+`sudo` without a password for both. The script is not in git, because it names
+the machine, so a new checkout needs one of its own:
+
+    #!/bin/bash
+    set -euo pipefail
+    host=server.example.com
+    cd "$(dirname "$0")"
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+        -o websip-server .
+    scp websip-server "$host:websip-server"
+    ssh "$host" 'sudo mv ~/websip-server /usr/local/bin/websip-server && sudo systemctl restart websip-server'
+
+It replaces the binary without keeping the old one. To go back, check out the
+commit from before and run it again. Only the binary is copied: a change to the
+unit, the settings or the vhost has to be copied by hand, as above.
+
+Clients come back by themselves, and a call in progress between
 two people here does not survive it. The outside lines register again out of the
 state file in the unit's `StateDirectory`, which is also where the signing key
 of the notifications lives: replace that key and every browser that had
