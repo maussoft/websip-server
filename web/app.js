@@ -440,7 +440,7 @@ function paintPeople() {
   const more = offers();
   list.append(...more);
   if (!groups.length && !more.length && $('find-problem').hidden) {
-    const me = [model.account.username, model.account.number].includes(typedUsername(q));
+    const me = model.account.username === typedUsername(q);
     list.append(h('p', { role: 'status' }, q ? (me ? 'That is you.' : 'No contacts found') :
       'Nobody here yet. Type somebody’s username above to add them, or give them yours.'));
     if (!q) {
@@ -569,14 +569,15 @@ function paintChat() {
   $('stranger').hidden = group || !!contact || !chat || blocked;
   $('stranger-block').hidden = isOutside(number);
   $('compose').hidden = closed === number || isOutside(number) || blocked || out;
-  $('attach').hidden = !server.maxFile || group;
-  $('text').placeholder = group ? 'Message the group' : !wide.matches ? 'Message' : 'Message ' + them + (server.maxFile && !group ? ' — or drop files here' : '');
+  $('attach').hidden = !maxFile(number) || group && !model.others(number).length;
+  $('text').placeholder = group ? 'Message the group' : !wide.matches ? 'Message' : 'Message ' + them + (maxFile(number) ? ' — or drop files here' : '');
 
   paintCall(number);
 
   const log = $('log');
   const items = chat ? chat.items : [];
-  const now = JSON.stringify([number, closed, blocked, model.name(number), model.loggedIn, items.map((i) => [i.state, i.at, i.label, i.stage, i.to ? model.waitingFor(number, i) : 0]),
+  const now = JSON.stringify([number, closed, blocked, model.name(number), model.loggedIn, items.map((i) => [i.state, i.at, i.label, i.stage, i.to ? model.waitingFor(number, i) : 0,
+    i.people ? [...i.people.values()].map((p) => [p.stage, i.got.has(p.number)]) : 0]),
     group ? [model.typists(number), chat.group.members.map((n) => model.name(n)), [...chat.left]] : model.isTyping(number)]);
   paintProgress();
   if (now === drawn) return;
@@ -662,6 +663,9 @@ function inUnit(n, whole) {
 
 const still = (s) => (s < 100 ? Math.ceil(s) + ' s left' : s < 6000 ? Math.round(s / 60) + ' min left' : Math.round(s / 3600) + ' h left');
 
+// maxFile is the largest file that can be sent here.
+const maxFile = (number) => (isGroup(number) ? server.maxGroupFile : server.maxFile) || 0;
+
 const moving = new Map(); // what shows how far a file is, so that only that is painted again
 
 function kind(f) {
@@ -680,6 +684,19 @@ function paintFile(number, f) {
   const card = (...more) => h('div', { className: 'file ' + f.stage }, kind(f), h('div', { className: 'called' }, f.name), how, ...more);
   moving.delete(f);
 
+  if (f.people) {
+    const all = [...f.people.values()];
+    how.append(' · ' + sentTo(f));
+    return card(h('ul', { className: 'to' }, ...all.map((p) => {
+      const line = h('span', {}, partly(number, f, p));
+      if (p.stage === 'moving') moving.set(p, { line });
+      return h('li', { className: p.stage }, h('b', {}, model.name(p.number)), line);
+    })), f.stage === 'offered' ? cancel() : '');
+  }
+  if (f.stage === 'queued') {
+    foot.textContent = 'Waiting for its turn. Others in the group go first.';
+    return card(foot, cancel());
+  }
   if (f.stage === 'moving') {
     moving.set(f, { how, bar, foot });
     return card(bar, foot, cancel());
@@ -700,10 +717,24 @@ function paintFile(number, f) {
   return card(f.blob ? round('save', 'Save ' + f.name + ' again', () => save(f)) : '');
 }
 
+// sentTo is how far a file for a group is, and partly how far it is for one of them.
+const sentTo = (f) => 'sent to ' + [...f.people.values()].filter((p) => p.stage === 'done').length + ' of ' + f.people.size;
+
+function partly(number, f, p) {
+  switch (p.stage) {
+    case 'offered': return f.got.has(p.number) ? 'not accepted yet' : 'not offered yet';
+    case 'queued': return 'waiting for their turn';
+    case 'moving': return p.carrier ? percent(p) : 'starting';
+    case 'done': return 'has it';
+    case 'failed': return 'not sent';
+    default: return p.stopped || p.theirs || !model.others(number).includes(p.number) ? 'cancelled' : 'declined';
+  }
+}
+
 const percent = (f) => (f.size ? Math.floor(100 * f.got / f.size) : 0) + '%';
 
 function paintProgress() {
-  for (const [f, { how, bar, foot }] of moving) {
+  for (const [f, { how, bar, foot, line }] of moving) {
     if (f.stage !== 'moving') {
       moving.delete(f);
       continue;
@@ -711,6 +742,10 @@ function paintProgress() {
     const took = (Date.now() - f.began) / 1000;
     const speed = took > 1 ? f.got / took : 0;
     const left = speed > 0 ? still((f.size - f.got) / speed) : '';
+    if (line) { // of one person in a group
+      line.textContent = f.carrier ? [percent(f), left].filter(Boolean).join(' · ') : 'starting';
+      continue;
+    }
     bar.value = f.size ? f.got / f.size : 0;
     how.textContent = inUnit(f.got, f.size) + ' / ' + size(f.size) + (speed > 0 ? ' · ' + size(speed) + '/s' : '');
     foot.replaceChildren(
@@ -727,9 +762,10 @@ const besides = new Map(); // the line about each file there
 const when = (at) => (day(at) === day(Date.now()) ? 'Today' : new Date(at).toLocaleDateString([], { day: 'numeric', month: 'short' }));
 
 function about(f) {
+  if (f.people) return size(f.size) + ' · ' + sentTo(f);
   if (f.stage === 'moving') return (f.mine ? 'Sending · ' : 'Receiving · ') + percent(f);
   return size(f.size) + ' · ' + {
-    offered: f.mine ? 'waiting' : 'not accepted yet', done: when(f.at).toLowerCase(),
+    offered: f.mine ? 'waiting' : 'not accepted yet', queued: 'waiting', done: when(f.at).toLowerCase(),
     failed: f.mine ? 'not sent' : 'not received', cancelled: 'cancelled',
   }[f.stage];
 }
@@ -738,8 +774,8 @@ function paintSide(number, items) {
   if (isGroup(number)) {
     const all = model.members(number);
     $('side-title').textContent = 'People — ' + all.length;
-    besides.clear();
-    $('side-files').replaceChildren(...all.map((n) => memberRow(number, n)), h('p', { className: 'files' }, 'Files can only be sent in a chat between two.'));
+    const files = fileRows(items);
+    $('side-files').replaceChildren(...all.map((n) => memberRow(number, n)), ...(files.length ? [h('h2', { className: 'over' }, 'Files'), ...files] : []));
   } else paintSideFiles(number, items);
   const calls = items.filter((i) => i.kind === 'call').reverse();
   $('side-calls').replaceChildren(...calls.map((c) => h('div', {}, when(c.at) + ' ' + time(c.at) + ' · ',
@@ -747,14 +783,18 @@ function paintSide(number, items) {
 }
 
 function paintSideFiles(number, items) {
-  const files = items.filter((i) => i.kind === 'file').reverse();
+  const files = fileRows(items);
   $('side-title').textContent = 'Files with ' + model.short(number);
+  $('side-files').replaceChildren(...files, files.length ? '' : h('p', {}, 'No files in this chat.'));
+}
+
+function fileRows(items) {
   besides.clear();
-  $('side-files').replaceChildren(...files.map((f) => {
+  return items.filter((i) => i.kind === 'file').reverse().map((f) => {
     const line = h('small', {}, about(f));
     besides.set(f, line);
     return h('div', { className: 'row' }, kind(f), h('div', { className: 'grow' }, h('b', { title: f.name }, f.name), line));
-  }), files.length ? '' : h('p', {}, 'No files in this chat.'));
+  });
 }
 setInterval(paintProgress, 300);
 
@@ -765,13 +805,39 @@ function save(f) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
-async function sendFiles(files) {
+function sendFiles(files) {
   const number = model.viewing;
-  for (const file of files) {
-    if (file.size > server.maxFile) {
-      toast(file.name + ' is too large. This server passes on files of at most ' + size(server.maxFile) + '.');
-      continue;
+  const most = maxFile(number);
+  const fit = files.filter((f) => f.size <= most);
+  const large = files.find((f) => f.size > most);
+  if (large) toast(large.name + ' is too large. This server passes on files of at most ' + size(most) + (isGroup(number) ? ' to a group.' : '.'));
+  if (!fit.length) return;
+  if (isGroup(number)) {
+    // Everybody gets it apart, one after the other, and that can take long.
+    const people = model.others(number).length;
+    const once = fit.reduce((sum, f) => sum + f.size, 0);
+    // Files go side by side, so the largest one decides how long.
+    const seconds = server.fileRate ? Math.max(...fit.map((f) => f.size)) * people * 8 / server.fileRate : 0;
+    if (people > 1 && (seconds > 120 || once * people > 100e6)) {
+      ask({
+        title: fit.length === 1 ? 'Send ' + fit[0].name + '?' : 'Send ' + fit.length + ' files?',
+        text: 'Each of the ' + people + ' others gets ' + (fit.length === 1 ? 'it' : 'them') + ' separately, one person after the other. If they all accept, you send ' +
+          size(once * people) + (seconds ? ', which takes at least ' + lasting(seconds) : '') + '. Keep websip open until then.',
+        buttons: [['Cancel', ''], ['Send', 'primary', () => { offerFiles(number, fit); }]],
+      });
+      return;
     }
+  }
+  offerFiles(number, fit);
+}
+
+const lasting = (seconds) => {
+  const minutes = Math.ceil(seconds / 60);
+  return minutes < 90 ? minutes + (minutes === 1 ? ' minute' : ' minutes') : Math.round(minutes / 60) + ' hours';
+};
+
+async function offerFiles(number, files) {
+  for (const file of files) {
     try {
       await model.sendFile(number, file);
     } catch (e) {
@@ -1159,11 +1225,9 @@ $('chat-who').onclick = () => {
 };
 
 // wrongPerson says why nobody can be looked up by what was typed, if that is so.
-// A number will do as well, and so does a username of six digits: those are from
-// before they were chosen.
+// Only a username will do: digits are a phone number, and for the outside line.
 function wrongPerson(who) {
-  if (who === model.account.username || who === model.account.number) return 'That is you.';
-  return validNumber(who) || /^\d{6}$/.test(who) ? '' : wrongUsername(who);
+  return who === model.account.username ? 'That is you.' : wrongUsername(who);
 }
 
 // find is whose number goes with what was typed.
@@ -1231,14 +1295,15 @@ const known = () => [...model.chats.keys(), ...model.contacts.map((c) => c.numbe
 function toAdd() {
   const typed = $('search').value.trim();
   const who = typedUsername(typed);
-  if (!who || /\s/.test(typed) && !/^\d+$/.test(who) || wrongPerson(who)) return '';
+  if (!who || /\s/.test(typed) || wrongPerson(who)) return '';
   return known().some((n) => n === who || model.label(n) === who) ? '' : who;
 }
 
-// toDial is the phone number in the search, if there is a line to call it on.
+// toDial is the phone number in the search. Digits are always one, with or
+// without a + before them, and never the number of an account.
 function toDial() {
   const number = outsideNumber($('search').value);
-  return model.canDialOut() && validOutside(number) && !known().includes(outsideId(number)) ? number : '';
+  return server.lines && validOutside(number) && !known().includes(outsideId(number)) ? number : '';
 }
 
 let finding = ''; // the username that is being looked up
@@ -1288,7 +1353,10 @@ function offers() {
     rows.push(...row('add', finding === who ? 'Looking for' : 'Add', who, addTyped,
       'You see each other online once you have both added each other.'));
   }
-  if (number) {
+  if (number && !model.canDialOut()) {
+    rows.push(...row('call', model.line ? 'Check your outside line to call' : 'Set up an outside line to call', $('search').value.trim(), $('open-line').onclick,
+      model.line ? 'Your outside line is not connected now.' : 'This is a phone number. You can call those with a SIP account from a phone provider.'));
+  } else if (number) {
     rows.push(...row('call', 'Call', $('search').value.trim(), () => {
       clearSearch();
       open(outsideId(number));

@@ -94,6 +94,7 @@ func main() {
 	outsideLocal := flag.Bool("outside-local", false, "allow such an account on a private address, for a PBX on your own network")
 	fileRate := flag.Int("file-rate", 1000, "how fast each file is passed on at most, in kbit/s, so that files leave room for calls; 0 for no limit")
 	maxFile := flag.Int64("max-file", 1024, "largest file people may send each other, in megabytes, 0 for none")
+	maxGroupFile := flag.Int64("max-group-file", 100, "largest file people may send to a group, in megabytes, 0 for none")
 	resendKey := flag.String("resend-key", "", "key for the Resend API, to mail codes with; without one nobody can log in on a new device; only in the -config file")
 	mailFrom := flag.String("mail-from", "", "address the codes are sent from, such as \"websip <no-reply@example.com>\"")
 	if err := parseSettings(flag.CommandLine, os.Args[1:]); err != nil {
@@ -187,7 +188,7 @@ func main() {
 	}
 	hub := core.NewHub(core.Config{
 		Accounts: people, Notifier: notifier, Mailer: mailer, Lines: lines,
-		Audio: coreAudio, MaxFile: *maxFile << 20, FileRate: *fileRate * 1000,
+		Audio: coreAudio, MaxFile: *maxFile << 20, MaxGroupFile: *maxGroupFile << 20, FileRate: *fileRate * 1000,
 		CreatePerMinute: *mintRate, RingFor: *ringFor, Log: log,
 	})
 

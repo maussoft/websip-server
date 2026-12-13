@@ -5,6 +5,9 @@
 // closing the page. Only the account and the contacts are kept.
 
 const MAX_TEXT = 4000;
+// underWay reports whether a file can still arrive.
+export const underWay = (f) => f.stage === 'offered' || f.stage === 'queued' || f.stage === 'moving';
+
 export const TYPING_LASTS = 5000;
 const TYPING_EVERY = 3000;
 const RETRY_AFTER = 15000;
@@ -73,7 +76,8 @@ function told(i) {
   if (i.kind === 'note') return i.text;
   if (i.kind === 'call') return i.label + (i.lasted ? ' · ' + i.lasted : '');
   if (i.kind === 'file') {
-    const end = { offered: i.mine ? 'waiting' : 'not accepted yet', moving: i.mine ? 'sending' : 'receiving',
+    if (i.people) return 'File: ' + i.name + ' (' + size(i.size) + ', sent to ' + [...i.people.values()].filter((p) => p.stage === 'done').length + ' of ' + i.people.size + ')';
+    const end = { queued: 'waiting', offered: i.mine ? 'waiting' : 'not accepted yet', moving: i.mine ? 'sending' : 'receiving',
       done: i.mine ? 'sent' : 'received', failed: i.mine ? 'not sent' : 'not received', cancelled: 'cancelled' }[i.stage];
     return 'File: ' + i.name + ' (' + size(i.size) + ', ' + end + ')';
   }
@@ -208,13 +212,22 @@ export class Model {
     this.reconcileCall(a.call);
     for (const number of this.chats.keys()) {
       this.flush(number);
-      // The server forgets what is on offer when this connection goes.
-      for (const f of this.files(number)) {
-        if (f.mine && f.stage === 'offered' && f.state === 'delivered') this.offer(number, f, true).catch(() => {});
-      }
+      this.offerAgain(number);
     }
+    this.requeue(a.queued || []);
     this.on.changed();
   }
+
+  // offerAgain is for the server, which forgets what is on offer when this
+  // connection goes. The others still have it.
+  offerAgain(number) {
+    for (const f of this.files(number)) {
+      if (f.mine && f.stage === 'offered' && f.state === 'delivered') this.offer(number, f, true).catch(() => {});
+    }
+  }
+
+  // requeue ends what is not in a queue any more. Only files for a group are.
+  requeue() {}
 
   // lost is the connection being gone. A call goes on: the server keeps it for
   // a while, and login says whether it is still there.
@@ -529,9 +542,10 @@ export class Model {
       case 'file-offer': this.offered(m); break;
       case 'file-accept': {
         const f = this.file(m.from, m.file, true);
-        if (f && f.stage === 'offered') {
+        if (f && (f.stage === 'offered' || f.stage === 'queued')) {
           f.theirs = m.pub;
-          this.moving(f);
+          if (m.queued) f.stage = 'queued';
+          else this.moving(f);
         }
         break;
       }
@@ -604,8 +618,9 @@ export class Model {
 
   // --------------------------------------------------------------- files --
   //
-  // A file is an item with a stage: offered, moving, done, failed, cancelled, or
-  // elsewhere when another device of this account took it.
+  // A file is an item with a stage: offered, queued, moving, done, failed,
+  // cancelled, or elsewhere when another device of this account took it. It is
+  // queued when it was accepted and others in a group get it first.
   // Until the offer has arrived it is sent again like any message.
 
   files(number) {
@@ -613,12 +628,15 @@ export class Model {
     return chat ? chat.items.filter((i) => i.kind === 'file') : [];
   }
 
+  // filesWith is every transfer with somebody, where a group has one for each.
+  filesWith(number) { return this.files(number); }
+
   file(number, id, mine) {
-    return this.files(number).find((f) => f.msg === id && (mine === undefined || f.mine === mine));
+    return this.filesWith(number).find((f) => f.msg === id && (mine === undefined || f.mine === mine));
   }
 
   // busyFiles are those that closing would cut off.
-  busyFiles(number) { return this.files(number).filter((f) => f.stage === 'offered' && f.mine || f.stage === 'moving'); }
+  busyFiles(number) { return this.files(number).filter((f) => f.stage === 'offered' && f.mine || f.stage === 'queued' || f.stage === 'moving'); }
 
   async sendFile(number, blob) {
     const keys = await this.courier.newKeys();
@@ -651,7 +669,12 @@ export class Model {
     this.moving(f);
     this.on.changed();
     try {
-      await this.net.ask({ type: 'file-accept', to: number, file: f.msg, pub: f.keys.pub });
+      const a = await this.net.ask({ type: 'file-accept', to: f.from || number, file: f.msg, pub: f.keys.pub });
+      if (a.queued && f.stage === 'moving' && !f.carrier) {
+        clearTimeout(f.timer);
+        f.stage = 'queued';
+        this.on.changed();
+      }
     } catch (e) {
       clearTimeout(f.timer);
       if (f.stage !== 'moving') return; // another device was faster
@@ -673,8 +696,9 @@ export class Model {
   carry(m) {
     // Who is sent a token for which side follows from whose file it is. The
     // same id on both sides would be a client that picks them badly.
-    const f = this.files(m.with).find((x) => x.msg === m.file && x.stage === 'moving' && !x.carrier);
+    const f = this.filesWith(m.with).find((x) => x.msg === m.file && (x.stage === 'moving' || x.stage === 'queued') && !x.carrier);
     if (!f) return;
+    if (f.stage === 'queued') this.moving(f);
     clearTimeout(f.timer);
     const progress = (n) => { f.got = Math.max(0, n); };
     const common = { token: m.token, keys: f.keys, theirs: f.theirs, file: f.msg, progress };
@@ -687,6 +711,7 @@ export class Model {
       f.blob = f.mine ? null : blob;
       f.keys = null;
       if (!f.mine) this.on.saved(f);
+      this.fileOver(f);
       this.on.changed();
     }, () => {
       this.endFile(f, 'failed');
@@ -696,16 +721,20 @@ export class Model {
 
   // endFile is a file not arriving.
   endFile(f, stage) {
-    if (f.stage !== 'offered' && f.stage !== 'moving') return;
+    if (!underWay(f)) return;
     clearTimeout(f.timer);
     f.stage = stage;
     f.blob = f.keys = null;
     if (f.carrier) f.carrier.stop();
+    this.fileOver(f);
   }
 
+  // fileOver is after a file has arrived or ended.
+  fileOver() {}
+
   cancelFile(number, f) {
-    if (f.stage !== 'offered' && f.stage !== 'moving') return;
-    this.net.tell({ type: 'file-cancel', to: number, file: f.msg });
+    if (!underWay(f)) return;
+    this.net.tell({ type: 'file-cancel', to: f.from || number, file: f.msg });
     this.endFile(f, 'cancelled');
     this.on.changed();
   }

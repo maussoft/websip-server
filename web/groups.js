@@ -5,7 +5,7 @@
 // A group is a chat like any other, under a key that is not a number. What it has
 // besides is in chat(), and its call in running, whether or not we are in it.
 
-import { Model, TYPING_LASTS, randomHex } from './model.js';
+import { Model, TYPING_LASTS, randomHex, underWay } from './model.js';
 import { MOST, newKeys, sign, genuine, cleanName } from './lists.js';
 
 const GROUP = 'group:';
@@ -195,7 +195,8 @@ export class GroupModel extends Model {
   // those who are not on it.
   lacking(chat, item) {
     return item.to.filter((n) => !item.got.has(n) && !chat.gone.has(n) &&
-      (item.kind === 'list' || chat.group.members.includes(n) && !chat.left.has(n)));
+      (item.kind === 'list' || chat.group.members.includes(n) && !chat.left.has(n)) &&
+      (item.kind !== 'file' || item.people.get(n).stage === 'offered'));
   }
 
   // settle sees what is still waiting, after somebody has it or is not there any
@@ -203,6 +204,10 @@ export class GroupModel extends Model {
   settle(chat) {
     for (const item of [...chat.items, chat.list]) {
       if (!item || !item.to || item.state === 'failed') continue;
+      if (item.kind === 'file' && item.stage === 'offered') {
+        const there = chat.out ? [] : this.others(chat.number);
+        for (const [n, part] of item.people) if (!there.includes(n)) super.cancelFile(n, part);
+      }
       const rest = this.lacking(chat, item);
       if (!rest.length) item.state = 'delivered';
       else if (item.state !== 'sending') item.state = rest.some((n) => item.slow.has(n)) ? 'waiting' : 'sent';
@@ -227,8 +232,9 @@ export class GroupModel extends Model {
     const numbers = only ? [only] : this.lacking(chat, item);
     if (!numbers.length) return;
     this.net.ask({
-      type: item.kind === 'list' ? 'group-list' : 'message', numbers, msg: item.msg, group: chat.group,
-      ...(item.kind === 'text' && { text: item.text }),
+      numbers, group: chat.group,
+      ...(item.kind === 'file' ? this.offerOf(item) :
+        { type: item.kind === 'list' ? 'group-list' : 'message', msg: item.msg, ...(item.kind === 'text' && { text: item.text }) }),
     }).then((a) => {
       if (item.state === 'sending') item.state = 'sent';
       for (const n of a.gone || []) {
@@ -270,6 +276,105 @@ export class GroupModel extends Model {
     super.forget(number);
   }
 
+  // -------------------------------------------------------------- files --
+  //
+  // A file goes to each person apart. Here it is one item, which is on offer until
+  // it is over for everybody, and people has the transfer to each of them. The
+  // server has them take turns.
+
+  async sendFile(key, blob) {
+    if (!isGroup(key)) {
+      await super.sendFile(key, blob);
+      return;
+    }
+    const keys = await this.courier.newKeys();
+    const chat = this.chats.get(key);
+    const to = chat && !chat.out ? this.others(key) : [];
+    if (!to.length) return;
+    const item = {
+      kind: 'file', mine: true, msg: randomHex(8), name: blob.name, size: blob.size, keys, state: 'sending', stage: 'offered',
+      to, got: new Set(), slow: new Set(), people: new Map(),
+    };
+    for (const number of to) {
+      item.people.set(number, { whole: item, number, mine: true, msg: item.msg, name: item.name, size: item.size, blob, keys, stage: 'offered', got: 0 });
+    }
+    this.add(key, item);
+    this.transmit(key, item);
+    this.on.changed();
+  }
+
+  offerOf(f) { return { type: 'file-offer', file: f.msg, name: f.name, size: f.size, pub: f.keys.pub }; }
+
+  offerAgain(key) {
+    if (!isGroup(key)) {
+      super.offerAgain(key);
+      return;
+    }
+    const chat = this.chats.get(key);
+    for (const f of this.files(key)) {
+      if (!f.people || f.stage !== 'offered') continue;
+      const numbers = this.others(key).filter((n) => f.got.has(n) && f.people.get(n).stage === 'offered');
+      if (numbers.length) this.net.ask({ ...this.offerOf(f), numbers, group: chat.group, known: true }).catch(() => {});
+    }
+  }
+
+  // requeue ends what the server has given up on while we were away.
+  requeue(queued) {
+    const me = this.account.number;
+    for (const chat of this.groups()) {
+      for (const f of this.files(chat.number).flatMap((x) => (x.people ? [...x.people.values()] : [x]))) {
+        const from = f.mine ? me : f.from, to = f.mine ? f.number : me;
+        if (f.stage === 'queued' && !queued.some((q) => q.from === from && q.to === to && q.file === f.msg)) this.endFile(f, 'failed');
+      }
+    }
+  }
+
+  filesWith(number) {
+    return [...super.filesWith(number), ...this.groups().flatMap((chat) => this.files(chat.number))
+      .map((f) => (f.people ? f.people.get(number) : f.from === number && f)).filter(Boolean)];
+  }
+
+  endFile(f, stage) {
+    if (f.people) for (const part of f.people.values()) super.endFile(part, stage);
+    else super.endFile(f, stage);
+  }
+
+  fileOver({ whole }) {
+    if (!whole || whole.stage !== 'offered') return;
+    const parts = [...whole.people.values()];
+    if (parts.some(underWay)) return;
+    whole.stage = ['done', 'failed', 'cancelled'].find((stage) => parts.some((p) => p.stage === stage)) || 'cancelled';
+    whole.keys = null;
+  }
+
+  cancelFile(key, f) {
+    if (!f.people) {
+      super.cancelFile(key, f);
+      return;
+    }
+    for (const [n, part] of f.people) {
+      if (underWay(part)) part.stopped = true; // by us, and not turned down
+      super.cancelFile(n, part);
+    }
+  }
+
+  async offeredHere(m) {
+    if (!this.first(m.from, m.file)) return;
+    const chat = await this.take(m);
+    if (!chat || this.blocked.has(m.from) || !chat.group.members.includes(m.from) || chat.out) {
+      this.net.tell({ type: 'file-cancel', to: m.from, file: m.file });
+      return;
+    }
+    chat.left.delete(m.from);
+    this.add(chat.number, {
+      kind: 'file', mine: false, from: m.from, msg: m.file, name: m.name, size: m.size, theirs: m.pub, stage: 'offered', got: 0,
+    });
+    chat.typists.delete(m.from);
+    this.attention(chat, 'message', m.from);
+  }
+
+  // ------------------------------------------------------------- typing --
+
   tellTyping(key) {
     if (!isGroup(key)) super.tellTyping(key);
     else if (!this.chats.get(key).out) this.net.tell({ type: 'typing', numbers: this.others(key), group: { id: key.slice(GROUP.length) } });
@@ -306,6 +411,7 @@ export class GroupModel extends Model {
   // shut removes a group from this device.
   shut(chat) {
     const waiting = new Set([chat.list, ...this.undelivered(chat.number)].flatMap((i) => (i && i.to ? this.lacking(chat, i) : [])));
+    for (const f of this.files(chat.number)) this.cancelFile(chat.number, f);
     this.parted.set(chat.group.id, chat.group.version);
     clearTimeout(this.retrying.get(chat.number));
     this.retrying.delete(chat.number);
@@ -375,6 +481,7 @@ export class GroupModel extends Model {
         if (m.from === me || this.first(m.from, m.msg)) await this.take(m);
         break;
       case 'message': await this.says(m); break;
+      case 'file-offer': await this.offeredHere(m); break;
       case 'group-call': await this.callChanged(m); break;
     }
   }

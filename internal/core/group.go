@@ -134,8 +134,7 @@ func (h *Hub) usernames(g *Group) []string {
 // list from the owner. It counts as one.
 func (h *Hub) groupMessage(s *session, m *request) {
 	list := m.Type == "group-list"
-	if !validID(m.Msg) || len(m.Numbers) == 0 || len(m.Numbers) > maxTold || !distinct(m.Numbers) ||
-		slices.Contains(m.Numbers, s.number) || !list && (m.Text == "" || len(m.Text) > maxText) {
+	if !validID(m.Msg) || !validRecipients(s, m.Numbers, maxTold) || !list && (m.Text == "" || len(m.Text) > maxText) {
 		s.answer(m.ID, nil, errInvalid)
 		return
 	}
@@ -149,23 +148,13 @@ func (h *Hub) groupMessage(s *session, m *request) {
 	// Only the owner has anything to say to somebody who is not on the list: that
 	// they are not.
 	g := m.Group
-	outside := slices.ContainsFunc(m.Numbers, func(n string) bool { return !slices.Contains(g.Members, n) })
-	if (list || outside) && (g.Owner != s.number || !list) {
+	if (list || outsiders(m)) && (g.Owner != s.number || !list) {
 		s.answer(m.ID, nil, errInvalid)
 		return
 	}
-	gone := []string{}
-	there := []string{}
-	for _, n := range m.Numbers {
-		if _, ok := h.accounts.Get(n); ok {
-			there = append(there, n)
-			continue
-		}
-		if !slices.Contains(g.Members, n) && !h.unknown.Allow(s.number) {
-			s.answer(m.ID, nil, errLimit)
-			return
-		}
-		gone = append(gone, n)
+	there, gone, ok := h.whoIsThere(s, m)
+	if !ok {
+		return
 	}
 
 	what := map[string]any{"type": m.Type, "msg": m.Msg, "group": g, "usernames": h.usernames(g)}
@@ -175,6 +164,34 @@ func (h *Hub) groupMessage(s *session, m *request) {
 	for _, n := range h.passAll(s, m.ID, there, gone, m.Msg, what) {
 		h.notify(s.number, n)
 	}
+}
+
+// validRecipients reports whether these can be who something is for.
+func validRecipients(s *session, numbers []string, most int) bool {
+	return len(numbers) > 0 && len(numbers) <= most && distinct(numbers) && !slices.Contains(numbers, s.number)
+}
+
+// outsiders reports whether it is for somebody who is not in the group.
+func outsiders(m *request) bool {
+	return slices.ContainsFunc(m.Numbers, func(n string) bool { return !slices.Contains(m.Group.Members, n) })
+}
+
+// whoIsThere tells those who have an account from those who do not any more. If
+// too many of them never had one the sender has been answered.
+func (h *Hub) whoIsThere(s *session, m *request) (there, gone []string, ok bool) {
+	gone = []string{}
+	for _, n := range m.Numbers {
+		if _, ok := h.accounts.Get(n); ok {
+			there = append(there, n)
+			continue
+		}
+		if !slices.Contains(m.Group.Members, n) && !h.unknown.Allow(s.number) {
+			s.answer(m.ID, nil, errLimit)
+			return nil, nil, false
+		}
+		gone = append(gone, n)
+	}
+	return there, gone, true
 }
 
 // passAll is pass for several people, and returns who of them is to be notified.
@@ -192,11 +209,13 @@ func (h *Hub) passAll(s *session, id int64, numbers, gone []string, msg string, 
 	g, _ := what["group"].(*Group)
 	h.relist(g)
 	what["from"], what["username"] = s.number, h.accounts.Username(s.number)
-	h.others(s, what)
+	if what["type"] != "file-offer" { // which is up to the device that has the file
+		h.others(s, what)
+	}
 	s.answer(id, map[string]any{"gone": gone}, nil)
 	for _, n := range numbers {
 		// A list is not something to wake anybody for.
-		if h.deliver(s, n, msg, what) && what["type"] == "message" {
+		if h.deliver(s, n, msg, what) && what["type"] != "group-list" {
 			asleep = append(asleep, n)
 		}
 	}

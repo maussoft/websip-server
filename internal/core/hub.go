@@ -12,7 +12,7 @@ import (
 )
 
 // Version is the protocol this server speaks. There is only ever one.
-const Version = 4
+const Version = 5
 
 // Conn is one client's connection, whatever carries it. Reading and writing
 // happen on different goroutines, and Close may be called from any.
@@ -64,6 +64,8 @@ type Config struct {
 	Audio    Audio
 	// MaxFile is the largest file that is passed on, in bytes. With 0 none are.
 	MaxFile int64
+	// MaxGroupFile is the same for a group, where each person gets it apart.
+	MaxGroupFile int64
 	// FileRate is how fast each file is passed on, in bits per second, so that
 	// files leave room for calls. With 0 there is no limit.
 	FileRate int
@@ -128,6 +130,7 @@ type Hub struct {
 	waiting map[string]map[place]bool
 	trunks  map[string]*trunk // by account, the lines that are open
 	files   map[fileKey]*transfer
+	turns   int64             // files that were accepted, to keep their order
 	tickets map[string]ticket // by token
 	stopped bool
 }
@@ -309,7 +312,7 @@ func (h *Hub) Serve(conn Conn, from string) {
 	}
 	go s.write(h.cfg.PingInterval)
 	s.send(map[string]any{"type": "hello", "version": Version, "server": h.accounts.server, "audio": h.cfg.Audio,
-		"lines": h.cfg.Lines != nil, "maxFile": h.cfg.MaxFile, "fileRate": h.cfg.FileRate})
+		"lines": h.cfg.Lines != nil, "maxFile": h.cfg.MaxFile, "maxGroupFile": h.maxGroupFile(), "fileRate": h.cfg.FileRate})
 	s.late = time.AfterFunc(h.cfg.LoginWithin, func() { s.close("not logged in") })
 	defer s.late.Stop()
 
@@ -465,7 +468,11 @@ func (h *Hub) handle(s *session, m *request) {
 	case "line-remove":
 		h.removeLine(s, m)
 	case "file-offer":
-		h.offerFile(s, m)
+		if m.Group != nil {
+			h.offerToGroup(s, m)
+		} else {
+			h.offerFile(s, m)
+		}
 	case "file-accept":
 		h.acceptFile(s, m)
 	case "file-cancel":
@@ -610,6 +617,7 @@ func (h *Hub) enter(s *session, number, device string, id int64, reply map[strin
 	if r != nil && r.seats[number] != nil && r.seats[number].device == device {
 		reply["call"] = map[string]any{"call": r.id, "group": r.group.ID, "state": "up"}
 	}
+	reply["queued"] = h.queuedFiles(place{number, device})
 	s.answer(id, reply, nil)
 	switch {
 	case ringing:
@@ -619,6 +627,7 @@ func (h *Hub) enter(s *session, number, device string, id int64, reply map[strin
 	}
 	h.enterRooms(s)
 	h.arrived(number)
+	h.backInQueue(place{number, device})
 	if old != nil {
 		old.finish("logged in again")
 	}
@@ -658,6 +667,7 @@ func (h *Hub) takeOut(s *session) (missed []string) {
 	if last {
 		h.offersLeft(s.number)
 	}
+	h.leftQueue(place{s.number, s.device})
 	if c := h.calls[s.number]; c != nil && c.on[s.number] == s.device {
 		h.lost(c, s.number)
 	}

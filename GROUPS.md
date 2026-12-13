@@ -14,7 +14,8 @@ decided on the way is at the end.
 - A group call is opened from a group chat. The server passes the audio of
   everybody on to everybody else, and does not mix or transcode it. Each client
   does the mixing itself.
-- Outside lines and, at first, files stay between two.
+- A file goes to each person who accepts it apart, one after the other.
+- Outside lines stay between two.
 
 ## What a group is
 
@@ -349,13 +350,23 @@ A group lets one request reach seven people, on up to ten devices each.
 ## Files
 
 A file goes to one device that accepts it, with a key made for that transfer. In
-a group it would be a separate transfer for each person, all sent by the sender:
-a file of 100 MB for seven people is 700 MB to send. A server that copies it would
-need one key for all and has to go at the pace of the slowest receiver.
+a group it is a separate transfer for each person, all sent by the sender: a file
+of 100 MB for seven people is 700 MB to send. A server that copies it would need
+one key for all and has to go at the pace of the slowest receiver, and whoever
+accepts later would need a transfer of their own after all.
 
-There are no files in a group for now, and the client says to send them in a chat
-between two. Separate transfers can come later, with the total size shown before
-sending.
+The group sees one message, and everybody accepts it or not. The transfers go one
+at a time, in the order in which people accepted. The server keeps that queue,
+because it knows when a transfer is over, and who is there for the next one. Each
+file has its own, so two files go side by side, as they do between two people.
+
+At the usual 1 Mbit/s, 100 MB takes 13 minutes for each person. So the client
+says how much there is to send, and how long that takes, before it offers a file
+for which that is more than two minutes. The largest file for a group is
+`-max-group-file`, 100 MB unless said otherwise.
+
+Somebody who leaves the group or is removed from it does not get the rest of the
+file, and the next one in the queue begins.
 
 ## Encryption
 

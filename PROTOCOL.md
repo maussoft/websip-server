@@ -57,7 +57,7 @@ client that has another one reloads itself. Older versions are not supported.
 
 ### Logging in
 
-    server  {"type": "hello", "version": 4, "server": "100", "audio": {"frameMs": 20, "bitrate": 24000}, "lines": true, "maxFile": 1073741824, "fileRate": 1000000}
+    server  {"type": "hello", "version": 5, "server": "100", "audio": {"frameMs": 20, "bitrate": 24000}, "lines": true, "maxFile": 1073741824, "maxGroupFile": 104857600, "fileRate": 1000000}
 
     client  {"type": "login", "id": 1, "number": "100482913", "key": "...", "device": "9f2c..."}
     server  {"type": "ok", "re": 1, "username": "mara", "email": "mara@example.com", "line": null, "call": null,
@@ -66,7 +66,7 @@ client that has another one reloads itself. Older versions are not supported.
 
 `server` is what the numbers here begin with. `lines` is whether this server has
 outside lines, `maxFile` the largest file it passes on in bytes, or 0 if it
-passes on none, and `fileRate` how fast it does that in bits per second, or 0
+passes on none, `maxGroupFile` the same for a group, and `fileRate` how fast it does that in bits per second, or 0
 for no limit.
 
 A device without a key gets one by confirming an email address, described
@@ -412,6 +412,18 @@ A message in a group counts as one. Members who do not exist count as unknown
 numbers, once for each list. Blocking works on people: what somebody writes in a
 group does not reach those who blocked them.
 
+### Files in a group
+
+    sender    {"type": "file-offer", "id": 10, "file": "f1", "name": "menu.pdf", "size": 1048576, "pub": "...",
+               "numbers": ["100100456", "100100789"], "group": {...}}
+    server    {"type": "ok", "re": 10, "gone": []}
+
+Everybody in `numbers` gets the offer, and accepts or cancels it as described under
+[Files](#files), with the sender in `to`. From there on it is a transfer between two, with
+its own keys on the side of the receiver and its own encryption. `numbers` can be some
+of them when the offer is sent again, also with `known`. They get it
+[one after the other](#taking-turns).
+
 ### Calls in a group
 
     caller  {"type": "call", "id": 4, "numbers": ["100100456", "100100789"], "group": {...}}
@@ -499,6 +511,23 @@ piece then does not decrypt. An empty file is one empty piece.
 The server cannot read what passes through. It does hand over the public keys,
 though, so a server that set out to could put itself in between. The client must
 not claim more than that.
+
+### Taking turns
+
+A file that is offered to a group goes to one person at a time. Whoever accepts it
+while somebody else is getting it waits for their turn, in the order of accepting.
+Each file has a queue of its own, so another file does not wait, and neither does
+one between two people.
+
+    receiver  {"type": "ok", "re": 4, "queued": true}
+    sender    {"type": "file-accept", "from": "100100789", "file": "f1", "pub": "...", "queued": true}
+
+When it is their turn the sender gets `file-accept` once more, without `queued`, and
+both get `file-go`. Somebody who is not connected at that moment is passed over and
+keeps their place for a minute. After that the file ends with `failed`. `queued` in
+the answer to `login` is what still waits for this device or from it, as a list of
+`{"from": ..., "to": ..., "file": ...}`, so that a client knows what has ended while
+it was away.
 
 ## The outside line
 

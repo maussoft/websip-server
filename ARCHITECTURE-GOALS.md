@@ -153,8 +153,9 @@ been received completely is never deleted by closing a chat, but the client
 forgets about it: the list of files belongs to the chat and disappears with it.
 No record is kept of which files were sent or received, or with whom.
 
-Files go between two people. In a group there are none for now, because each
-member would need a transfer of their own, and the client does not offer it there.
+In a group each person accepts a file or not, and gets it in a transfer of their
+own. Those go one after the other, so that the sender's upload is not divided. The
+client says beforehand how much there is to send when that is a lot.
 
 If the receiver is offline, the transfer waits for them while the chat is open.
 That is a consequence of not storing files, and the client should say so
@@ -270,8 +271,8 @@ whoever started it is gone. Starting a new one with the same people is the way o
 ## Where we are now
 
 The messenger runs at ws.belfabriek.app since 13 December 2026. It replaced the
-old telephone, and nothing of that was converted. Group chat and group calls are
-built and tested, and come with the next deploy.
+old telephone, and nothing of that was converted. Group chat and group calls
+came later that day. How a group call sounds still has to be tried by hand.
 
 | Goal | Today | Still needed |
 | --- | --- | --- |

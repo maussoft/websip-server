@@ -786,7 +786,7 @@ async function company(...names) {
       const { numbers, to, ...rest } = m;
       for (const n of numbers || (to ? [to] : [])) {
         if (on.has(n)) deliver(n, { ...rest, from: number, username: name });
-        else if (m.msg && m.type !== 'received') setImmediate(() => w.model.message({ type: 'waiting', to: n, msg: m.msg }));
+        else if ((m.msg || m.file) && m.type !== 'received') setImmediate(() => w.model.message({ type: 'waiting', to: n, msg: m.msg || m.file }));
       }
     };
     const deliver = (n, m) => {
@@ -801,7 +801,7 @@ async function company(...names) {
           log.push({ from: number, ...m });
           if (m.type === 'login') return Promise.resolve({ ...entry, username: name });
           if (w.answer && w.answer[m.type]) return Promise.resolve(w.answer[m.type]);
-          if (m.type === 'message' || m.type === 'group-list') pass(m);
+          if (m.type === 'message' || m.type === 'group-list' || m.type === 'file-offer' && !m.known) pass(m);
           return Promise.resolve({ gone: w.gone || [] });
         },
         tell: pass,
@@ -1038,4 +1038,100 @@ test('a call in a group', async () => {
   bob.model.over = null;
   await over('no-answer');
   assert.equal(alice.model.call, null);
+});
+
+// shares is a group in which alice has sent a file, with couriers that the test
+// decides about.
+async function shares() {
+  const c = await company('alice', 'bob', 'carol', 'dave');
+  for (const w of c.people) {
+    w.carried = [];
+    const carry = (f) => {
+      const way = { ...f, stop() { way.stopped = true; } };
+      way.done = new Promise((resolve, reject) => Object.assign(way, { resolve, reject }));
+      w.carried.push(way);
+      return way;
+    };
+    w.model.courier = { newKeys: () => Promise.resolve({ pub: w.name }), sendFile: carry, receiveFile: carry };
+    w.answer = {};
+  }
+  const [alice, ...rest] = c.people;
+  const key = await alice.model.start(rest.map((w) => w.number), 'Lunch');
+  await alice.model.sendFile(key, { name: 'menu.pdf', size: 10 });
+  await c.quiet();
+  const file = () => alice.chat().items.find((i) => i.kind === 'file');
+  return { ...c, alice, rest, key, file, stages: () => [...file().people.values()].map((p) => p.stage) };
+}
+
+test('a file for a group is offered to each', async () => {
+  const c = await shares();
+  const { alice, rest: [bob, carol, dave], key, file } = c;
+  const [offer] = alice.told.filter((m) => m.type === 'file-offer');
+  assert.deepEqual(offer.numbers, [bob.number, carol.number, dave.number]);
+  assert.equal(file().state, 'delivered');
+  const theirs = bob.chat().items[0];
+  assert.deepEqual([theirs.name, theirs.from, theirs.stage], ['menu.pdf', alice.number, 'offered']);
+
+  // Bob is first, and carol waits for him.
+  bob.answer['file-accept'] = {};
+  carol.answer['file-accept'] = { queued: true };
+  await bob.model.acceptFile(key, theirs);
+  assert.equal(c.log.at(-1).to, alice.number);
+  await carol.model.acceptFile(key, carol.chat().items[0]);
+  assert.equal(carol.chat().items[0].stage, 'queued');
+  alice.model.message({ type: 'file-accept', from: bob.number, file: offer.file, pub: 'bob' });
+  alice.model.message({ type: 'file-go', with: bob.number, file: offer.file, token: 't1' });
+  alice.model.message({ type: 'file-accept', from: carol.number, file: offer.file, pub: 'carol', queued: true });
+  dave.model.cancelFile(key, dave.chat().items[0]);
+  await c.quiet();
+  assert.deepEqual(c.stages(), ['moving', 'queued', 'cancelled']);
+  assert.equal(alice.carried[0].theirs, 'bob');
+  alice.carried[0].resolve();
+  await c.quiet();
+  assert.deepEqual(c.stages(), ['done', 'queued', 'cancelled']);
+  assert.equal(file().stage, 'offered');
+  assert.equal(alice.model.busyFiles(key).length, 1);
+
+  alice.model.message({ type: 'file-accept', from: carol.number, file: offer.file, pub: 'carol' });
+  alice.model.message({ type: 'file-go', with: carol.number, file: offer.file, token: 't2' });
+  carol.model.message({ type: 'file-go', with: alice.number, file: offer.file, token: 't3' });
+  assert.equal(carol.chat().items[0].stage, 'moving');
+  assert.equal(alice.carried[1].theirs, 'carol');
+  alice.carried[1].resolve();
+  carol.carried[0].resolve({});
+  await c.quiet();
+  assert.equal(file().stage, 'done');
+  assert.equal(carol.chat().items[0].stage, 'done');
+  assert.equal(alice.model.busyFiles(key).length, 0);
+  assert.match(alice.model.transcript(key).text, /menu.pdf .*sent to 2 of 3/);
+  bob.model.logout(); // or it goes on waiting to begin
+});
+
+test('a file ends for whoever is not in the group any more', async () => {
+  const c = await shares();
+  const { alice, rest: [bob, carol, dave], key, file } = c;
+  bob.model.close(key);
+  await alice.model.change(key, { others: [dave.number] });
+  await c.quiet();
+  assert.deepEqual(c.stages(), ['cancelled', 'cancelled', 'offered']);
+  assert.equal(carol.chat().items[0].stage, 'cancelled');
+  alice.model.cancelFile(key, file());
+  await c.quiet();
+  assert.equal(file().stage, 'cancelled');
+  assert.equal(dave.chat().items[0].stage, 'cancelled');
+});
+
+test('a file in a group after the connection was lost', async () => {
+  const c = await shares();
+  const { alice, rest: [bob, carol], file } = c;
+  const id = file().msg;
+  alice.model.message({ type: 'file-accept', from: bob.number, file: id, pub: 'bob', queued: true });
+  alice.model.message({ type: 'file-accept', from: carol.number, file: id, pub: 'carol', queued: true });
+  alice.model.lost();
+  c.log.length = 0;
+  alice.model.entered({ ...entry, username: 'alice', queued: [{ from: alice.number, to: carol.number, file: id }] });
+  await c.quiet();
+  assert.deepEqual(c.stages(), ['failed', 'queued', 'offered']);
+  const again = c.log.filter((m) => m.type === 'file-offer');
+  assert.deepEqual(again.map((m) => [m.numbers, m.known]), [[[c.people[3].number], true]]);
 });

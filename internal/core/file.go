@@ -20,6 +20,9 @@ const (
 	// connection may take to show one.
 	joinWithin  = time.Minute
 	tokenWithin = 10 * time.Second
+	// awayFactor is how many times longer than a call a file in the queue waits
+	// for somebody to come back.
+	awayFactor = 3
 )
 
 // fileKey is one offered file. The id is the sender's, so it only means
@@ -33,6 +36,11 @@ type transfer struct {
 	fileKey
 	size     int64
 	accepted bool
+	// A file that is offered to a group goes to one person at a time. Whoever
+	// accepts it after that waits for their turn.
+	started bool   // both have been told where to meet
+	turn    int64  // in which order they were accepted
+	pub     string // the key of the receiver
 	// The devices the file is on and goes to, the second once it is accepted.
 	fromDevice, toDevice string
 	conns                [2]Conn // the sender and the receiver
@@ -47,6 +55,14 @@ const (
 	sending = iota
 	receiving
 )
+
+// queue is what goes one at a time: one file, to all who accepted it.
+type queue struct {
+	place
+	file string
+}
+
+func (t *transfer) queue() queue { return queue{place{t.from, t.fromDevice}, t.file} }
 
 // ticket is what a token is good for.
 type ticket struct {
@@ -66,7 +82,7 @@ func (h *Hub) offerFile(s *session, m *request) {
 		s.answer(m.ID, nil, errTooLarge)
 		return
 	}
-	if !h.allowed(s, m) || !h.putOnOffer(s, m) {
+	if !h.allowed(s, m) || !h.putOnOffer(s, m, []string{m.To}) {
 		return
 	}
 	if m.Known {
@@ -82,49 +98,92 @@ func (h *Hub) offerFile(s *session, m *request) {
 	}
 }
 
-func (h *Hub) putOnOffer(s *session, m *request) bool {
+// offerToGroup offers one file to several people. Each of them accepts it or not,
+// and gets it in a transfer of their own.
+func (h *Hub) offerToGroup(s *session, m *request) {
+	name, ok := cleanFile(m.Name)
+	if !validID(m.File) || !ok || !validPub(m.Pub) || m.Size < 0 || !validRecipients(s, m.Numbers, maxMembers) {
+		s.answer(m.ID, nil, errInvalid)
+		return
+	}
+	if m.Size > h.maxGroupFile() {
+		s.answer(m.ID, nil, errTooLarge)
+		return
+	}
+	if !h.messages.Allow(s.number) {
+		s.answer(m.ID, nil, errLimit)
+		return
+	}
+	if !h.vouched(s, m) {
+		return
+	}
+	if outsiders(m) {
+		s.answer(m.ID, nil, errInvalid)
+		return
+	}
+	there, gone, ok := h.whoIsThere(s, m)
+	if !ok || !h.putOnOffer(s, m, there) {
+		return
+	}
+	if m.Known {
+		s.answer(m.ID, map[string]any{"gone": gone}, nil)
+		return
+	}
+	for _, n := range h.passAll(s, m.ID, there, gone, m.File, map[string]any{
+		"type": "file-offer", "file": m.File, "name": name, "size": m.Size, "pub": m.Pub,
+		"group": m.Group, "usernames": h.usernames(m.Group),
+	}) {
+		h.notify(s.number, n)
+	}
+}
+
+// maxGroupFile is the largest file for a group. It is never more than between two.
+func (h *Hub) maxGroupFile() int64 { return min(h.cfg.MaxFile, h.cfg.MaxGroupFile) }
+
+// putOnOffer keeps track of a file for each of those it is offered to.
+func (h *Hub) putOnOffer(s *session, m *request, to []string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.here(s) {
 		s.answer(m.ID, nil, errReplaced)
 		return false
 	}
-	key := fileKey{s.number, m.To, m.File}
-	if t := h.files[key]; t != nil {
-		if t.fromDevice != s.device { // which picks its ids badly
+	n := 0
+	for _, number := range to {
+		if t := h.files[fileKey{s.number, number, m.File}]; t == nil {
+			n++
+		} else if t.fromDevice != s.device { // which picks its ids badly
 			s.answer(m.ID, nil, errInvalid)
 			return false
 		}
+	}
+	if n == 0 {
 		return true
 	}
-	n := 0
 	for k := range h.files {
 		if k.from == s.number {
 			n++
 		}
 	}
-	if n >= maxOffers {
+	if n > maxOffers {
 		s.answer(m.ID, nil, errLimit)
 		return false
 	}
-	h.files[key] = &transfer{fileKey: key, size: m.Size, fromDevice: s.device, ready: make(chan struct{}), done: make(chan struct{})}
+	for _, number := range to {
+		key := fileKey{s.number, number, m.File}
+		if h.files[key] == nil {
+			h.files[key] = &transfer{fileKey: key, size: m.Size, fromDevice: s.device,
+				ready: make(chan struct{}), done: make(chan struct{})}
+		}
+	}
 	return true
 }
 
-// acceptFile gives both sides a token to meet with.
+// acceptFile starts a transfer, or has it wait for its turn.
 func (h *Hub) acceptFile(s *session, m *request) {
 	if !validNumber(m.To) || !validID(m.File) || !validPub(m.Pub) {
 		s.answer(m.ID, nil, errInvalid)
 		return
-	}
-	var tokens [2]string
-	for i := range tokens {
-		b := make([]byte, 24)
-		if _, err := rand.Read(b); err != nil {
-			s.answer(m.ID, nil, err)
-			return
-		}
-		tokens[i] = hex.EncodeToString(b)
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -141,7 +200,35 @@ func (h *Hub) acceptFile(s *session, m *request) {
 		s.answer(m.ID, nil, errNoFile)
 		return
 	}
-	t.accepted, t.toDevice = true, s.device
+	h.turns++
+	t.accepted, t.toDevice, t.pub, t.turn = true, s.device, m.Pub, h.turns
+	var reply map[string]any
+	queued := h.sendingIn(t.queue())
+	if queued {
+		reply = map[string]any{"queued": true}
+	}
+	s.answer(m.ID, reply, nil)
+	h.others(s, map[string]any{"type": "file-cancel", "from": t.from, "file": t.file, "reason": "elsewhere"})
+	if queued {
+		h.sessions[t.from][t.fromDevice].send(map[string]any{"type": "file-accept", "from": t.to, "file": t.file, "pub": t.pub, "queued": true})
+		return
+	}
+	h.startFile(t)
+}
+
+// startFile gives both sides a token to meet with. The caller holds mu, and has
+// seen that both are there.
+func (h *Hub) startFile(t *transfer) {
+	t.started = true
+	var tokens [2]string
+	for i := range tokens {
+		b := make([]byte, 24)
+		if _, err := rand.Read(b); err != nil {
+			h.endFile(t, "failed", nil)
+			return
+		}
+		tokens[i] = hex.EncodeToString(b)
+	}
 	for side, token := range tokens {
 		h.tickets[token] = ticket{t, side}
 	}
@@ -157,12 +244,88 @@ func (h *Hub) acceptFile(s *session, m *request) {
 			h.endFile(t, "failed", nil)
 		}
 	})
-	s.answer(m.ID, nil, nil)
-	h.others(s, map[string]any{"type": "file-cancel", "from": t.from, "file": t.file, "reason": "elsewhere"})
 	from := h.sessions[t.from][t.fromDevice]
-	from.send(map[string]any{"type": "file-accept", "from": t.to, "file": t.file, "pub": m.Pub})
+	from.send(map[string]any{"type": "file-accept", "from": t.to, "file": t.file, "pub": t.pub})
 	from.send(map[string]any{"type": "file-go", "with": t.to, "file": t.file, "token": tokens[sending]})
-	s.send(map[string]any{"type": "file-go", "with": t.from, "file": t.file, "token": tokens[receiving]})
+	h.sessions[t.to][t.toDevice].send(map[string]any{"type": "file-go", "with": t.from, "file": t.file, "token": tokens[receiving]})
+}
+
+// waits reports whether this is in the queue.
+func (t *transfer) waits() bool { return t.accepted && !t.started }
+
+// sendingIn reports whether something of this queue is on its way. The caller
+// holds mu.
+func (h *Hub) sendingIn(q queue) bool {
+	for _, t := range h.files {
+		if t.started && t.queue() == q {
+			return true
+		}
+	}
+	return false
+}
+
+// nextFile starts the first file in a queue, if nothing is on its
+// way. Who is not there for a moment is passed over, and keeps their place. The
+// caller holds mu.
+func (h *Hub) nextFile(q queue) {
+	if h.sessions[q.number][q.device] == nil || h.sendingIn(q) {
+		return
+	}
+	var next *transfer
+	for _, t := range h.files {
+		if t.waits() && t.queue() == q && h.sessions[t.to][t.toDevice] != nil && (next == nil || t.turn < next.turn) {
+			next = t
+		}
+	}
+	if next != nil {
+		h.startFile(next)
+	}
+}
+
+// queuedFiles is what a device that logs in still has in a queue, its own or that
+// of somebody else. The rest has ended while it was away. The caller holds mu.
+func (h *Hub) queuedFiles(p place) []map[string]any {
+	all := []map[string]any{}
+	for _, t := range h.files {
+		if t.waits() && t.isOf(p) {
+			all = append(all, map[string]any{"from": t.from, "to": t.to, "file": t.file})
+		}
+	}
+	return all
+}
+
+// isOf reports whether a device is one side of it.
+func (t *transfer) isOf(p place) bool {
+	return p == (place{t.from, t.fromDevice}) || p == (place{t.to, t.toDevice})
+}
+
+// backInQueue goes on with what was waiting for this device. The caller holds mu.
+func (h *Hub) backInQueue(p place) {
+	for _, t := range h.files {
+		if t.waits() && t.isOf(p) {
+			h.nextFile(t.queue())
+		}
+	}
+}
+
+// leftQueue ends what waits for its turn with a device that does not come back.
+// The caller holds mu.
+func (h *Hub) leftQueue(p place) {
+	if len(h.queuedFiles(p)) == 0 {
+		return
+	}
+	time.AfterFunc(awayFactor*h.cfg.ReturnWithin, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.sessions[p.number][p.device] != nil {
+			return
+		}
+		for _, t := range h.files {
+			if t.waits() && t.isOf(p) {
+				h.endFile(t, "failed", nil)
+			}
+		}
+	})
 }
 
 // cancelFile is either side not wanting it, at any moment.
@@ -220,6 +383,9 @@ func (h *Hub) endFile(t *transfer, reason string, by *session) {
 			go c.Close(reason) // it may be in the middle of a write
 		}
 	}
+	if t.started {
+		h.nextFile(t.queue())
+	}
 }
 
 // endFiles ends those of an account, or those between two of them. The caller
@@ -234,8 +400,8 @@ func (h *Hub) endFiles(number, other string) {
 
 // endFilesOf ends those a device is one side of. The caller holds mu.
 func (h *Hub) endFilesOf(p place) {
-	for k, t := range h.files {
-		if p == (place{k.from, t.fromDevice}) || p == (place{k.to, t.toDevice}) {
+	for _, t := range h.files {
+		if t.isOf(p) {
 			h.endFile(t, "cancelled", nil)
 		}
 	}
