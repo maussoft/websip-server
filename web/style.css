@@ -125,7 +125,7 @@ body[data-screen=main] main { display: flex; height: 100dvh; position: relative;
 .call-bar .what b svg { width: 15px; height: 15px; }
 .call-bar .icon { border-color: var(--green-line); border-radius: 50%; }
 .call-bar .icon[aria-pressed=true] { background: var(--ink); color: #fff; }
-#mic-level { fill: var(--accent); opacity: .4; stroke: none; }
+#mic-level { fill: #1FD65F; stroke: none; }
 .call-bar .end { background: var(--red-strong); border: 0; color: #fff; }
 .call-bar .end svg { transform: rotate(135deg); }
 .pill { border: 0; border-radius: 22px; color: #fff; }
