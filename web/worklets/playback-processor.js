@@ -17,12 +17,14 @@
 // between a pop and a dip nobody notices.
 //
 // The other side sends nothing while nobody speaks there, and complete silence
-// sounds like a call that was lost. So a pause is filled with a soft noise, as
-// loud as the room was in the last quiet moment before it.
+// sounds like a call that was lost. So a pause is filled with a very soft noise,
+// well below what the room was in the last quiet moment before it: enough to
+// hear that the line is open, and not enough to notice.
 const RECENT = 25;       // frames in which to look for that moment
-const SOFTEST = 0.00056; // -65 dB, when the room gives nothing
-const LOUDEST = 0.0032;  // -50 dB, when they were cut off in the middle of a word
-const DULL = 0.85;       // takes the hiss out of the noise, as a room has little
+const BELOW = 0.316;     // 10 dB softer than the room
+const SOFTEST = 0.00018; // -75 dB, when the room gives nothing
+const LOUDEST = 0.0008;  // -62 dB, when they were cut off in the middle of a word
+const DULL = 0.95;       // takes the hiss out of the noise, as a room has little
 
 class PlaybackProcessor extends AudioWorkletProcessor {
   constructor(options) {
@@ -52,7 +54,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
 
     this.comfort = !!opts.comfort;
     this.recent = [];     // how loud the last frames were
-    this.room = 0.001;    // how loud the noise is, -60 dB until something was heard
+    this.room = 0.00032;  // how loud the noise is, -70 dB until something was heard
     this.noise = 0;       // its last sample
     this.noiseGain = 0;   // from 0 to 1, as it comes and goes
 
@@ -236,7 +238,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
           this.conceal(out, written);
           this.primed = false;
           this.underruns++;
-          this.room = Math.min(LOUDEST, Math.max(SOFTEST, Math.min(...this.recent)));
+          this.room = Math.min(LOUDEST, Math.max(SOFTEST, BELOW * Math.min(...this.recent)));
           this.report();
           return;
         }

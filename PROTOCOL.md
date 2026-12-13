@@ -282,8 +282,8 @@ dropped and never queued, so that delay cannot build up.
 Between websip users a client sends nothing while nobody speaks into it. It skips
 no sequence numbers then, so that silence is not taken for loss. When a sound
 comes it sends the three frames from before it as well, and it goes on for half a
-second after the last one. The other client fills the pause with a soft noise, as
-loud as the quietest of what it last received, so that the call does not sound
+second after the last one. The other client fills the pause with a very soft noise,
+well below the quietest of what it last received, so that the call does not sound
 lost. On an outside line it sends all the time, because the
 telephone network may take silence for a call that was lost, and keypad tones
 travel in the place of audio.

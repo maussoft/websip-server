@@ -282,7 +282,7 @@ const times = (n) => n.toFixed(2) + 'x the clean stride';
 
 // ------------------------------------------------------------ comfort noise ---
 
-// A pause in what is sent is filled with a noise as loud as the room was.
+// A pause in what is sent is filled with a noise that is softer than the room was.
 {
   const db = (a) => 20 * Math.log10(rms(a));
   const hum = (level) => Float32Array.from({ length: FRAME }, () => (Math.random() * 2 - 1) * Math.sqrt(3) * 10 ** (level / 20));
@@ -297,9 +297,9 @@ const times = (n) => n.toFixed(2) + 'x the clean stride';
   const quiet = (level) => Array.from({ length: 20 }, () => hum(level));
 
   const node = buffer({ comfort: true });
-  check('the pause is as loud as the room', Math.abs(after(node, [...speech(), ...quiet(-58)]) + 58) < 1.5, 'room -58 dB');
-  check('not louder when somebody is cut off', Math.abs(after(node, Array.from({ length: 30 }, () => far.frame())) + 50) < 1.5, '-50 dB');
-  check('and not silent when the room is', Math.abs(after(node, quiet(-100)) + 65) < 1.5, '-65 dB');
+  check('the pause is softer than the room', Math.abs(after(node, [...speech(), ...quiet(-58)]) + 68) < 2, '-68 dB in a room of -58');
+  check('not louder when somebody is cut off', Math.abs(after(node, Array.from({ length: 30 }, () => far.frame())) + 62) < 2, '-62 dB');
+  check('and not silent when the room is', Math.abs(after(node, quiet(-100)) + 75) < 2, '-75 dB');
 
   for (let i = 0; i < 3; i++) post(node, new Float32Array(FRAME));
   pull(node, 4);

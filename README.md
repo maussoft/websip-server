@@ -299,7 +299,7 @@ Between people here nothing is sent while nobody speaks, which saves about half
 of what a call takes. What counts as silence follows the noise in the room. The
 last frames before a sound are sent along with it, so that words keep their
 beginning, and it takes half a second of quiet to stop. The other side fills the
-pause with a soft noise of its own, about as loud as the room of the speaker, as
+pause with a very soft noise of its own, well below the room of the speaker, as
 complete silence sounds like a call that was lost. Outside lines are always
 sent everything.
 
