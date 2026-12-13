@@ -57,7 +57,7 @@ client that has another one reloads itself. Older versions are not supported.
 
 ### Logging in
 
-    server  {"type": "hello", "version": 3, "server": "100", "audio": {"frameMs": 20, "bitrate": 24000}, "lines": true, "maxFile": 1073741824, "fileRate": 64000}
+    server  {"type": "hello", "version": 3, "server": "100", "audio": {"frameMs": 20, "bitrate": 24000}, "lines": true, "maxFile": 1073741824, "fileRate": 1000000}
 
     client  {"type": "login", "id": 1, "number": "100482913", "key": "...", "device": "9f2c..."}
     server  {"type": "ok", "re": 1, "username": "mara", "email": "mara@example.com", "line": null, "call": null,

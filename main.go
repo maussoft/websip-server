@@ -92,7 +92,7 @@ func main() {
 	pushLocal := flag.Bool("push-local", false, "allow push endpoints on private addresses, for a push service on a test bench")
 	outsideLines := flag.Bool("outside", true, "let people attach a SIP account of their own to their account, to call the telephone network")
 	outsideLocal := flag.Bool("outside-local", false, "allow such an account on a private address, for a PBX on your own network")
-	fileRate := flag.Int("file-rate", 64, "how fast each file is passed on, in kbit/s, which is about what a call takes so that files do not disturb calls; 0 for no limit")
+	fileRate := flag.Int("file-rate", 1000, "how fast each file is passed on at most, in kbit/s, so that files leave room for calls; 0 for no limit")
 	maxFile := flag.Int64("max-file", 1024, "largest file people may send each other, in megabytes, 0 for none")
 	resendKey := flag.String("resend-key", "", "key for the Resend API, to mail codes with; without one nobody can log in on a new device; only in the -config file")
 	mailFrom := flag.String("mail-from", "", "address the codes are sent from, such as \"websip <no-reply@example.com>\"")

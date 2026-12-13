@@ -79,7 +79,8 @@ entry in `X-Forwarded-For`, which Apache adds by itself; from anywhere else that
 header is ignored.
 
 `-max-file` is the largest file that is passed on, in MB, 1024 unless said
-otherwise and 0 for no files at all. `-max-subscribed` (10000) is how many
+otherwise and 0 for no files at all. `-file-rate` (1000) is how fast each file is
+passed on at most, in kbit/s, so that files leave room for calls. 0 is no limit. `-max-subscribed` (10000) is how many
 devices' notification subscriptions are remembered. It is there because a
 subscription costs an unauthenticated POST, which nothing else limits.
 
