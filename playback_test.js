@@ -209,7 +209,7 @@ const times = (n) => n.toFixed(2) + 'x the clean stride';
   check('a buffer asked for more than it holds runs dry', node.underruns === 1,
         node.underruns + ' underrun');
   check('and says so, because it is delay worth knowing about',
-        node.port.sent.some(m => m && m.stat && m.underruns === 1), 'reported');
+        node.port.sent.some(m => m && m.stat && !m.playing && m.underruns === 1), 'reported');
   check('the silence is arrived at rather than stepped into', stride(out) <= STRIDE * 1.5,
         times(stride(out) / STRIDE));
   const tail = out.subarray(out.length - QUANTUM);
@@ -278,6 +278,41 @@ const times = (n) => n.toFixed(2) + 'x the clean stride';
         Math.abs(next[0] - node.last) <= STRIDE,
         'step ' + Math.abs(next[0] - node.last).toFixed(4) +
         ' where it would have been ' + Math.abs(cold - node.last).toFixed(4));
+}
+
+// ------------------------------------------------------------ comfort noise ---
+
+// A pause in what is sent is filled with a noise as loud as the room was.
+{
+  const db = (a) => 20 * Math.log10(rms(a));
+  const hum = (level) => Float32Array.from({ length: FRAME }, () => (Math.random() * 2 - 1) * Math.sqrt(3) * 10 ** (level / 20));
+  // after is how loud a pause is that follows on these frames.
+  const after = (node, frames) => {
+    for (const f of frames) { post(node, f); pull(node, 7); }
+    pull(node, 100);
+    return db(pull(node, 400));
+  };
+  const far = talker();
+  const speech = () => Array.from({ length: 10 }, () => far.frame());
+  const quiet = (level) => Array.from({ length: 20 }, () => hum(level));
+
+  const node = buffer({ comfort: true });
+  check('the pause is as loud as the room', Math.abs(after(node, [...speech(), ...quiet(-58)]) + 58) < 1.5, 'room -58 dB');
+  check('not louder when somebody is cut off', Math.abs(after(node, Array.from({ length: 30 }, () => far.frame())) + 50) < 1.5, '-50 dB');
+  check('and not silent when the room is', Math.abs(after(node, quiet(-100)) + 65) < 1.5, '-65 dB');
+
+  for (let i = 0; i < 3; i++) post(node, new Float32Array(FRAME));
+  pull(node, 4);
+  check('it is gone when the voice is back', rms(pull(node, 10)) === 0, 'rms 0');
+
+  const loud = buffer({ comfort: true });
+  for (const f of speech()) { post(loud, f); pull(loud, 7); }
+  const out = pull(loud, 400);
+  check('nothing clicks where it comes in', stride(out) <= STRIDE * 1.5, times(stride(out) / STRIDE));
+
+  loud.port.onmessage({ data: { comfort: false } });
+  pull(loud, 10);
+  check('an outside line has none', rms(pull(loud, 10)) === 0, 'rms 0');
 }
 
 // ------------------------------------------------------------------ restart ---

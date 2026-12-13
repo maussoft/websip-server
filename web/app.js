@@ -85,6 +85,9 @@ const model = new Model({
         return;
       }
       audio.codec = model.call.codec || 'opus';
+      // The telephone network may take silence for a call that was lost, and
+      // keypad tones travel in the place of audio.
+      audio.leaveOutSilence(!isOutside(model.call.number));
       audio.restarted(); // the other side may be a page that was reloaded
       if (!audio.up) audio.start().then(paint, () => paint());
     },

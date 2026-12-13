@@ -183,6 +183,60 @@ test('the delay of a call', async () => {
   assert.equal(a.sent.length, 1);
 });
 
+// A microphone: say(db, ms) is a sound that loud for that long. What is sent is
+// in b.sent, as the number of the frame it was.
+async function microphone() {
+  const { CallAudio } = await import('./web/audio.js');
+  const a = Object.assign(new CallAudio(() => {}), { up: true, pauses: true });
+  const b = { a, sent: [], at: 0 };
+  a.encode = (pcm, timestamp) => b.sent.push(timestamp / 20000);
+  b.say = (db, ms) => {
+    b.sent = [];
+    b.at = a.micAt / 20000;
+    for (let i = 0; i < ms / 20; i++) a.captured(new Float32Array(960).fill(10 ** (db / 20)));
+    return b.sent.length;
+  };
+  return b;
+}
+
+test('silence is not sent, and words keep their beginning and end', async () => {
+  const b = await microphone();
+  assert.equal(b.say(-60, 2000), 0);
+  assert.equal(b.say(-30, 200), 10 + 3);
+  assert.deepEqual(b.sent, Array.from({ length: 13 }, (_, i) => b.at - 3 + i)); // in order, none twice
+  const tail = b.say(-60, 2000);
+  assert.ok(tail >= 23 && tail <= 25, String(tail));
+  assert.equal(b.say(-120, 2000), 0); // a microphone that gives nothing at all
+  b.a.pauses = false; // an outside line
+  b.say(-60, 20);
+  assert.equal(b.say(-60, 1000), 50);
+});
+
+test('what counts as silence follows the room', async () => {
+  const b = await microphone();
+  b.say(-48, 10000); // a fan is switched on
+  assert.equal(b.say(-48, 1000), 0);
+  assert.equal(b.say(-30, 200), 13);
+  b.say(-65, 3000); // and off
+  assert.equal(b.say(-50, 200), 13); // now somebody who speaks softly is heard
+  for (let i = 0; i < 100; i++) { // somebody who goes on and on
+    assert.equal(b.say(-30, 400), 20);
+    assert.equal(b.say(-55, 100), 5);
+  }
+});
+
+test('what is said while muted is not sent afterwards', async () => {
+  const b = await microphone();
+  b.a.muted = true;
+  assert.equal(b.say(-30, 400), 0);
+  b.a.muted = false;
+  assert.equal(b.say(-65, 400), 0);
+  b.a.muted = true;
+  b.say(-30, 100);
+  b.a.muted = false;
+  assert.equal(b.say(-30, 20), 1);
+});
+
 test('what to call somebody in a sentence', async () => {
   const b = await bench();
   assert.equal(b.model.short(BOB), 'Unknown');

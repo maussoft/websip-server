@@ -15,6 +15,15 @@
 // the missing audio back, but it can make sure the seam is left at zero and
 // come back from zero, and a couple of milliseconds of ramp is the difference
 // between a pop and a dip nobody notices.
+//
+// The other side sends nothing while nobody speaks there, and complete silence
+// sounds like a call that was lost. So a pause is filled with a soft noise, as
+// loud as the room was in the last quiet moment before it.
+const RECENT = 25;       // frames in which to look for that moment
+const SOFTEST = 0.00056; // -65 dB, when the room gives nothing
+const LOUDEST = 0.0032;  // -50 dB, when they were cut off in the middle of a word
+const DULL = 0.85;       // takes the hiss out of the noise, as a room has little
+
 class PlaybackProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super();
@@ -41,6 +50,12 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     this.last = 0;    // last sample emitted, where a concealed tail starts
     this.fadeIn = 0;  // samples of rise still owed after a silence
 
+    this.comfort = !!opts.comfort;
+    this.recent = [];     // how loud the last frames were
+    this.room = 0.001;    // how loud the noise is, -60 dB until something was heard
+    this.noise = 0;       // its last sample
+    this.noiseGain = 0;   // from 0 to 1, as it comes and goes
+
     this.port.onmessage = (e) => {
       const msg = e.data;
       if (msg === 'reset') {
@@ -52,7 +67,13 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         this.fadeIn = this.ramp;
         return;
       }
+      if (msg.comfort !== undefined) {
+        this.comfort = msg.comfort;
+        return;
+      }
       const frame = msg.pcm;
+      this.recent.push(this.loudness(frame));
+      if (this.recent.length > RECENT) this.recent.shift();
       // The packet before this one never arrived, so this frame does not
       // continue the last one: it starts wherever the far talker had got to.
       if (msg.gap) this.join(this.tail(), frame);
@@ -68,6 +89,14 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         this.fadeIn = this.ramp;
       }
     };
+  }
+
+  // loudness is the root mean square. Sampling every eighth value is plenty to
+  // tell speech from silence.
+  loudness(frame) {
+    let energy = 0;
+    for (let i = 0; i < frame.length; i += 8) energy += frame[i] * frame[i];
+    return Math.sqrt(energy / Math.ceil(frame.length / 8));
   }
 
   // tail is the last audio that will be played before whatever arrives next.
@@ -109,12 +138,9 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     let pick = 0;
     let quietest = Infinity;
     for (let i = 0; i < this.queue.length; i++) {
-      const frame = this.queue[i];
-      let energy = 0;
-      // Sampling every eighth value is plenty to tell speech from silence.
-      for (let j = 0; j < frame.length; j += 8) energy += frame[j] * frame[j];
-      if (energy < quietest) {
-        quietest = energy;
+      const loud = this.loudness(this.queue[i]);
+      if (loud < quietest) {
+        quietest = loud;
         pick = i;
       }
     }
@@ -149,9 +175,27 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     }
   }
 
+  // murmur adds the noise of a pause. It comes in over a tenth of a second, so
+  // that a short stall is not filled, and is gone a hundredth after the voice is
+  // back.
+  murmur(out) {
+    const on = this.comfort && !this.primed;
+    if (!on && this.noiseGain === 0) return;
+    const step = on ? 10 / sampleRate : -100 / sampleRate;
+    // Evenly spread from -1 to 1 has a variance of a third, and the filter
+    // multiplies it by 1 / (1 - DULL * DULL).
+    const scale = this.room * Math.sqrt(3 * (1 - DULL * DULL));
+    for (let i = 0; i < out.length; i++) {
+      this.noiseGain = Math.min(1, Math.max(0, this.noiseGain + step));
+      this.noise = this.noise * DULL + (Math.random() * 2 - 1) * scale;
+      out[i] += this.noise * this.noiseGain;
+    }
+  }
+
   report() {
     this.port.postMessage({
       stat: true,
+      playing: this.primed, // if not, the queue says nothing about the delay
       queued: this.queue.length,
       underruns: this.underruns,
       shed: this.shed,
@@ -162,7 +206,12 @@ class PlaybackProcessor extends AudioWorkletProcessor {
   process(inputs, outputs) {
     const out = outputs[0][0];
     if (!out) return true;
+    this.play(out);
+    this.murmur(out);
+    return true;
+  }
 
+  play(out) {
     this.quanta++;
     if (this.quanta % this.statEvery === 0) this.report();
 
@@ -174,7 +223,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
 
     if (!this.primed) {
       out.fill(0);
-      return true;
+      return;
     }
 
     let written = 0;
@@ -187,8 +236,9 @@ class PlaybackProcessor extends AudioWorkletProcessor {
           this.conceal(out, written);
           this.primed = false;
           this.underruns++;
+          this.room = Math.min(LOUDEST, Math.max(SOFTEST, Math.min(...this.recent)));
           this.report();
-          return true;
+          return;
         }
         this.current = this.queue.shift();
         this.offset = 0;
@@ -202,7 +252,6 @@ class PlaybackProcessor extends AudioWorkletProcessor {
 
     if (this.fadeIn > 0) this.rise(out);
     this.last = out[out.length - 1];
-    return true;
   }
 }
 

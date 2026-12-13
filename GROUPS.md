@@ -183,9 +183,9 @@ to the other side without looking inside, and would pass it to several.
 
 ### Silence
 
-A client in a group call sends only while somebody speaks into it. It already
-measures how loud the microphone is, for the level on the mute button. It starts
-sending at once when that goes up, along with the last few frames from before, so
+A client in a group call sends only while somebody speaks into it, as it does in a
+call between two (`Voice` in `web/audio.js`). It starts sending at once when the
+microphone gets louder, along with the last few frames from before, so
 that the first sound of a word is not cut off. It goes on for about half a second
 after it goes down, or the ends of words are lost. What counts as quiet follows
 the noise in the room, because a fixed level would let a fan through or cut off
@@ -279,9 +279,11 @@ All voices go into the same audio context, which mixes them, so that the echo
 canceller of the browser hears everything that comes out of the speaker. Eight
 people with open speakers is still the hardest case for it.
 
-`playback-processor.js` counts an underrun each time its queue is empty, which
-silence would now cause all the time. It has to be told that a pause is meant. A
-voice also has to be removed when somebody leaves.
+`playback-processor.js` counts an underrun each time its queue is empty, and
+silence causes that all the time. It fills each pause with a soft noise, and with
+a voice for each person that has to become one noise for the whole call. Nothing uses that count now, and it cannot be
+used to tell whether a connection is poor. A voice also has to be removed when
+somebody leaves.
 
 The delay is shown for two people, by sending a question to the other side. In a
 group there is no single other side. The server can answer those questions itself,

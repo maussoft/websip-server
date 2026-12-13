@@ -271,6 +271,16 @@ in a pause, and ramps a couple of milliseconds either side of every seam. The
 page and the server both drop audio rather than queueing it for a connection
 that cannot keep up.
 
+## Silence
+
+Between people here nothing is sent while nobody speaks, which saves about half
+of what a call takes. What counts as silence follows the noise in the room. The
+last frames before a sound are sent along with it, so that words keep their
+beginning, and it takes half a second of quiet to stop. The other side fills the
+pause with a soft noise of its own, about as loud as the room of the speaker, as
+complete silence sounds like a call that was lost. Outside lines are always
+sent everything.
+
 ## Which speaker a handset uses
 
 A call in a browser comes out of the loudspeaker, and on a telephone held
@@ -360,7 +370,7 @@ in `internal/ws`, so both ends of the framing get checked against each other.
 test.
 
 `messenger_test.mjs` checks what the page knows and does with it, the encryption
-of files, and the measuring of the delay. `telephony_test.js` checks the
+of files, the measuring of the delay, and the leaving out of silence. `telephony_test.js` checks the
 browser's G.711 and the filters around it. `playback_test.js` runs the jitter
 buffer: a tone goes in, and nothing the buffer does to it may move the output
 further between two samples than the tone moves by itself.

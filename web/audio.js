@@ -8,6 +8,8 @@ const ASK = 4; // a frame the other side sends straight back, as a REPLY
 const REPLY = 5;
 const ASK_EVERY = 2000;
 const RATE = 48000;
+const HOLD = 500; // milliseconds that are still sent after the last sound
+const BEFORE = 3; // frames sent from before a sound, as many as the jitter buffer waits for
 
 // opusHead is the header some decoders want when packets come without a
 // container around them.
@@ -39,6 +41,29 @@ export function canCall() {
     typeof AudioDecoder !== 'undefined';
 }
 
+// Voice tells speech from a quiet microphone. What counts as quiet follows the
+// noise in the room: a fixed level would let a fan through, or cut off somebody
+// who speaks softly. When in doubt it is speech.
+export class Voice {
+  constructor(frameMs) {
+    this.frameMs = frameMs;
+    this.floor = -60; // how loud the room is by itself, in decibels
+    this.left = 0; // milliseconds still to be sent
+  }
+
+  // speaking takes how loud the next frame is and reports whether to send it.
+  // The floor goes down fast and up slowly, as even somebody who goes on
+  // talking is quiet between words. It stops well below speech, so that a very
+  // noisy room is sent all the time rather than a voice not at all.
+  speaking(db) {
+    if (db > this.floor + 10) this.left = HOLD;
+    else this.left = Math.max(0, this.left - this.frameMs);
+    const step = db < this.floor ? (db - this.floor) * 0.3 : Math.min(db - this.floor, this.frameMs / 500);
+    this.floor = Math.min(-45, Math.max(-65, this.floor + step));
+    return this.left > 0;
+  }
+}
+
 export class CallAudio {
   // send takes a frame for the server, and the number of bytes that may be
   // waiting on the socket before it is better left out.
@@ -60,6 +85,9 @@ export class CallAudio {
     this.loud = 0; // how loud the microphone is, from 0 to 1
     this.loudAt = 0;
     this.codec = 'opus';
+    this.pauses = false; // whether silence may be left out
+    this.voice = null;
+    this.held = []; // the last frames that were not sent, for when a sound follows
     this.narrow = {}; // a G.711 converter for each law and direction
     this.restarted();
   }
@@ -163,9 +191,9 @@ export class CallAudio {
 
     this.playback = new AudioWorkletNode(ctx, 'playback-processor', {
       numberOfInputs: 0, outputChannelCount: [1],
-      processorOptions: { targetFrames: 3, highFrames: 5, maxFrames: 25 },
+      processorOptions: { targetFrames: 3, highFrames: 5, maxFrames: 25, comfort: this.pauses },
     });
-    this.playback.port.onmessage = (e) => { if (e.data.stat) this.buffered = e.data.queued; };
+    this.playback.port.onmessage = (e) => { if (e.data.stat && e.data.playing) this.buffered = e.data.queued; };
     this.playback.connect(ctx.destination);
     this.nodes = [source, capture, silent, this.playback];
   }
@@ -180,6 +208,13 @@ export class CallAudio {
     if (this.ctx) this.ctx.close();
     this.session('auto');
     this.clear();
+  }
+
+  // leaveOutSilence is whether both sides send nothing while nobody speaks. What
+  // is left out here is filled with a soft noise there, and the other way around.
+  leaveOutSilence(on) {
+    this.pauses = on;
+    if (this.playback) this.playback.port.postMessage({ comfort: on });
   }
 
   // session tells the system that this is a telephone call, which is the only
@@ -199,8 +234,26 @@ export class CallAudio {
   captured(pcm) {
     const timestamp = this.micAt;
     this.micAt += this.settings.frameMs * 1000;
-    this.meter(pcm);
-    if (!this.up || this.muted) return;
+    const db = this.meter(pcm);
+    if (!this.voice) this.voice = new Voice(this.settings.frameMs);
+    const speaking = this.voice.speaking(db);
+    if (!this.up || this.muted) {
+      // What was said while muted is not to be heard afterwards.
+      this.held = [];
+      this.voice.left = 0;
+      return;
+    }
+    if (this.pauses && !speaking) {
+      this.held.push({ pcm, timestamp });
+      if (this.held.length > BEFORE) this.held.shift();
+      return;
+    }
+    // The first sound of a word is often too soft to be noticed.
+    for (const frame of this.held.splice(0)) this.encode(frame.pcm, frame.timestamp);
+    this.encode(pcm, timestamp);
+  }
+
+  encode(pcm, timestamp) {
     if (this.codec !== 'opus') {
       this.frame(this.codec, this.law(this.codec, 'out').encode(pcm));
       return;
@@ -215,7 +268,7 @@ export class CallAudio {
 
   // meter goes up at once and comes down slowly, so that there is something to
   // see. Loudness is heard in decibels: -60 is a quiet room, and -10 is as loud
-  // as speech gets.
+  // as speech gets. It returns the decibels.
   meter(pcm) {
     let sum = 0;
     for (const v of pcm) sum += v * v;
@@ -223,6 +276,7 @@ export class CallAudio {
     const loud = Math.min(1, Math.max(0, (db + 60) / 50));
     this.loud = Math.max(loud, this.loud - this.settings.frameMs / 400);
     this.loudAt = performance.now();
+    return db;
   }
 
   // level is how loud what is being sent is, from 0 to 1. A microphone that was
