@@ -1,5 +1,9 @@
 # Audio on datagrams, signalling on a stream
 
+This plan was written for the telephone that used to be at `/`, and the code it
+points at is gone. The idea applies to `internal/core` as well, which has its
+audio on the same kind of frames, but the plan has not been worked out for it.
+
 A plan for moving the one socket onto WebTransport over HTTP/3, with the audio
 travelling as unreliable datagrams and everything else as a reliable stream.
 
@@ -257,7 +261,7 @@ separate stream it cannot delay a single frame.
 
 Worth stating, because it is the brief. No change to the accounts text or its
 parsing, to registration, park or the 180 day hold, to push notifications, to
-the state file or its encryption, to the SIP stack, to RTP, to the codecs, to
+the state file, to the SIP stack, to RTP, to the codecs, to
 the frame layout in `internal/audio`, to the dialer, to `/api/version`,
 `/api/stats` or the push routes. The stats fields keep their names, though
 `lost` and `stalled` begin to report numbers that were structurally zero

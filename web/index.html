@@ -1,778 +1,327 @@
 <!doctype html>
+<html lang="en">
+<head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0a0c0f">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="telephone">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#F3F4F6">
+<title>websip</title>
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icon.svg">
-<title>telephone</title>
-<style>
-  :root {
-    --bg: #0a0c0f;
-    --card: #14181e;
-    --card-2: #1a1f26;
-    --edge: #262d36;
-    --text: #dfe5ec;
-    --dim: #7d8895;
-    --green: #35d07f;
-    --red: #ef4f4f;
-    --amber: #e8b23a;
-    --blue: #6ea8fe;
-  }
-  * { box-sizing: border-box; }
-  html, body { height: 100%; }
-  body {
-    margin: 0;
-    display: grid;
-    place-items: center;
-    padding: 16px;
-    /* A phone is held, tapped and never zoomed into. */
-    -webkit-tap-highlight-color: transparent;
-    touch-action: manipulation;
-    background: radial-gradient(1200px 600px at 50% -10%, #16202b 0%, var(--bg) 60%);
-    color: var(--text);
-    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    -webkit-font-smoothing: antialiased;
-  }
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body data-screen="wait">
 
-  .phone {
-    width: 100%;
-    max-width: 390px;
-    display: flex;
-    flex-direction: column;
-    /* No taller than the dialer needs to be. What a desktop window has over is
-       left to the window rather than reserved as a gap above the meters, and a
-       window too short for the keys grows the page instead, as before. */
-    height: auto;
-    background: linear-gradient(180deg, var(--card-2), var(--card));
-    border: 1px solid var(--edge);
-    border-radius: 22px;
-    box-shadow: 0 24px 60px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.04);
-    padding: 20px;
-    position: relative;
-    z-index: 1;
-  }
+<svg hidden>
+  <symbol id="i-logo" viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+  <symbol id="i-cross" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M16 6l-4-4-4 4M12 2v13"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5M12 16v.1"/></symbol>
+  <symbol id="i-call" viewBox="0 0 24 24"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2z"/></symbol>
+  <symbol id="i-bin" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4"/></symbol>
+  <symbol id="i-mic-off" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M3 3l18 18"/></symbol>
+  <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+  <symbol id="i-clip" viewBox="0 0 24 24"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+  <symbol id="i-block" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 4v12M6 11l6 6 6-6M5 21h14"/></symbol>
+  <symbol id="i-keys" viewBox="0 0 24 24"><path d="M5 5h.01M12 5h.01M19 5h.01M5 12h.01M12 12h.01M19 12h.01M5 19h.01M12 19h.01M19 19h.01" stroke-width="3.5"/></symbol>
+  <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M17 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6.3"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+</svg>
 
-  .head { display: flex; align-items: center; gap: 8px; flex: none; }
-  .brand {
-    flex: 1;
-    font-size: 10px;
-    letter-spacing: .16em;
-    text-transform: uppercase;
-    color: var(--dim);
-  }
+<section class="sheet" data-for="wait">
+  <div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span>websip</div>
+  <p class="lead" id="wait-text" role="status"></p>
+</section>
 
-  /* The badge that says where the accounts stand, and the way back to them. */
-  .chip {
-    flex: none;
-    font-family: inherit;
-    background: none;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 9px;
-    letter-spacing: .1em;
-    text-transform: uppercase;
-    color: var(--dim);
-    border: 1px solid var(--edge);
-    border-radius: 999px;
-    padding: 2px 8px;
-    white-space: nowrap;
-    max-width: 170px;
-    overflow: hidden;
-  }
-  .chip:hover { background: #1b212a; }
-  .chip b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
-  .chip-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); flex: none; }
-  .chip.on   { color: var(--green); border-color: #26603f; }
-  .chip.on   .chip-dot { background: var(--green); box-shadow: 0 0 6px var(--green); }
-  .chip.work { color: var(--amber); border-color: #5c4a1c; }
-  .chip.work .chip-dot { background: var(--amber); animation: pulse 1.1s ease-in-out infinite; }
-  .chip.bad  { color: var(--red); border-color: #6b2b2b; }
-  .chip.bad  .chip-dot { background: var(--red); }
-
-  /* What the registrar said when it refused an account, and the warning that
-     this telephone will stop ringing once it is closed. A wrong password is
-     the commonest thing to get wrong here, and a tooltip on a small chip is
-     not somewhere anybody looks. */
-  .notice {
-    display: block;
-    width: 100%;
-    margin-top: 8px;
-    padding: 9px 12px;
-    background: #1d1113;
-    border: 1px solid #6b2b2b;
-    border-radius: 10px;
-    color: #f3b7b7;
-    font: inherit;
-    font-size: 12px;
-    text-align: left;
-    cursor: pointer;
-  }
-  .notice:hover { background: #251517; }
-  .notice.mild {
-    background: #1d1a11;
-    border-color: #6b5a2b;
-    color: #ecd9a4;
-  }
-  .notice.mild:hover { background: #252112; }
-  .notice.mild b { color: var(--amber); }
-  .notice b { display: block; color: var(--red); font-weight: 600; }
-  .notice span { color: var(--dim); }
-
-  /* Whatever the rest of the dialer leaves over, so on a handheld, where the
-     card is the whole screen, the keys sit at the foot of the phone rather
-     than bunching at the top of it. A desktop card is the size of its
-     contents, so there is nothing to share out and this collapses. */
-  .spacer { flex: 1 1 0; min-height: 0; }
-
-  /* The log, on the background rather than in a window of its own. It sits
-     behind the phone and takes the whole viewport, which on a desktop is where
-     all the free room is. */
-  .debug {
-    position: fixed;
-    inset: 0;
-    z-index: 0;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    padding: 10px 14px;
-    font: 10.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: #566270;
-    white-space: pre-wrap;
-    word-break: break-word;
-    scrollbar-width: thin;
-    scrollbar-color: #2c353f transparent;
-  }
-  .debug::-webkit-scrollbar { width: 8px; }
-  .debug::-webkit-scrollbar-thumb { background: #2c353f; border-radius: 4px; }
-  .t { color: #3c4652; }
-  .err { color: #b3595c; }
-  .ok { color: #4d8560; }
-  /* A SIP message is many lines and wants to read as one block. */
-  .msg { display: block; margin: 3px 0 5px; color: #6d7d8f; }
-  .msg.tx { color: #5b7fa6; }
-  .msg.rx { color: #5e8a68; }
-
-  .meters { margin-top: 12px; display: grid; gap: 6px; flex: none; }
-  .meter { display: flex; align-items: center; gap: 8px; }
-  .meter span {
-    width: 34px;
-    font-size: 10px;
-    letter-spacing: .1em;
-    text-transform: uppercase;
-    color: var(--dim);
-  }
-  .bar {
-    flex: 1;
-    height: 5px;
-    background: #0e1217;
-    border-radius: 3px;
-    overflow: hidden;
-    border: 1px solid #1f262e;
-  }
-  .bar i {
-    display: block;
-    height: 100%;
-    width: 0%;
-    background: linear-gradient(90deg, var(--green), #a6e34d 70%, var(--amber));
-    transition: width .07s linear;
-  }
-
-  .figures {
-    flex: none;
-    margin-top: 12px;
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
-  }
-  .fig {
-    background: #0e1217;
-    border: 1px solid var(--edge);
-    border-radius: 10px;
-    padding: 8px 4px;
-    text-align: center;
-  }
-  .fig span {
-    display: block;
-    font-size: 9px;
-    letter-spacing: .1em;
-    text-transform: uppercase;
-    color: var(--dim);
-  }
-  .fig b {
-    display: block;
-    margin-top: 3px;
-    font: 600 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-variant-numeric: tabular-nums;
-    color: var(--dim);
-  }
-  .fig b.good { color: var(--green); }
-  .fig b.fair { color: var(--amber); }
-  .fig b.poor { color: var(--red); }
-
-  /* Which line the call goes out on. With one account it is a label; with
-     several it is the choice a person makes before dialling. */
-  .line-pick {
-    margin-top: 12px;
-    width: 100%;
-    background: #0b0e12;
-    border: 1px solid var(--edge);
-    border-radius: 10px;
-    color: var(--text);
-    padding: 7px 10px;
-    font: 12px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  }
-  .line-pick:focus { outline: none; border-color: #3a5a7d; }
-  .line-pick:disabled { opacity: .5; }
-  /* The picker only appears when there is something to pick, so the number
-     takes its spacing from whichever of the two is above it. */
-  .line-pick:not([hidden]) + .dialer { margin-top: 8px; }
-
-  /* Stretch, not centre: the key takes its height from the field it stands
-     beside, which is what keeps the two the same size. */
-  .dialer {
-    margin-top: 12px;
-    display: flex;
-    align-items: stretch;
-    gap: 8px;
-  }
-  .number {
-    flex: 1;
-    min-width: 0;
-    background: #0b0e12;
-    border: 1px solid var(--edge);
-    border-radius: 10px;
-    padding: 7px 11px;
-    color: var(--text);
-    font: 20px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    letter-spacing: .06em;
-  }
-  .number::placeholder { color: var(--dim); opacity: 1; }
-  .number:focus { outline: none; border-color: #3a5a7d; background: #0d1319; }
-  .number:disabled { opacity: 1; color: var(--text); -webkit-text-fill-color: var(--text); }
-  .dial-key {
-    flex: none;
-    width: 42px;
-    display: grid;
-    place-items: center;
-    padding: 0;
-    border: 1px solid var(--edge);
-    border-radius: 10px;
-    background: #212932;
-    color: var(--dim);
-    cursor: pointer;
-  }
-  .dial-key:hover:not(:disabled) { background: #2a333e; color: var(--text); }
-  .dial-key:active:not(:disabled) { transform: scale(.96); }
-  .dial-key:disabled { opacity: .35; cursor: not-allowed; }
-  .dial-key svg { width: 18px; height: 18px; fill: currentColor; }
-
-  /* The keypad stands on the phone, under the number it is typing into,
-     rather than opening on top of anything. */
-  .dialpad { flex: none; margin-top: 12px; }
-  .pad {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
-  }
-  .pad button {
-    border: 1px solid var(--edge);
-    background: #1b212a;
-    color: var(--text);
-    border-radius: 10px;
-    padding: 11px 0;
-    font: 19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    cursor: pointer;
-    line-height: 1.1;
-  }
-  .pad button:disabled { opacity: .35; cursor: not-allowed; }
-  .pad button:hover:not(:disabled) { background: #262f3a; }
-  .pad button:active:not(:disabled) { transform: scale(.95); }
-  .pad button i {
-    display: block;
-    font-style: normal;
-    font-size: 8px;
-    letter-spacing: .1em;
-    color: var(--dim);
-    min-height: 10px;
-  }
-
-  .keys {
-    flex: none;
-    margin-top: 16px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 18px;
-  }
-  .key {
-    width: 52px; height: 52px;
-    border-radius: 50%;
-    border: 1px solid var(--edge);
-    background: #212932;
-    color: var(--text);
-    display: grid;
-    place-items: center;
-    cursor: pointer;
-    transition: background .15s, transform .1s, box-shadow .15s, opacity .15s;
-  }
-  .key:hover:not(:disabled) { background: #2a333e; }
-  .key:active:not(:disabled) { transform: scale(.94); }
-  .key:disabled { opacity: .35; cursor: not-allowed; }
-  .key svg { width: 22px; height: 22px; fill: currentColor; }
-  .key.big { width: 68px; height: 68px; }
-  .key.big svg { width: 28px; height: 28px; }
-  .key.answer { background: var(--green); border-color: #2bb56d; color: #06210f; }
-  .key.answer:hover:not(:disabled) { background: #46e08f; }
-  .key.hangup { background: var(--red); border-color: #d43e3e; color: #2a0707; }
-  .key.hangup:hover:not(:disabled) { background: #ff6060; }
-  .key.hangup svg { transform: rotate(135deg); }
-  .key.on { background: var(--red); border-color: #d43e3e; color: #2a0707; }
-  #mic-slash { display: none; }
-  .key.on #mic-slash { display: block; }
-  .key.ring { animation: ring 1.2s ease-in-out infinite; }
-  @keyframes ring {
-    0%,100% { box-shadow: 0 0 0 0 rgba(53,208,127,.55); }
-    50%     { box-shadow: 0 0 0 12px rgba(53,208,127,0); }
-  }
-
-  .status {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 14px;
-    padding: 9px 12px;
-    background: #0e1217;
-    border: 1px solid var(--edge);
-    border-radius: 10px;
-    font-size: 13px;
-  }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); flex: none; }
-  .status.idle    .dot { background: var(--dim); }
-  .status.ringing .dot { background: var(--amber); animation: pulse 1.1s ease-in-out infinite; }
-  .status.live    .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .status.ended   .dot { background: var(--red); }
-  .status.error   .dot { background: var(--red); }
-  #status-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #timer {
-    font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: var(--dim);
-    font-variant-numeric: tabular-nums;
-  }
-  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
-
-  .devices {
-    position: absolute;
-    left: 20px; right: 20px;
-    bottom: 148px;
-    background: #1b212a;
-    border: 1px solid var(--edge);
-    border-radius: 12px;
-    padding: 6px;
-    box-shadow: 0 16px 40px rgba(0,0,0,.6);
-    max-height: 190px;
-    overflow-y: auto;
-  }
-  .devices h4 {
-    margin: 4px 8px 6px;
-    font-size: 10px;
-    letter-spacing: .12em;
-    text-transform: uppercase;
-    color: var(--dim);
-    font-weight: 600;
-  }
-  .devices button {
-    display: block;
-    width: 100%;
-    text-align: left;
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    padding: 8px 10px;
-    border-radius: 8px;
-    font-size: 12px;
-    cursor: pointer;
-  }
-  .devices button:hover { background: #262f3a; }
-  .devices button[aria-checked="true"]::before { content: "\2713\00a0"; color: var(--green); }
-  .devices button[aria-checked="false"]::before { content: "\00a0\00a0\00a0"; }
-  .devices p { margin: 4px 10px 8px; font-size: 11px; color: var(--dim); }
-
-  /* ---------------------------------------------------------- the screens */
-
-  .screen {
-    position: fixed;
-    inset: 0;
-    z-index: 20;
-    display: grid;
-    place-items: center;
-    padding: 16px;
-    background: rgba(4, 6, 9, .82);
-    backdrop-filter: blur(3px);
-  }
-  .card {
-    position: relative;
-    width: 100%;
-    max-width: 360px;
-    max-height: calc(100dvh - 32px);
-    display: flex;
-    flex-direction: column;
-    background: linear-gradient(180deg, #171d25, #11151b);
-    border: 1px solid var(--edge);
-    border-radius: 16px;
-    box-shadow: 0 24px 60px rgba(0,0,0,.65);
-    padding: 20px 18px 16px;
-  }
-  .card.wide { max-width: 520px; }
-  .card h3 {
-    margin: 0 0 4px;
-    font-size: 16px;
-    color: var(--text);
-  }
-  .card p.lead { margin: 0 0 12px; font-size: 12px; line-height: 1.5; color: var(--dim); }
-  .card-x {
-    position: absolute;
-    top: 8px;
-    right: 10px;
-    border: 1px solid var(--edge);
-    background: #1b212a;
-    color: var(--dim);
-    border-radius: 8px;
-    width: 26px; height: 26px;
-    font-size: 15px;
-    line-height: 1;
-    cursor: pointer;
-    padding: 0;
-  }
-  .card-x:hover { background: #262f3a; color: var(--text); }
-  .card-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
-
-  /* One row per configured account: a light, a name, and the reason when the
-     light is red. Tapping one opens the line it came from. */
-  .lines { display: grid; gap: 6px; margin-bottom: 12px; }
-  .line {
-    display: flex;
-    align-items: flex-start;
-    gap: 9px;
-    width: 100%;
-    text-align: left;
-    padding: 9px 10px;
-    background: #0e1217;
-    border: 1px solid var(--edge);
-    border-radius: 10px;
-    color: var(--text);
-    font: inherit;
-    font-size: 12px;
-    cursor: pointer;
-  }
-  .line:hover { background: #141a21; border-color: #33404d; }
-  .line i {
-    flex: none;
-    margin-top: 4px;
-    width: 9px; height: 9px;
-    border-radius: 50%;
-    background: var(--dim);
-  }
-  .line.on   i { background: var(--green); box-shadow: 0 0 7px var(--green); }
-  .line.work i { background: var(--amber); animation: pulse 1.1s ease-in-out infinite; }
-  .line.bad  i { background: var(--red); }
-  .line div { flex: 1; min-width: 0; }
-  /* The switch. Off means this phone is not on the account at all: it does not
-     ring here, and any other phone that has it on carries on unaffected. */
-  .line .sw {
-    flex: none;
-    align-self: center;
-    width: 34px;
-    height: 20px;
-    border-radius: 999px;
-    border: 1px solid var(--edge);
-    background: #0b0e12;
-    padding: 0;
-    cursor: pointer;
-    position: relative;
-    transition: background .15s, border-color .15s;
-  }
-  .line .sw::after {
-    content: "";
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    background: var(--dim);
-    transition: transform .15s, background .15s;
-  }
-  .line .sw[aria-checked="true"] { background: #14311f; border-color: #26603f; }
-  .line .sw[aria-checked="true"]::after { transform: translateX(14px); background: var(--green); }
-  .line .sw:hover { border-color: #3a4653; }
-  .line.off { opacity: .62; }
-  .line.off b { font-weight: 500; }
-  /* How many phones are on this one registration, which is worth seeing when
-     you did not expect to be sharing. */
-  .line .shared {
-    display: inline-block;
-    margin-left: 6px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    border: 1px solid var(--edge);
-    font-size: 9px;
-    letter-spacing: .06em;
-    text-transform: uppercase;
-    color: var(--dim);
-    vertical-align: 1px;
-  }
-  .line b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .line small { display: block; color: var(--dim); font-size: 11px; word-break: break-word; }
-  .line em { font-style: normal; color: var(--amber); }
-  .line.bad em { color: #f3b7b7; }
-
-  .empty {
-    display: block;
-    width: 100%;
-    padding: 14px 12px;
-    border: 1px dashed var(--edge);
-    border-radius: 10px;
-    background: transparent;
-    color: var(--dim);
-    font: inherit;
-    font-size: 12px;
-    text-align: center;
-    margin-bottom: 12px;
-    cursor: pointer;
-  }
-  .empty:hover { background: #141a21; color: var(--text); border-color: #33404d; }
-
-
-  .btn {
-    flex: 1;
-    padding: 10px;
-    border: 1px solid var(--edge);
-    border-radius: 9px;
-    background: #212932;
-    color: var(--text);
-    font: inherit;
-    font-size: 13px;
-    cursor: pointer;
-  }
-  .btn:disabled { opacity: .35; cursor: not-allowed; }
-  .btn:hover:not(:disabled) { background: #2a333e; }
-  .btn.go { background: var(--green); border-color: #2bb56d; color: #06210f; font-weight: 600; }
-  .btn.go:hover:not(:disabled) { background: #46e08f; }
-  .row { display: flex; gap: 8px; margin-top: 10px; flex: none; }
-
-  .fine { margin: 10px 0 0; font-size: 11px; line-height: 1.5; color: var(--dim); }
-  .fine code { color: #9fb2c6; word-break: break-all; }
-
-  #config {
-    width: 100%;
-    min-height: 108px;
-    resize: vertical;
-    background: #0b0e12;
-    border: 1px solid var(--edge);
-    border-radius: 10px;
-    color: var(--text);
-    padding: 9px 10px;
-    font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    white-space: pre;
-    overflow-wrap: normal;
-    overflow-x: auto;
-  }
-  #config:focus { outline: none; border-color: #3a5a7d; }
-
-  button { touch-action: manipulation; user-select: none; -webkit-user-select: none; }
-  [hidden] { display: none !important; }
-
-  /* A laptop screen has less to give than a phone does, and what it cannot
-     give comes out of the spacing rather than out of the keys. */
-  @media (max-height: 700px) {
-    .meters, .figures, .dialpad { margin-top: 8px; }
-    .keys, .status { margin-top: 10px; }
-    .pad button { padding: 8px 0; }
-  }
-
-  /* On a handheld, and in an installed app, the dialer is the whole screen
-     rather than a card floating on one. */
-  @media (max-width: 520px), (display-mode: standalone) {
-    html, body { height: 100%; overflow: hidden; }
-    body { padding: 0; display: block; }
-    .phone {
-      max-width: none;
-      /* A definite height, not a minimum: the children can only share out
-         space the container actually has. */
-      height: 100vh;
-      height: 100dvh;
-      min-height: 0;
-      max-height: none;
-      overflow: hidden;
-      border: 0;
-      border-radius: 0;
-      box-shadow: none;
-      padding: calc(14px + env(safe-area-inset-top))
-               calc(16px + env(safe-area-inset-right))
-               calc(16px + env(safe-area-inset-bottom))
-               calc(16px + env(safe-area-inset-left));
-    }
-    .number { font-size: 24px; }
-    .keys { gap: 30px; margin-top: 20px; }
-    .key { width: 60px; height: 60px; }
-    .key svg { width: 25px; height: 25px; }
-    .key.big { width: 78px; height: 78px; }
-    .key.big svg { width: 32px; height: 32px; }
-    .devices { left: 16px; right: 16px; bottom: calc(160px + env(safe-area-inset-bottom)); }
-    .screen { padding: 0; }
-    .card, .card.wide {
-      max-width: none;
-      height: 100dvh;
-      max-height: none;
-      border: 0;
-      border-radius: 0;
-      padding: calc(16px + env(safe-area-inset-top))
-               calc(16px + env(safe-area-inset-right))
-               calc(16px + env(safe-area-inset-bottom))
-               calc(16px + env(safe-area-inset-left));
-    }
-  }
-</style>
-
-<!-- With ?debug=1 the log goes here: on the document background, behind the
-     phone, where there is room for it. Without the flag there is no log on the
-     page at all, and the accounts still say what state they are in and why. -->
-<div class="debug" id="debug" hidden></div>
-
-<main class="phone" id="phone">
-  <div class="head">
-    <div class="brand">websip</div>
-    <button class="chip" id="lines-chip" title="the accounts on this telephone"
-            aria-label="the accounts on this telephone">
-      <span class="chip-dot"></span><b id="lines-chip-text">accounts</b>
-    </button>
+<form class="sheet" data-for="email" id="email-form" novalidate>
+  <div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span>websip</div>
+  <h1>Get your number</h1>
+  <p class="lead">Confirm your email address and you get a 6&#8209;digit number. Anyone who has it can call you and send you messages.</p>
+  <div class="field">
+    <label for="email">Email address</label>
+    <input id="email" type="email" autocomplete="email" placeholder="you@example.com" maxlength="254">
+    <small>Used to confirm it is you and to get your number back. Other people never see it.</small>
   </div>
+  <p class="problem" id="email-problem" role="alert" hidden></p>
+  <footer>
+    <p class="note"><svg><use href="#i-lock"/></svg>Messages and calls are not kept. Close a chat and they are removed from your device.</p>
+    <button class="big primary" id="email-send" disabled>Send code</button>
+    <p class="small">Already have a number? Use the same email address.</p>
+  </footer>
+</form>
 
-  <button class="notice mild" id="push-warn" hidden
-          title="tap to send a test notification">
-    <b>This phone will stop ringing when you close it</b>
-    <span id="push-warn-text"></span>
-  </button>
-
-  <button class="notice" id="line-error" hidden>
-    <b id="line-error-text"></b>
-    <span>tap here to look at the account</span>
-  </button>
-
-  <div class="spacer"></div>
-
-  <div class="meters">
-    <div class="meter"><span>you</span><div class="bar"><i id="tx-level"></i></div></div>
-    <div class="meter"><span>them</span><div class="bar"><i id="rx-level"></i></div></div>
+<form class="sheet" data-for="code" id="code-form" novalidate>
+  <button type="button" class="icon plain" id="code-back" aria-label="Back"><svg><use href="#i-back"/></svg></button>
+  <h1>Check your email</h1>
+  <p class="lead">We sent a code of 6 letters to <strong id="code-email"></strong>. It works for 15 minutes.</p>
+  <div class="cells-box">
+    <div class="cells" id="code-cells" aria-hidden="true"></div>
+    <input id="code" aria-label="Code from the email, 6 letters" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false">
   </div>
-
-  <div class="figures">
-    <div class="fig"><span>latency</span><b id="fig-latency">&mdash;</b></div>
-    <div class="fig"><span>buffer</span><b id="fig-buffer">&mdash;</b></div>
-    <div class="fig"><span>discarded</span><b id="fig-lost">&mdash;</b></div>
+  <p class="problem" id="code-problem" role="alert" hidden></p>
+  <div class="links">
+    <button type="button" class="link" id="code-again">Send a new code</button>
+    <button type="button" class="link" id="code-change">Change address</button>
   </div>
+  <footer><button class="big primary" id="code-confirm" disabled>Confirm</button></footer>
+</form>
 
-  <select class="line-pick" id="account-pick" aria-label="which line to call from"></select>
-
-  <div class="dialer">
-    <input class="number" id="number" inputmode="tel" maxlength="32"
-           autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
-           placeholder="number" aria-label="number to call">
-    <button class="dial-key" id="back" title="delete a digit" aria-label="delete a digit">
-      <svg viewBox="0 0 24 24" fill-rule="evenodd">
-        <path d="M8.7 4 2 12l6.7 8H20a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2H8.7zm7.6 4.3 1.4 1.4L15.4 12l2.3 2.3-1.4 1.4L14 13.4l-2.3 2.3-1.4-1.4L12.6 12l-2.3-2.3 1.4-1.4L14 10.6l2.3-2.3z"/>
-      </svg>
-    </button>
+<form class="sheet" data-for="number" id="number-form">
+  <div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span>websip</div>
+  <p class="over">Your number</p>
+  <h1 class="number" id="number"></h1>
+  <p class="lead">This is how people find you. Share it with anyone you want to talk to.</p>
+  <div class="pair">
+    <button type="button" data-copy><svg><use href="#i-copy"/></svg><span>Copy</span></button>
+    <button type="button" data-share><svg><use href="#i-share"/></svg>Share</button>
   </div>
-
-  <div class="dialpad">
-    <div class="pad" id="pad"></div>
+  <div class="field">
+    <label for="first-name">Display name</label>
+    <input id="first-name" placeholder="Your name" maxlength="64" autocomplete="name">
+    <small>Shown to other people next to your number.</small>
   </div>
+  <p class="problem" id="number-problem" role="alert" hidden></p>
+  <footer>
+    <p class="note"><svg><use href="#i-lock"/></svg>Anyone who has your number can call or message you. You can block a number at any time.</p>
+    <button class="big primary">Continue</button>
+  </footer>
+</form>
 
-  <div class="devices" id="devices" hidden>
-    <h4>audio output</h4>
-    <div id="device-list"></div>
-  </div>
+<section class="sheet" data-for="elsewhere">
+  <div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span>websip</div>
+  <p class="over">Welcome back</p>
+  <h1 class="number" id="elsewhere-number"></h1>
+  <p class="lead" id="elsewhere-text"></p>
+  <div class="card"><strong>If you use it here</strong><br>The other device is logged out and a running call ends. Your contacts and open chats stay on that device.</div>
+  <p class="problem" id="elsewhere-problem" role="alert" hidden></p>
+  <footer>
+    <button class="big primary" id="elsewhere-move">Use it on this device</button>
+    <button class="big" id="elsewhere-other">Use another email address</button>
+  </footer>
+</section>
 
-  <div class="keys">
-    <button class="key" id="mute" disabled title="mute (m)" aria-label="mute">
-      <svg viewBox="0 0 24 24" id="mic-icon">
-        <path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3z"/>
-        <path d="M17 11a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/>
-        <path id="mic-slash" d="M3.5 2.1 21.9 20.5l-1.4 1.4L2.1 3.5z"/>
-      </svg>
-    </button>
+<section class="sheet" data-for="window">
+  <div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span>websip</div>
+  <h1>Open in another window</h1>
+  <p class="lead">websip works in one window at a time, and it is now in use in another one of this browser.</p>
+  <footer><button class="big primary" id="window-here">Use it here</button></footer>
+</section>
 
-    <button class="key big answer" id="call" title="call" aria-label="call">
-      <svg viewBox="0 0 24 24">
-        <path d="M6.6 10.8c1.4 2.8 3.8 5.1 6.6 6.6l2.2-2.2c.3-.3.7-.4 1-.2 1.1.4 2.4.6 3.6.6.6 0 1 .4 1 1V20c0 .6-.4 1-1 1C10.6 21 3 13.4 3 4c0-.6.4-1 1-1h3.5c.6 0 1 .4 1 1 0 1.2.2 2.5.6 3.6.1.4 0 .7-.2 1l-2.3 2.2z"/>
-      </svg>
-    </button>
+<main data-for="main" data-view="contacts" id="main">
+  <aside class="contacts">
+    <header class="me wide-only">
+      <span class="logo"><svg><use href="#i-logo"/></svg></span>
+      <div class="who"><b id="me-name"></b><span><i class="dot" id="me-dot"></i><span class="mono" id="me-number"></span> · <span id="me-state" role="status"></span></span></div>
+      <button class="icon plain" id="open-settings" aria-label="Settings" title="Settings"><svg><use href="#i-more"/></svg></button>
+    </header>
+    <header class="heading phone-only">
+      <h1 class="title">Contacts</h1>
+      <div class="menu-box">
+        <button class="chip" id="my-number" aria-haspopup="menu" aria-expanded="false"><i class="dot" id="my-dot"></i><span class="mono" id="my-text" role="status"></span><svg><use href="#i-down"/></svg></button>
+        <div class="menu" id="my-menu" role="menu" aria-label="Your number" hidden>
+          <button role="menuitem" data-copy><svg><use href="#i-copy"/></svg>Copy your number</button>
+          <button role="menuitem" data-share><svg><use href="#i-share"/></svg>Share your number</button>
+        </div>
+      </div>
+    </header>
+    <div class="find">
+      <label class="search"><svg><use href="#i-search"/></svg><input id="search" placeholder="Search name or number" aria-label="Search contacts"></label>
+      <button class="icon wide-only" id="add-toggle" aria-label="Add contact by number" title="Add by number" aria-expanded="false"><svg><use href="#i-plus"/></svg></button>
+    </div>
+    <form class="quick-add wide-only" id="quick-add" hidden>
+      <input id="quick-number" aria-label="6-digit number" placeholder="6-digit number" inputmode="tel" maxlength="7" autocomplete="off">
+      <button>Add</button>
+      <button type="button" id="quick-out" title="Call this number over your outside line" hidden>Outside line</button>
+    </form>
+    <div class="banner" id="push-banner" hidden><span id="push-text"></span><button class="link" id="push-on">Turn on</button></div>
+    <nav id="people" aria-label="Contacts"></nav>
+    <button class="float phone-only" id="add-open"><svg><use href="#i-plus"/></svg>Add by number</button>
+  </aside>
 
-    <button class="key" id="speaker" disabled title="audio output" aria-label="audio output">
-      <svg viewBox="0 0 24 24">
-        <path d="M3 9v6h4l5 5V4L7 9H3z"/>
-        <path d="M16.5 12c0-1.8-1-3.3-2.5-4v8c1.5-.7 2.5-2.2 2.5-4z"/>
-        <path d="M14 3.2v2.1a6.8 6.8 0 0 1 0 13.4v2.1a8.9 8.9 0 0 0 0-17.6z"/>
-      </svg>
-    </button>
-  </div>
+  <section class="chat" id="chat" aria-label="Chat" hidden>
+    <header>
+      <button class="icon plain phone-only" id="chat-back" aria-label="Back to contacts"><svg><use href="#i-back"/></svg></button>
+      <button class="who" id="chat-who" title="Contact details"><h2 id="chat-name"></h2><span id="chat-state"></span></button>
+      <button class="call-button" id="chat-call" aria-label="Call"><svg><use href="#i-call"/></svg><span class="wide-only">Call</span></button>
+      <div class="menu-box" id="chat-menu-box">
+        <button class="icon round" id="chat-more" aria-label="More" title="More" aria-haspopup="menu" aria-expanded="false"><svg><use href="#i-more"/></svg></button>
+        <div class="menu" id="chat-menu" role="menu" aria-label="This chat" hidden>
+          <button role="menuitem" id="chat-close"><svg><use href="#i-bin"/></svg>Close chat</button>
+          <button role="menuitem" class="red" id="chat-block"><svg><use href="#i-block"/></svg><span id="chat-block-text"></span></button>
+        </div>
+      </div>
+    </header>
+    <div class="call-bar" id="call-bar" hidden>
+      <div class="what"><b><svg><use href="#i-call"/></svg><span id="call-title"></span><span class="mono" id="call-time"></span></b><span id="call-text"></span></div>
+      <button class="icon" id="call-keys" aria-label="Keypad" title="Keypad"><svg><use href="#i-keys"/></svg></button>
+      <button class="icon" id="call-mute" aria-label="Mute" title="Mute"><svg><use href="#i-mic"/></svg></button>
+      <button class="icon" id="call-speaker" aria-label="Speaker" title="Speaker"><svg><use href="#i-speaker"/></svg></button>
+      <button class="pill good" id="call-sound">Turn on sound</button>
+      <button class="pill bad" id="call-decline">Decline</button>
+      <button class="pill good" id="call-answer">Answer</button>
+      <button class="icon end" id="call-end" aria-label="End call" title="End call"><svg><use href="#i-call"/></svg></button>
+    </div>
+    <div class="banner" id="stranger" hidden><span>Not in your contacts.</span><button class="link" id="stranger-add">Add</button><button class="link red" id="stranger-block">Block</button></div>
+    <div class="log" id="log" role="log" tabindex="0"></div>
+    <form class="compose" id="compose">
+      <button type="button" class="icon" id="attach" aria-label="Send a file" title="Send a file"><svg><use href="#i-clip"/></svg></button>
+      <input type="file" id="attached" multiple hidden>
+      <textarea id="text" rows="1" placeholder="Message" aria-label="Message"></textarea>
+      <button class="send" aria-label="Send"><svg class="phone-only"><use href="#i-send"/></svg><span class="wide-only">Send</span></button>
+    </form>
+  </section>
 
-  <div class="status idle" id="status">
-    <span class="dot"></span>
-    <span id="status-text">starting</span>
-    <span id="timer"></span>
-  </div>
+  <aside class="side" id="side" aria-label="Files and calls in this chat" hidden>
+    <h2 class="over" id="side-title"></h2>
+    <div id="side-files"></div>
+    <h2 class="over">Calls</h2>
+    <div id="side-calls"></div>
+  </aside>
+
+  <section class="nobody" id="nobody"><p>Choose somebody to talk to, or add them by their number.</p></section>
+
+  <section class="settings" id="settings" aria-label="Settings" hidden>
+    <header class="wide-only"><h1>Settings</h1><button class="icon plain" id="settings-close" aria-label="Close settings"><svg><use href="#i-cross"/></svg></button></header>
+    <div class="pages">
+
+    <div class="page" id="account">
+      <h1 class="title phone-only">Settings</h1>
+      <h2 class="wide-only">Account</h2>
+      <div class="card" id="set-account">
+        <div class="row"><div class="grow"><div class="over">Your number</div><div class="number" id="set-number"></div></div>
+          <button class="copy" data-copy aria-label="Copy your number"><svg><use href="#i-copy"/></svg><span class="wide-only">Copy</span></button></div>
+        <form class="field" id="name-form">
+          <label for="set-name">Display name</label>
+          <div class="row"><input id="set-name" maxlength="64" autocomplete="name"><button id="name-save" hidden>Save</button></div>
+          <small class="wide-only">Shown to other people next to your number.</small>
+        </form>
+      </div>
+      <div class="phone-only line-link" id="line-link">
+        <h2 class="over">Outside line</h2>
+        <button class="card row" id="open-line"><span class="disc" id="line-disc"><svg><use href="#i-call"/></svg></span><span class="grow"><b id="line-title"></b><small id="line-sub"></small></span><svg class="next"><use href="#i-next"/></svg></button>
+      </div>
+      <h2 class="over phone-only">Account</h2>
+      <div class="card list">
+        <button class="row" id="open-email"><span class="grow">Email</span><span class="dim" id="set-email"></span><svg class="next"><use href="#i-next"/></svg></button>
+        <div class="row"><span class="grow">Notifications<small id="set-push-text"></small></span><button class="link" id="set-push"></button></div>
+        <button class="row" id="open-blocked"><span class="grow">Blocked numbers</span><span class="dim" id="blocked-count"></span><svg class="next"><use href="#i-next"/></svg></button>
+        <div id="blocked-here" hidden></div>
+      </div>
+      <div class="card list"><button class="row red" id="set-delete"><span class="grow">Delete account</span><svg class="next"><use href="#i-next"/></svg></button></div>
+      <p class="small">Messages and calls are not kept: closing a chat, or this window, removes them from your device. Calls and messages are encrypted between you and the server, and not from one person to the other. You cannot call emergency numbers with websip.</p>
+    </div>
+
+    <div class="page phone-only" id="blocked-page">
+      <button class="icon plain back" id="blocked-back" aria-label="Back to settings"><svg><use href="#i-back"/></svg></button>
+      <h1 class="title">Blocked numbers</h1>
+      <div class="blocked" id="blocked">
+        <p>They cannot call you or send you messages and files. They are not told: to them you look offline.</p>
+        <div class="names" id="blocked-list"></div>
+        <form class="field" id="block-form">
+          <label for="block-number">Block a number</label>
+          <div class="row"><input id="block-number" class="mono" inputmode="numeric" maxlength="7" placeholder="6-digit number" autocomplete="off"><button class="danger" id="block-add" disabled>Block</button></div>
+          <p class="problem" id="block-problem" role="alert" hidden></p>
+        </form>
+        <small>After you unblock somebody, messages they sent in the meantime may still arrive. Blocking works on websip numbers, not on callers from your outside line.</small>
+      </div>
+    </div>
+
+    <div class="page" id="line">
+      <button class="icon plain back phone-only" id="line-back" aria-label="Back to settings"><svg><use href="#i-back"/></svg></button>
+      <h1 class="title phone-only">Outside line</h1>
+      <h2 class="wide-only">Outside line</h2>
+      <form id="line-form" novalidate>
+        <p class="intro">Connect a SIP account from your phone provider to call ordinary phone numbers. Calls are at your own cost. Set a spending limit at your provider, in case somebody gets into your account.</p>
+        <div class="notice" id="line-failed" role="alert" hidden><svg><use href="#i-warn"/></svg><div><b id="line-why"></b><span id="line-said"></span></div></div>
+        <div class="field"><label for="line-server">Provider server</label><input id="line-server" placeholder="sip.provider.example" autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="url"></div>
+        <div class="two">
+          <div class="field"><label for="line-user">Username</label><input id="line-user" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+          <div class="field"><label for="line-password">Password</label><input id="line-password" type="password" autocomplete="off"></div>
+        </div>
+        <label class="row switch"><span class="grow">Receive incoming calls<small id="line-incoming-text"></small></span><input type="checkbox" role="switch" id="line-incoming" checked></label>
+        <details id="line-more">
+          <summary><span class="less">Advanced</span><span class="more">Hide advanced</span></summary>
+          <div class="two">
+            <div class="field"><label for="line-login">Login name</label><input id="line-login" placeholder="Same as username" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+            <div class="field port"><label for="line-port">Port</label><input id="line-port" placeholder="5060" inputmode="numeric" maxlength="5" autocomplete="off"></div>
+          </div>
+          <fieldset class="field">
+            <legend>Transport</legend>
+            <div class="choice"><label><input type="radio" name="transport" id="line-udp" checked>UDP</label><label><input type="radio" name="transport" id="line-tcp">TCP</label></div>
+          </fieldset>
+        </details>
+        <p class="problem" id="line-problem" role="alert" hidden></p>
+        <div class="connect"><button class="big primary" id="line-connect" disabled>Connect</button></div>
+      </form>
+      <div id="line-there" hidden>
+        <div class="card row" role="status"><span class="disc" id="line-there-disc"><svg><use href="#i-call"/></svg></span><span class="grow"><b id="line-state"></b><span class="mono address" id="line-address"></span></span></div>
+        <div class="card list">
+          <div class="row"><span class="grow"><b>Incoming calls</b><small id="line-in"></small></span></div>
+          <div class="row"><span class="grow"><b>Outgoing calls</b><small>Dial any phone number and choose Outside line. Your provider charges you for these calls.</small></span></div>
+        </div>
+      </div>
+      <div class="pair" id="line-acts"><button id="line-change">Change</button><button class="red" id="line-remove">Remove line</button></div>
+      <p class="small">Calls on this line are encrypted only between you and this server. You cannot call emergency numbers with websip.</p>
+    </div>
+
+    </div>
+  </section>
+
+  <form class="add" id="add" aria-label="Add a contact" hidden>
+    <button type="button" class="icon plain" id="add-close" aria-label="Close"><svg><use href="#i-cross"/></svg></button>
+    <h1 class="title" id="add-title">Add a contact</h1>
+    <div class="choice" id="add-kind" role="radiogroup" aria-label="Kind of number" hidden>
+      <button type="button" role="radio" id="add-websip">websip</button><button type="button" role="radio" id="add-outside">Outside line</button>
+    </div>
+    <p id="add-text"></p>
+    <div class="cells" id="add-cells" aria-label="Number entered" role="status"></div>
+    <div class="dialled number" id="add-dialled" role="status" hidden></div>
+    <div class="add-name">
+      <div class="field" id="add-name-field" hidden><label for="add-name">Name for this contact</label><input id="add-name" placeholder="Optional" maxlength="64" autocomplete="off"></div>
+      <div class="hint" id="add-hint"></div>
+    </div>
+    <div class="keys" id="add-keys"></div>
+    <button class="big primary" id="add-save" disabled>Add contact</button>
+  </form>
+
+  <nav class="tabs phone-only" aria-label="Screens">
+    <button id="tab-contacts"><svg><use href="#i-people"/></svg>Contacts</button>
+    <button id="tab-settings"><svg><use href="#i-gear"/></svg>Settings</button>
+  </nav>
 </main>
 
-<!-- The screen this telephone starts on: what each account is doing, and the
-     one click a browser insists on before a page may make a sound. -->
-<div class="screen" id="gate" hidden>
-  <div class="card">
-    <button class="card-x" id="gate-x" aria-label="close">&times;</button>
-    <h3>Accounts</h3>
-    <p class="lead" id="gate-lead">Registering.</p>
-    <div class="card-body">
-      <div class="lines" id="account-list"></div>
-      <button class="empty" id="account-empty" hidden>
-        No accounts yet. Tap here to add one, and this telephone can be rung.
-      </button>
-    </div>
-    <div class="row">
-      <button class="btn go" id="gate-ok">Use this phone</button>
-    </div>
-  </div>
-</div>
-
-<!-- The accounts themselves, and everything they said to the servers they are
-     registered with. -->
-<div class="screen" id="editor" hidden>
-  <div class="card wide">
-    <button class="card-x" id="editor-x" aria-label="close">&times;</button>
-    <h3>Accounts</h3>
-    <p class="lead">One account per line, written the way baresip writes them.
-       The display name is what names the line, here and on the notification.</p>
-    <div class="card-body">
-      <textarea id="config" spellcheck="false" autocapitalize="off" autocorrect="off"
-                aria-label="accounts, one baresip line each"></textarea>
-      <p class="fine"><code>"Front desk" &lt;sip:1001:secret@pbx.example.com;transport=tcp&gt;;regint=300</code></p>
-      <p class="fine" id="config-note">These stay in this browser. They are sent to the server
-         so that it can register on your behalf, and it holds them in memory only, never on disk.</p>
-    </div>
-    <div class="row">
-      <button class="btn" id="config-cancel">cancel</button>
-      <button class="btn go" id="config-save">save</button>
-    </div>
-  </div>
-</div>
-
-<audio id="sink" autoplay></audio>
-<script src="/telephony.js"></script>
-<script src="/app.js"></script>
+<dialog id="dialog" aria-labelledby="dialog-title">
+  <form method="dialog">
+    <h2 id="dialog-title"></h2>
+    <p id="dialog-text"></p>
+    <div id="dialog-body"></div>
+    <div class="pair" id="dialog-buttons"></div>
+  </form>
+</dialog>
+<dialog id="email-dialog" aria-labelledby="email-title">
+  <form id="change-email-form" novalidate>
+    <h2 id="email-title">Change your email address</h2>
+    <p id="email-text"></p>
+    <div class="field" id="new-email-field"><label for="new-email">New email address</label><input id="new-email" type="email" autocomplete="email" placeholder="you@example.com" maxlength="254"></div>
+    <div class="field" id="new-code-field" hidden><label for="new-code">Code from the email</label><input id="new-code" class="mono" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="6 letters"></div>
+    <p class="problem" id="new-email-problem" role="alert" hidden></p>
+    <div class="pair"><button type="button" id="email-back"></button><button class="primary" id="email-next"></button></div>
+  </form>
+</dialog>
+<div class="toast" id="toast" role="alert" hidden></div>
+</body>
+</html>

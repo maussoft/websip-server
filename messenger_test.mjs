@@ -1,0 +1,573 @@
+// The messenger without a page: its model and its connection, against a server
+// that says what the test has it say.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
+import {
+  Model, validNumber, clock, spaced, outsideId, outsideNumber, validOutside,
+} from './web/model.js';
+import { newKeys, sendFile, receiveFile, PIECE } from './web/files.js';
+import { Connection, VERSION } from './web/connection.js';
+
+const BOB = '100456';
+const settle = () => new Promise((r) => setImmediate(r));
+
+class Storage {
+  constructor() { this.all = new Map(); }
+  getItem(k) { return this.all.get(k) ?? null; }
+  setItem(k, v) { this.all.set(k, v); }
+  removeItem(k) { this.all.delete(k); }
+}
+
+const entry = { email: 'a@example.com', name: 'Alice', blocked: [], call: null, line: null };
+
+async function bench({ looking = false } = {}) {
+  const b = { asked: [], told: [], alerts: [], audio: [], carried: [], saved: [], answers: {}, now: 1e12, storage: new Storage() };
+  b.storage.setItem('websip.account', JSON.stringify({ number: '482913', key: 'k', name: '', email: '' }));
+  const net = {
+    ask(m) {
+      b.asked.push(m);
+      const a = b.answers[m.type];
+      return a instanceof Error ? Promise.reject(a) : Promise.resolve(a || {});
+    },
+    tell(m) { b.told.push(m); },
+  };
+  b.answers.login = entry;
+  b.model = new Model({
+    storage: b.storage, net, now: () => b.now,
+    courier: {
+      newKeys: () => Promise.resolve({ pub: 'mine' }),
+      ...Object.fromEntries(['sendFile', 'receiveFile'].map((how) => [how, (f) => {
+        const c = { how, ...f, stop() { c.stopped = true; } };
+        c.done = new Promise((resolve, reject) => Object.assign(c, { resolve, reject }));
+        b.carried.push(c);
+        return c;
+      }])),
+    },
+    on: {
+      changed() {}, call(e) { b.audio.push(e); }, saved(f) { b.saved.push(f.name); },
+      alert(number, kind) { b.alerts.push(kind); return looking; },
+    },
+  });
+  b.sent = (type) => b.asked.filter((m) => m.type === type);
+  b.items = () => (b.model.chats.get(BOB) || { items: [] }).items;
+  b.labels = () => b.items().map((i) => i.label);
+  await b.model.login();
+  b.asked.length = 0;
+  return b;
+}
+
+const refusal = (code) => Object.assign(new Error(code), { code });
+
+test('a message is sent, waits, is sent again and is delivered', async () => {
+  const b = await bench();
+  assert.equal(b.model.send(BOB, ' hello '), '');
+  const [m] = b.sent('message');
+  assert.deepEqual([m.to, m.text], [BOB, 'hello']);
+  b.model.message({ type: 'waiting', to: BOB, msg: m.msg });
+  await settle();
+  assert.equal(b.items()[0].state, 'waiting');
+  b.model.message({ type: 'ready', number: BOB });
+  assert.equal(b.sent('message').length, 2);
+  assert.equal(b.sent('message')[1].msg, m.msg);
+  b.model.message({ type: 'received', from: BOB, msg: m.msg });
+  await settle();
+  assert.equal(b.items()[0].state, 'delivered');
+  b.model.message({ type: 'ready', number: BOB });
+  assert.equal(b.sent('message').length, 2);
+});
+
+test('what was not confirmed goes again after logging in', async () => {
+  const b = await bench();
+  b.model.send(BOB, 'one');
+  b.model.lost();
+  b.model.send(BOB, 'two');
+  assert.equal(b.sent('message').length, 1);
+  await b.model.login();
+  assert.deepEqual(b.sent('message').map((m) => m.text), ['one', 'one', 'two']);
+});
+
+test('a message that comes twice is confirmed twice and shown once', async () => {
+  const b = await bench();
+  const m = { type: 'message', from: BOB, name: 'Bob', msg: 'm1', text: '<b>hi</b>' };
+  b.model.message(m);
+  b.model.message(m);
+  assert.equal(b.told.filter((t) => t.type === 'received').length, 2);
+  assert.equal(b.items().length, 1);
+  assert.equal(b.model.name(BOB), 'Bob');
+  assert.equal(b.model.chats.get(BOB).unread, 1);
+});
+
+test('a refused message says why, and one over the limit waits', async () => {
+  const b = await bench();
+  b.answers.message = refusal('number');
+  b.model.send(BOB, 'hello');
+  await settle();
+  assert.equal(b.items()[0].state, 'failed');
+  b.answers.message = refusal('limit');
+  b.model.send(BOB, 'again');
+  await settle();
+  assert.equal(b.model.undelivered(BOB).length, 1);
+  assert.equal(b.model.retrying.size, 1);
+  b.model.close(BOB);
+  assert.equal(b.model.retrying.size, 0);
+  assert.notEqual(b.model.send(BOB, 'é'.repeat(2001)), '');
+});
+
+test('closing a chat leaves nothing of it', async () => {
+  const b = await bench();
+  b.model.send(BOB, 'between us');
+  b.model.close(BOB);
+  assert.deepEqual(b.told, [{ type: 'forget', to: BOB }]);
+  assert.equal(b.model.chats.size, 0);
+  assert.ok(![...b.storage.all.values()].join().includes('between us'));
+});
+
+test('blocking closes the chat, once the server has agreed', async () => {
+  const b = await bench();
+  b.model.saveContact(BOB, 'Bob de Wit');
+  b.model.send(BOB, 'hello');
+  b.answers.block = refusal('failed');
+  await assert.rejects(b.model.block(BOB));
+  assert.equal(b.model.blocked.size, 0);
+  assert.equal(b.items().length, 1);
+
+  delete b.answers.block;
+  await b.model.block(BOB);
+  assert.ok(b.model.blocked.has(BOB));
+  assert.equal(b.model.chats.size, 0);
+  assert.ok(b.model.contact(BOB)); // so that the list in the settings has a name
+
+  await b.model.block(BOB, false);
+  assert.equal(b.model.blocked.size, 0);
+  assert.deepEqual(b.asked.filter((m) => /block/.test(m.type)).map((m) => m.type), ['block', 'block', 'unblock']);
+});
+
+test('somebody who rings and is blocked is not declined, which would tell them', async () => {
+  const b = await bench();
+  b.model.message({ type: 'incoming', call: 'c1', from: BOB, name: 'Bob' });
+  const blocked = b.model.block(BOB);
+  b.model.message({ type: 'call-state', call: 'c1', state: 'ended', reason: 'declined' }); // comes before the answer
+  await blocked;
+  assert.equal(b.model.call, null);
+  assert.equal(b.model.chats.size, 0);
+  assert.equal(b.sent('decline').length, 0);
+});
+
+test('another email address', async () => {
+  const b = await bench();
+  b.answers.confirm = { email: 'new@example.com' };
+  await b.model.changeEmail('New@example.com', 'KTRWMB');
+  assert.deepEqual(b.sent('confirm'), [{ type: 'confirm', email: 'New@example.com', code: 'KTRWMB' }]);
+  assert.equal(JSON.parse(b.storage.getItem('websip.account')).email, 'new@example.com');
+  assert.equal(b.model.account.key, 'k'); // it is the same account, with the same key
+});
+
+test('the delay of a call', async () => {
+  globalThis.window = globalThis;
+  const { CallAudio } = await import('./web/audio.js');
+  const [a, b] = [[], []].map((sent) => Object.assign(new CallAudio((buf) => sent.push(buf)), { sent, up: true }));
+  a.ctx = { baseLatency: 0.005, outputLatency: 0.015 };
+  a.ask();
+  assert.equal(a.delay(), null); // nothing has come back yet
+  b.receive(a.sent[0]);
+  assert.equal(b.sent[0].byteLength, 5);
+  a.asked.set(1, performance.now() - 40);
+  a.receive(b.sent[0]);
+  a.receive(b.sent[0]); // twice is once
+  assert.equal(a.trips.length, 1);
+  a.buffered = 2;
+  assert.ok(Math.abs(a.delay() - (20 + 60 + 20)) <= 3, String(a.delay()));
+  a.codec = 'pcma';
+  a.ask();
+  assert.equal(a.sent.length, 1);
+});
+
+test('what to call somebody in a sentence', async () => {
+  const b = await bench();
+  assert.equal(b.model.short(BOB), '100 456');
+  b.model.saveContact(BOB, 'Bob de Wit');
+  assert.equal(b.model.short(BOB), 'Bob');
+  assert.equal(b.model.short(outsideId('+31201234567')), '+31201234567');
+});
+
+test('nothing that is said is kept on the device', async () => {
+  const b = await bench();
+  b.model.saveContact(BOB, 'Bob');
+  b.model.message({ type: 'message', from: BOB, name: 'Robert', msg: 'm1', text: 'between us' });
+  b.model.message({ type: 'incoming', call: 'c1', from: BOB, name: 'Robert' });
+  b.model.message({ type: 'call-state', call: 'c1', state: 'ended', reason: 'no-answer' });
+  assert.deepEqual([...b.storage.all.keys()].sort(), ['websip.account', 'websip.contacts', 'websip.device']);
+  const all = [...b.storage.all.values()].join();
+  assert.ok(!all.includes('between us') && !all.includes('Missed'));
+});
+
+test('a call that is placed, answered and ended', async () => {
+  const b = await bench();
+  b.answers.call = { call: 'c1' };
+  await b.model.dial(BOB);
+  assert.equal(b.model.call.state, 'ringing');
+  b.model.message({ type: 'call-state', call: 'other', state: 'ended', reason: 'hangup' });
+  b.model.message({ type: 'call-state', call: 'c1', state: 'up', name: 'Bob' });
+  b.now += 65000;
+  b.model.message({ type: 'call-state', call: 'c1', state: 'up', name: 'Bob' }); // they came back
+  b.model.message({ type: 'call-state', call: 'c1', state: 'ended', reason: 'hangup' });
+  assert.equal(b.model.call, null);
+  assert.deepEqual([b.items()[0].label, b.items()[0].lasted], ['Voice call', '01:05']);
+  assert.deepEqual(b.audio, ['up', 'up', 'ended']);
+});
+
+test('how calls end', async () => {
+  for (const [incoming, reason, here, want] of [
+    [false, 'busy', false, 'Busy'], [false, 'no-answer', false, 'No answer'],
+    [false, 'declined', false, 'Call declined'], [false, '', true, 'Cancelled call'],
+    [true, 'no-answer', false, 'Missed call'], [true, 'hangup', false, 'Missed call'],
+    [true, '', true, 'Declined call'],
+  ]) {
+    const b = await bench();
+    b.answers.call = { call: 'c1' };
+    if (incoming) b.model.message({ type: 'incoming', call: 'c1', from: BOB, name: 'Bob' });
+    else await b.model.dial(BOB);
+    if (here) b.model.hangUp();
+    else b.model.message({ type: 'call-state', call: 'c1', state: 'ended', reason });
+    assert.deepEqual(b.labels(), [want]);
+    if (here) assert.equal(b.sent(incoming ? 'decline' : 'hangup').length, 1);
+    assert.equal(b.model.chats.get(BOB).unread, want === 'Missed call' ? 1 : 0);
+  }
+});
+
+test('a call given up on before the server had answered is ended there too', async () => {
+  const b = await bench();
+  b.answers.call = { call: 'c1' };
+  const dialled = b.model.dial(BOB);
+  b.model.hangUp();
+  await dialled;
+  assert.deepEqual(b.sent('hangup'), [{ type: 'hangup', call: 'c1' }]);
+  assert.equal(b.model.call, null);
+});
+
+test('a call that cannot be placed leaves no call', async () => {
+  const b = await bench();
+  b.answers.call = refusal('number');
+  await assert.rejects(b.model.dial(BOB));
+  assert.equal(b.model.call, null);
+  assert.deepEqual(b.labels(), []);
+});
+
+test('a call outlives its connection', async () => {
+  const b = await bench();
+  b.model.message({ type: 'incoming', call: 'c1', from: BOB, name: 'Bob' });
+  b.model.message({ type: 'call-state', call: 'c1', state: 'up', name: 'Bob' });
+  const since = b.model.call.since;
+  b.model.lost();
+  b.now += 5000;
+  b.answers.login = { ...entry, call: { call: 'c1', state: 'up', number: BOB, name: 'Bob', incoming: true } };
+  await b.model.login();
+  assert.equal(b.model.call.since, since);
+  b.answers.login = entry; // and then the server had given up
+  await b.model.login();
+  assert.equal(b.model.call, null);
+  assert.deepEqual(b.labels(), ['Call lost']);
+});
+
+test('a page that was reloaded finds its call', async () => {
+  const b = await bench();
+  b.answers.login = { ...entry, call: { call: 'c1', state: 'up', number: BOB, name: 'Bob', incoming: false } };
+  await b.model.login();
+  assert.equal(b.model.call.state, 'up');
+  assert.equal(b.audio.at(-1), 'up');
+});
+
+test('a call ended without a connection does not come back', async () => {
+  const b = await bench();
+  b.model.message({ type: 'incoming', call: 'c1', from: BOB, name: 'Bob' });
+  b.model.message({ type: 'call-state', call: 'c1', state: 'up', name: 'Bob' });
+  b.model.lost();
+  b.model.hangUp();
+  b.asked.length = 0;
+  b.answers.login = { ...entry, call: { call: 'c1', state: 'up', number: BOB, name: 'Bob', incoming: true } };
+  await b.model.login();
+  assert.equal(b.model.call, null);
+  assert.equal(b.sent('hangup').length, 1);
+});
+
+test('contacts are kept, watched and named', async () => {
+  const b = await bench();
+  b.model.saveContact(BOB, '');
+  assert.deepEqual(b.sent('watch').at(-1).numbers, [BOB]);
+  assert.equal(b.model.name(BOB), '100 456');
+  b.model.message({ type: 'presence', number: BOB, online: true });
+  assert.ok(b.model.online.has(BOB));
+  b.model.message({ type: 'message', from: BOB, name: 'Robert', msg: 'm', text: 'x' });
+  assert.equal(b.model.name(BOB), 'Robert');
+  b.model.saveContact(BOB, 'Bob');
+  assert.equal(b.model.name(BOB), 'Bob');
+  b.model.message({ type: 'typing', from: BOB });
+  assert.ok(b.model.isTyping(BOB));
+  b.model.message({ type: 'presence', number: BOB, online: false });
+  assert.ok(!b.model.isTyping(BOB));
+  b.model.message({ type: 'presence', number: BOB, online: true });
+  b.model.lost();
+  assert.ok(!b.model.online.has(BOB));
+});
+
+test('numbers and times', () => {
+  assert.equal(outsideNumber('+31 (0)20-123.45/67'), '+310201234567');
+  assert.ok(validOutside('+31201234567') && validOutside('*21#') && !validOutside('+') && !validOutside('1+2') && !validOutside('abc'));
+  assert.deepEqual([spaced('482913'), spaced(outsideId('482913')), spaced(outsideId(''))], ['482 913', '482913', 'Unknown number']);
+  assert.ok(validNumber('482913') && !validNumber('082913') && !validNumber('48291') && !validNumber('48291a'));
+  assert.equal(clock(3725000), '62:05');
+});
+
+// ---- files ----
+
+const offer = { type: 'file-offer', from: BOB, who: 'Bob', file: 'f1', name: 'a.pdf', size: 10, pub: 'theirs' };
+const report = () => Object.assign(new Blob(['0123456789']), { name: 'report.pdf' });
+
+test('a file that is sent', async () => {
+  const b = await bench();
+  await b.model.sendFile(BOB, report());
+  const [o] = b.sent('file-offer');
+  assert.deepEqual([o.to, o.name, o.size, o.pub], [BOB, 'report.pdf', 10, 'mine']);
+  b.model.message({ type: 'ready', number: BOB });
+  assert.equal(b.sent('file-offer').length, 2);
+  b.model.message({ type: 'received', from: BOB, msg: o.file });
+
+  // It has arrived, so after this the server only has to know of it again.
+  b.model.lost();
+  await b.model.login();
+  assert.equal(b.sent('file-offer').length, 3);
+  assert.equal(b.sent('file-offer')[2].known, true);
+
+  b.model.message({ type: 'file-accept', from: BOB, file: o.file, pub: 'theirs' });
+  b.model.message({ type: 'file-go', with: BOB, file: o.file, token: 't' });
+  const [c] = b.carried;
+  assert.deepEqual([c.how, c.token, c.theirs], ['sendFile', 't', 'theirs']);
+  c.resolve();
+  await settle();
+  assert.equal(b.items()[0].stage, 'done');
+  assert.equal(b.model.busyFiles(BOB).length, 0);
+});
+
+test('a file that is received', async () => {
+  const b = await bench();
+  b.model.message(offer);
+  b.model.message(offer);
+  assert.equal(b.items().length, 1);
+  assert.equal(b.told.filter((t) => t.type === 'received' && t.msg === 'f1').length, 2);
+  const [f] = b.items();
+  await b.model.acceptFile(BOB, f);
+  assert.equal(b.sent('file-accept')[0].pub, 'mine');
+  b.model.message({ type: 'file-go', with: BOB, file: 'f1', token: 't' });
+  b.carried[0].resolve(new Blob(['x']));
+  await settle();
+  assert.equal(f.stage, 'done');
+  assert.deepEqual(b.saved, ['a.pdf']);
+});
+
+test('a file that cannot be had', async () => {
+  const b = await bench();
+  b.model.message(offer);
+  const [f] = b.items();
+  b.answers['file-accept'] = refusal('away');
+  await assert.rejects(b.model.acceptFile(BOB, f));
+  assert.equal(f.stage, 'offered'); // for later
+  b.answers['file-accept'] = refusal('no-file');
+  await b.model.acceptFile(BOB, f);
+  assert.equal(f.stage, 'cancelled');
+});
+
+test('files end with the chat, with the other side and with the connection', async () => {
+  const b = await bench();
+  const moving = async (id) => {
+    b.model.message({ ...offer, file: id });
+    const f = b.items().find((i) => i.msg === id);
+    await b.model.acceptFile(BOB, f);
+    b.model.message({ type: 'file-go', with: BOB, file: id, token: 't' });
+    return [f, b.carried.at(-1)];
+  };
+  const [one, first] = await moving('f1');
+  b.model.message({ type: 'file-cancel', from: BOB, file: 'f1', reason: 'cancelled' });
+  assert.ok(one.stage === 'cancelled' && first.stopped);
+  const [two, second] = await moving('f2');
+  second.reject(new Error('gone'));
+  await settle();
+  assert.equal(two.stage, 'failed');
+  const [, third] = await moving('f3');
+  b.model.close(BOB);
+  assert.ok(third.stopped);
+  assert.deepEqual(b.told.filter((t) => t.type === 'file-cancel').map((t) => t.file), ['f3']);
+});
+
+// pipe is a server that passes on what it is given, or what tamper makes of it.
+function pipe(tamper = (all) => all) {
+  const ends = [];
+  const pieces = [];
+  return class {
+    constructor() {
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      ends.push(this);
+      setTimeout(() => this.onopen && this.onopen());
+    }
+    send(data) {
+      const [, receiver] = ends;
+      if (data === 'done') setTimeout(() => ends.forEach((e) => e.shut('done')));
+      else if (typeof data !== 'string') {
+        if (pieces.push(data) > 1) return;
+        setTimeout(() => {
+          for (const p of tamper(pieces.splice(0))) receiver.onmessage({ data: p });
+        }, 100);
+      }
+    }
+    close() { this.shut('closed'); }
+    shut(reason) {
+      if (this.readyState !== 1) return;
+      this.readyState = 3;
+      setTimeout(() => this.onclose({ reason }));
+    }
+  };
+}
+
+async function across(content, tamper, size = content.length) {
+  const Socket = pipe(tamper);
+  const [a, b] = [await newKeys(), await newKeys()];
+  let seen = 0;
+  const common = { url: 'ws://x', token: 't', file: 'f1', progress: (n) => { seen = n; }, Socket };
+  const sender = sendFile({ ...common, blob: new Blob([content]), keys: a, theirs: b.pub });
+  const receiver = receiveFile({ ...common, size, keys: b, theirs: a.pub });
+  sender.done.catch(() => {});
+  const blob = await receiver.done;
+  await sender.done;
+  assert.equal(seen, size);
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+test('a file arrives as it was', async () => {
+  for (const n of [0, 1, PIECE, PIECE + 1, 3 * PIECE + 5]) {
+    const content = new Uint8Array(n).map((_, i) => i % 251);
+    assert.deepEqual(await across(content), content);
+  }
+});
+
+test('a file that was meddled with does not', async () => {
+  const content = new Uint8Array(3 * PIECE);
+  const flip = (p) => { const b = new Uint8Array(p.slice(0)); b[5] ^= 1; return b.buffer; };
+  await assert.rejects(across(content, ([a, ...rest]) => [flip(a), ...rest]), /not what was sent/);
+  await assert.rejects(across(content, ([a, b, c]) => [b, a, c]), /not what was sent/);
+  await assert.rejects(across(content, ([a, , c]) => [a, c]), /not what was sent/);
+  await assert.rejects(across(content, undefined, 2 * PIECE), /not what was sent/); // the last is not the last
+});
+
+// ---- the outside line ----
+
+const line = { address: 'sip:1001@x', state: 'registered', account: { server: 'x', user: '1001', incoming: true } };
+
+test('an account becomes one line of text, and the password stays out of it', async () => {
+  const b = await bench();
+  const form = { server: 'sip.x', user: '1001', password: 'p;"w', login: '', port: '', transport: 'udp', incoming: true };
+  await b.model.setLine(form);
+  await b.model.setLine({ ...form, login: 'me', port: '5070', transport: 'tcp', incoming: false });
+  const sets = b.sent('line-set');
+  assert.deepEqual(sets.map((m) => m.account), [
+    '<sip:1001@sip.x;transport=udp>;regint=300', '<sip:1001@sip.x:5070;transport=tcp>;auth_user=me;regint=0']);
+  assert.equal(sets[0].password, 'p;"w');
+  assert.ok(![...b.storage.all.values()].join().includes('p;'));
+});
+
+test('a telephone number is not a websip number', async () => {
+  const b = await bench();
+  b.answers.call = { call: 'c1' };
+  b.model.message({ type: 'line', ...line });
+  assert.ok(b.model.canDialOut());
+  const id = outsideId(BOB); // six digits, and somebody else entirely
+  await b.model.dial(id);
+  assert.deepEqual(b.sent('call')[0], { type: 'call', to: BOB, via: 'line' });
+  b.model.message({ type: 'call-state', call: 'c1', state: 'ringing', early: true, codec: 'pcma' });
+  assert.ok(b.model.call.early && b.model.call.codec === 'pcma');
+  b.model.message({ type: 'call-state', call: 'c1', state: 'up', codec: 'pcma' });
+  b.model.digits('1');
+  assert.deepEqual(b.sent('digits'), [{ type: 'digits', call: 'c1', digits: '1' }]);
+  b.model.message({ type: 'call-state', call: 'c1', state: 'ended', reason: 'failed' });
+  assert.deepEqual(b.audio, ['early', 'up', 'ended']);
+  assert.equal(b.items().length, 0);
+
+  b.model.saveContact(id, 'Taxi');
+  assert.deepEqual(b.sent('watch').at(-1).numbers, []);
+  b.model.message({ type: 'incoming', call: 'c2', from: BOB, name: '', via: 'line' });
+  assert.equal(b.model.name(b.model.call.number), 'Taxi');
+  assert.equal(b.model.name(BOB), '100 456');
+});
+
+test('why an outside call failed, and finding one back', async () => {
+  const b = await bench();
+  b.answers.call = { call: 'c1' };
+  await b.model.dial(outsideId('0201'));
+  b.model.message({ type: 'call-state', call: 'c1', state: 'ended', reason: 'failed', detail: '404 Not Found' });
+  assert.equal(b.model.chats.get('tel:0201').items[0].label, 'Call failed (404 Not Found)');
+  b.answers.login = { ...entry, line, call: { call: 'c2', state: 'up', number: '0201', via: 'line', codec: 'pcmu', incoming: false } };
+  await b.model.login();
+  assert.deepEqual([b.model.call.number, b.model.call.codec], ['tel:0201', 'pcmu']);
+});
+
+// ---- the connection ----
+
+class FakeSocket {
+  static all = [];
+  constructor() { this.sent = []; FakeSocket.all.push(this); }
+  send(b) { this.sent.push(JSON.parse(b)); }
+  close() { this.closed = true; }
+  say(m) { this.onmessage({ data: JSON.stringify(m) }); }
+}
+
+function wired() {
+  FakeSocket.all = [];
+  const seen = [];
+  const note = (name) => () => seen.push(name);
+  const c = new Connection('ws://x', {
+    hello: note('hello'), message: (m) => seen.push(m.type), audio: note('audio'),
+    lost: note('lost'), taken: note('taken'), outdated: note('outdated'),
+  }, FakeSocket);
+  c.start();
+  return { c, seen, socket: () => FakeSocket.all.at(-1) };
+}
+
+test('answers find their question, and a lost connection answers them all', async () => {
+  const { c, seen, socket } = wired();
+  await assert.rejects(c.ask({ type: 'name' }), { code: 'offline' });
+  socket().say({ type: 'hello', version: VERSION });
+  const one = c.ask({ type: 'one' });
+  const two = c.ask({ type: 'two' });
+  const three = c.ask({ type: 'three' });
+  const [a, b] = socket().sent;
+  socket().say({ type: 'error', re: b.id, code: 'busy', text: 'no' });
+  socket().say({ type: 'ok', re: a.id, n: 1 });
+  assert.equal((await one).n, 1);
+  await assert.rejects(two, { code: 'busy' });
+  socket().onclose({ reason: '' });
+  await assert.rejects(three, { code: 'offline' });
+  assert.deepEqual(seen, ['hello', 'lost']);
+  c.wake();
+  assert.equal(FakeSocket.all.length, 2);
+  c.stop();
+});
+
+test('another window takes over, and another version stops it', () => {
+  const one = wired();
+  one.socket().say({ type: 'hello', version: VERSION });
+  one.socket().onclose({ reason: 'logged in again' });
+  one.c.wake();
+  assert.equal(FakeSocket.all.length, 1);
+  assert.deepEqual(one.seen, ['hello', 'lost', 'taken']);
+
+  const two = wired();
+  two.socket().say({ type: 'hello', version: VERSION + 1 });
+  assert.deepEqual(two.seen, ['outdated']);
+});
+
+test('the page has every element the script asks for', () => {
+  const page = readFileSync(new URL('./web/index.html', import.meta.url), 'utf8');
+  const script = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
+  for (const [, id] of script.matchAll(/\$\('([\w-]+)'\)/g)) assert.ok(page.includes(`id="${id}"`) || script.includes(`'${id}' :`) || script.includes(`id: '${id}'`), id);
+  for (const [, id] of (page + script).matchAll(/#(i-[\w-]+)/g)) assert.ok(page.includes(`symbol id="${id}"`), id);
+});

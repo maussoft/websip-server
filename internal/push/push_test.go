@@ -742,6 +742,45 @@ func TestRingerRingsAndForgets(t *testing.T) {
 	}
 }
 
+func TestAMessageIsAnnouncedWithoutWhatItSays(t *testing.T) {
+	key, err := NewKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uaPriv, err := ecdh.P256().NewPrivateKey(mustDecode(t, vectorUAPrivate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type sent struct {
+		body       []byte
+		ttl, topic string
+	}
+	got := make(chan sent, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got <- sent{b, r.Header.Get("TTL"), r.Header.Get("Topic")}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+	store := NewStore(4, 4)
+	ringer := NewRinger(NewSender(key, "", &http.Client{}), store, 20*time.Second, quietLogger())
+	store.Add("k7f3-9q2m-x4bt", vectorSub(srv.URL))
+	if n := ringer.Message("k7f3-9q2m-x4bt", "Mara", "482913"); n != 1 {
+		t.Errorf("told %d browsers", n)
+	}
+	s := <-got
+	var notice Notice
+	if err := json.Unmarshal(open(t, uaPriv, mustDecode(t, vectorAuth), s.body), &notice); err != nil {
+		t.Fatal(err)
+	}
+	if !notice.Message || notice.Name != "Mara" || notice.Number != "482913" {
+		t.Errorf("the notice is %+v", notice)
+	}
+	if s.ttl != "86400" || s.topic != "message482913" {
+		t.Errorf("kept for %s under %s", s.ttl, s.topic)
+	}
+}
+
 func TestRingerWithNobodyListening(t *testing.T) {
 	key, err := NewKey()
 	if err != nil {

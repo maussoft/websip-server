@@ -1,19 +1,14 @@
 {
-  "name": "telephone",
-  "short_name": "telephone",
-  "description": "A SIP telephone in a browser, over one websocket",
+  "name": "websip",
+  "short_name": "websip",
+  "description": "Call and write to people by their number",
+  "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "orientation": "portrait",
-  "background_color": "#0a0c0f",
-  "theme_color": "#0a0c0f",
+  "background_color": "#F3F4F6",
+  "theme_color": "#F3F4F6",
   "icons": [
-    {
-      "src": "/icon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any maskable"
-    }
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
   ]
 }

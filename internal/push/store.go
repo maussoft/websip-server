@@ -38,18 +38,6 @@ func (s *Store) WhenEmpty(f func(phone string)) {
 	s.empty = f
 }
 
-// All is every subscription this server is holding, by phone. It is what goes
-// into a state file, so it carries the whole subscription and not a summary.
-func (s *Store) All() map[string][]Subscription {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make(map[string][]Subscription, len(s.phones))
-	for id, p := range s.phones {
-		out[id] = append([]Subscription(nil), p.subs...)
-	}
-	return out
-}
-
 type phoneSubs struct {
 	seen time.Time
 	subs []Subscription
@@ -130,6 +118,13 @@ func (s *Store) Remove(phone, endpoint string) {
 	}
 }
 
+// Forget drops everything about a phone.
+func (s *Store) Forget(phone string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.phones, phone)
+}
+
 // List returns a copy of a phone's subscriptions, so the caller can take its
 // time over the network without holding the lock.
 func (s *Store) List(phone string) []Subscription {
@@ -197,7 +192,14 @@ type Notice struct {
 	// worker can say what it is rather than announcing a call that is not
 	// coming.
 	Test bool `json:"test,omitempty"`
+	// Message marks one that is not about a call: Name and Number have written.
+	// What they wrote is not in it, because the operating system may keep it.
+	Message bool `json:"message,omitempty"`
 }
+
+// messageTTL is how long a push service holds on to the news that somebody has
+// written. Unlike a call that is still worth knowing hours later.
+const messageTTL = 24 * time.Hour
 
 // Attempt is what one push service made of one message. It is what the
 // settings screen shows when somebody asks why their telephone is quiet, so
@@ -240,6 +242,13 @@ func (r *Ringer) PublicKey() string { return r.sender.Key().Public() }
 // Subscribed reports whether a phone has anybody listening for it.
 func (r *Ringer) Subscribed(phone string) bool { return r.store.Has(phone) }
 
+// Reachable is the same question, the way the core asks it.
+func (r *Ringer) Reachable(device string) bool { return r.Subscribed(device) }
+
+// Forget stops a phone from being notified, because it is not somebody's phone
+// any more.
+func (r *Ringer) Forget(phone string) { r.store.Forget(phone) }
+
 // Ring notifies every browser subscribed to a phone and reports how many it
 // went to. Zero means there is nothing out there to wake, which is what tells
 // an arriving call not to bother holding on.
@@ -251,13 +260,26 @@ func (r *Ringer) Ring(phone, name, number, to string) int {
 	if len(subs) == 0 {
 		return 0
 	}
-	notice := Notice{Phone: phone, Name: name, Number: number, To: to, URL: "/"}
+	r.background(phone, Notice{Phone: phone, Name: name, Number: number, To: to, URL: "/"}, subs)
+	return len(subs)
+}
+
+// Message notifies a phone that somebody has written, and not what.
+func (r *Ringer) Message(phone, name, number string) int {
+	subs := r.store.List(phone)
+	if len(subs) == 0 {
+		return 0
+	}
+	r.background(phone, Notice{Phone: phone, Name: name, Number: number, URL: "/", Message: true}, subs)
+	return len(subs)
+}
+
+func (r *Ringer) background(phone string, notice Notice, subs []Subscription) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		r.deliver(ctx, phone, notice, subs)
 	}()
-	return len(subs)
 }
 
 // Test sends a notification now and waits for the answers.
@@ -288,6 +310,10 @@ func (r *Ringer) deliver(ctx context.Context, phone string, notice Notice, subs 
 		// not come back to a stack of calls that have all long since ended.
 		Topic: topicFor(phone),
 	}
+	if notice.Message {
+		// One per sender, and never in the place of a call.
+		opt = Options{TTL: messageTTL, Urgency: "high", Topic: topicFor("message" + notice.Number)}
+	}
 
 	var mu sync.Mutex
 	out := make([]Attempt, 0, len(subs))
@@ -300,7 +326,7 @@ func (r *Ringer) deliver(ctx context.Context, phone string, notice Notice, subs 
 			attempt := Attempt{Service: service}
 			switch err := r.sender.Send(ctx, sub, body, opt); {
 			case err == nil:
-				r.log.Info("push: rang a browser", "phone", phone, "service", service)
+				r.log.Info("push: notified a browser", "phone", phone, "service", service)
 			case errors.Is(err, ErrGone):
 				r.store.Remove(phone, sub.Endpoint)
 				attempt.Error = "the browser dropped this subscription"
@@ -308,7 +334,7 @@ func (r *Ringer) deliver(ctx context.Context, phone string, notice Notice, subs 
 					"phone", phone, "service", service)
 			default:
 				attempt.Error = err.Error()
-				r.log.Error("push: could not ring a browser",
+				r.log.Error("push: could not notify a browser",
 					"phone", phone, "service", service, "err", err)
 			}
 			mu.Lock()
