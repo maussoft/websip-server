@@ -356,12 +356,12 @@ function open(number) {
   if (model.viewing !== number) {
     if (model.viewing) drafts.set(model.viewing, $('text').value);
     $('text').value = drafts.get(number) || '';
-    grow();
     closed = null;
   }
   view = 'chat';
   push.hush('message-' + number).catch(() => {});
   model.view(number);
+  grow(); // only now, because it has no height while the chat is hidden
 }
 
 function paint() {
@@ -959,7 +959,11 @@ $('chat-block').onclick = $('stranger-block').onclick = () => askToBlock(model.v
 function grow() {
   const t = $('text');
   t.style.height = 'auto';
-  t.style.height = Math.min(t.scrollHeight + 2, 132) + 'px';
+  const height = t.scrollHeight + 2; // the border
+  t.style.height = Math.min(height, 132) + 'px';
+  // Hidden until it is full, because scrollHeight is rounded and what is lost by
+  // that would be something to scroll.
+  t.style.overflowY = height > 132 ? 'auto' : 'hidden';
 }
 $('text').oninput = () => {
   grow();

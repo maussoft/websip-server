@@ -158,8 +158,9 @@ body[data-screen=main] main { display: flex; height: 100dvh; position: relative;
 .kind { flex: none; background: var(--accent-soft); color: var(--accent); display: flex; align-items: center; justify-content: center; font-weight: 700; line-height: 1; }
 .kind.pdf { background: #FCE8E6; color: var(--red); }
 
+.compose textarea::placeholder { white-space: nowrap; }
 .compose { flex: none; background: #fff; border-top: 1px solid var(--line); display: flex; align-items: flex-end; gap: 8px; }
-.compose textarea { resize: none; max-height: 132px; font-weight: 400; font-size: 15px; min-height: 44px; padding: 11px 16px; }
+.compose textarea { resize: none; overflow-y: hidden; max-height: 132px; font-weight: 400; font-size: 15px; min-height: 44px; padding: 11px 16px; }
 #attach { color: var(--ink-2); }
 
 .side { background: #fff; border-left: 1px solid var(--line); padding: 18px; overflow-y: auto; }
