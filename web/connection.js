@@ -1,7 +1,7 @@
 // The one connection to the server: requests and their answers, and coming back
 // after it was lost. What the messages mean is not known here. See PROTOCOL.md.
 
-export const VERSION = 2;
+export const VERSION = 3;
 
 // PATIENCE is how long an answer may take before the connection is taken for
 // dead. A browser does not say that a network has gone, and a write into one

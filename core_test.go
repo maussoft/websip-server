@@ -29,7 +29,7 @@ func (p *postbox) SendChanged(_, _ string) error  { return nil }
 
 var mailbox = &postbox{}
 
-// join gets a number for somebody who has never been here.
+// join makes an account for somebody who has never been here.
 func join(t *testing.T, base, device string) (*client, string) {
 	t.Helper()
 	c := dial(t, base, "/ws")
@@ -38,7 +38,7 @@ func join(t *testing.T, base, device string) (*client, string) {
 	c.say(map[string]any{"type": "email", "id": 1, "email": email, "device": device})
 	c.told("ok")
 	code, _ := mailbox.codes.Load(email)
-	c.say(map[string]any{"type": "confirm", "id": 2, "email": email, "code": code, "device": device})
+	c.say(map[string]any{"type": "confirm", "id": 2, "email": email, "code": code, "device": device, "username": "u-" + device[:8]})
 	return c, c.told("ok")["number"].(string)
 }
 
@@ -83,7 +83,7 @@ func (c *client) told(typ string) map[string]any {
 
 // Two people who have never been here, over real sockets.
 func TestACallOverRealSockets(t *testing.T) {
-	base := coreServer(t, core.NewAccounts(0, nil), nil)
+	base := coreServer(t, core.NewAccounts("100", 0, nil), nil)
 	alice, aliceNumber := join(t, base, testDevice)
 	bob, bobNumber := join(t, base, otherDevice)
 
@@ -120,11 +120,11 @@ func callState(state string) func(map[string]any) bool {
 
 // A file over real sockets, in the largest piece there can be.
 func TestAFileOverRealSockets(t *testing.T) {
-	base := coreServer(t, core.NewAccounts(0, nil), nil)
+	base := coreServer(t, core.NewAccounts("100", 0, nil), nil)
 	alice, aliceNumber := join(t, base, testDevice)
 	bob, bobNumber := join(t, base, otherDevice)
 	pub := strings.Repeat("A", 43)
-	const size = 64<<10 - 16
+	const size = 4<<10 - 16
 
 	alice.say(map[string]any{"type": "file-offer", "id": 3, "to": bobNumber, "file": "f1", "name": "a", "size": size, "pub": pub})
 	bob.told("file-offer")
@@ -134,7 +134,7 @@ func TestAFileOverRealSockets(t *testing.T) {
 		sides[i] = dial(t, base, "/file")
 		sides[i].write(1, []byte(c.told("file-go")["token"].(string)))
 	}
-	want := bytes.Repeat([]byte{7}, 64<<10)
+	want := bytes.Repeat([]byte{7}, 4<<10)
 	sides[0].write(2, want)
 	if op, got, err := sides[1].readFrame(); err != nil || op != 2 || !bytes.Equal(got, want) {
 		t.Fatalf("received %d bytes, %v", len(got), err)
@@ -171,8 +171,8 @@ func TestTheMessengerIsServed(t *testing.T) {
 func TestAccountsSurviveARestartWithTheirNotifications(t *testing.T) {
 	f := state.Open(filepath.Join(t.TempDir(), "state.json"), slog.Default())
 	ringer := newRingerFor(t)
-	people := core.NewAccounts(0, nil)
-	a, key, err := people.Create("mara@example.com", testDevice)
+	people := core.NewAccounts("100", 0, nil)
+	a, key, err := people.Create("mara", "mara@example.com", testDevice, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,11 +192,11 @@ func TestAccountsSurviveARestartWithTheirNotifications(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next, nextRinger := core.NewAccounts(0, nil), newRingerFor(t)
+	next, nextRinger := core.NewAccounts("100", 0, nil), newRingerFor(t)
 	if err := restoreCore(saved.Core, next, nextRinger); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := next.Check(a.Number, key); err != nil {
+	if _, err := next.Check(a.Number, testDevice, key); err != nil {
 		t.Errorf("the account did not come back: %v", err)
 	}
 	if !nextRinger.Subscribed(testDevice) || nextRinger.Subscribed(otherDevice) {

@@ -48,15 +48,13 @@ small, .small { font-size: 13px; line-height: 1.45; color: var(--dim); }
 /* One screen at a time, and main is one of them. */
 [data-for] { display: none; }
 body[data-screen=wait] [data-for=wait], body[data-screen=email] [data-for=email], body[data-screen=code] [data-for=code],
-body[data-screen=number] [data-for=number], body[data-screen=elsewhere] [data-for=elsewhere], body[data-screen=window] [data-for=window] { display: flex; }
+body[data-screen=username] [data-for=username], body[data-screen=window] [data-for=window] { display: flex; }
 
 .sheet { flex-direction: column; min-height: 100%; width: 100%; max-width: 438px; margin: 0 auto; padding: max(40px, env(safe-area-inset-top)) 24px max(32px, env(safe-area-inset-bottom)); }
 .brand { display: flex; align-items: center; gap: 10px; font: 700 20px/1 var(--head); letter-spacing: -.01em; margin-bottom: 56px; }
 .sheet h1 { font: 700 28px/1.2 var(--head); letter-spacing: -.01em; }
-.sheet h1.number { font: 700 clamp(44px, 15vw, 60px)/1 var(--mono); letter-spacing: .02em; margin-top: 12px; white-space: nowrap; }
 .lead { margin-top: 8px; line-height: 1.5; color: var(--ink-2); }
 .lead strong { color: var(--ink); overflow-wrap: anywhere; }
-.number + .lead { margin-top: 20px; }
 .sheet .field, .sheet .cells-box, .sheet .pair, .sheet .card { margin-top: 28px; }
 .sheet .card { font-size: 14px; color: var(--ink-2); }
 .sheet footer { margin-top: auto; padding-top: 28px; display: flex; flex-direction: column; gap: 14px; }
@@ -71,8 +69,6 @@ body[data-screen=number] [data-for=number], body[data-screen=elsewhere] [data-fo
 
 .cells { display: flex; gap: 8px; }
 .cells span { flex: 1; height: 60px; border-radius: 12px; background: #fff; border: 2px solid #E7E9ED; display: flex; align-items: center; justify-content: center; font: 700 28px/1 var(--mono); }
-.cells span.half { margin-left: 13px; }
-#code-cells span.half { margin-left: 0; }
 .cells span.set { border-color: var(--edge); }
 .cells span.next { border-color: var(--accent); }
 .cells.wrong span { border-color: var(--red-strong); }
@@ -162,8 +158,9 @@ body[data-screen=main] main { display: flex; height: 100dvh; position: relative;
 .kind { flex: none; background: var(--accent-soft); color: var(--accent); display: flex; align-items: center; justify-content: center; font-weight: 700; line-height: 1; }
 .kind.pdf { background: #FCE8E6; color: var(--red); }
 
+.compose textarea::placeholder { white-space: nowrap; }
 .compose { flex: none; background: #fff; border-top: 1px solid var(--line); display: flex; align-items: flex-end; gap: 8px; }
-.compose textarea { resize: none; max-height: 132px; font-weight: 400; font-size: 15px; min-height: 44px; padding: 11px 16px; }
+.compose textarea { resize: none; overflow-y: hidden; max-height: 132px; font-weight: 400; font-size: 15px; min-height: 44px; padding: 11px 16px; }
 #attach { color: var(--ink-2); }
 
 .side { background: #fff; border-left: 1px solid var(--line); padding: 18px; overflow-y: auto; }
@@ -182,7 +179,7 @@ body[data-screen=main] main { display: flex; height: 100dvh; position: relative;
 /* ---- settings, and adding somebody ---- */
 
 .settings, .add { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; }
-.settings .number { font-size: 30px; font-weight: 700; line-height: 1.1; margin-top: 6px; }
+.settings .number { overflow-wrap: anywhere; font-size: 26px; font-weight: 700; line-height: 1.1; margin-top: 6px; }
 .page, #line-form, #line-there, .blocked { display: flex; flex-direction: column; }
 .page > *, #line-form > *, .blocked > * { flex: none; }
 .row { display: flex; align-items: center; gap: 12px; }
@@ -243,8 +240,6 @@ legend { padding: 0 0 6px; font-size: 14px; font-weight: 600; }
 .add > p { color: var(--ink-2); }
 .add > .icon, .page > .back { width: 44px; margin: 0 0 -4px -12px; }
 .add .primary { margin-top: auto; }
-.add-name { min-height: 80px; }
-.hint { min-height: 90px; display: flex; align-items: center; justify-content: center; font-size: 14px; color: var(--dim); border: 1px dashed var(--edge); border-radius: 14px; }
 .keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .keys button { min-height: 58px; border: 0; border-radius: 14px; font: 500 24px/1 var(--mono); }
 .keys button.plain { background: none; }
@@ -366,6 +361,10 @@ dialog p { margin: 8px 0 20px; font-size: 14px; line-height: 1.5; color: var(--i
   .heading { display: flex; align-items: center; justify-content: space-between; padding: 0 20px 12px; }
   .chip { min-height: 36px; padding: 0 12px; border-radius: 18px; font-size: 13px; }
   .chip svg { width: 14px; height: 14px; }
+  .heading { gap: 12px; }
+  .heading .menu-box { flex: 0 1 auto; min-width: 0; }
+  .chip { min-width: 0; max-width: 100%; }
+  #my-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .find { padding: 0 20px 8px; }
   #people { padding-bottom: 84px; }
   #people h3 { padding: 14px 20px 6px; }

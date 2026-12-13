@@ -3,8 +3,12 @@ package main
 import (
 	"flag"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strings"
+
+	"github.com/mevdschee/websip-server/internal/core"
 )
 
 // secrets are the settings that only the file may have. Everybody on the machine
@@ -68,4 +72,45 @@ func parseSettings(set *flag.FlagSet, args []string) error {
 		}
 	}
 	return nil
+}
+
+// parseServers reads the servers to federate with: a host, with or without a
+// port, for each id. This server may be among them, so that all of them can have
+// the same list.
+func parseServers(list string) (map[string]string, error) {
+	servers, hosts := map[string]string{}, map[string]bool{}
+	for _, entry := range strings.Split(list, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		id, host, ok := strings.Cut(entry, "=")
+		id, host = strings.TrimSpace(id), strings.ToLower(strings.TrimSpace(host))
+		switch {
+		case !ok:
+			return nil, fmt.Errorf("%q is not id=host", entry)
+		case !core.ValidServer(id):
+			return nil, fmt.Errorf("%q is not three digits that do not begin with a zero", id)
+		case !validHost(host):
+			return nil, fmt.Errorf("%q is not a host, with or without a port", host)
+		case servers[id] != "":
+			return nil, fmt.Errorf("%s is in there twice", id)
+		case hosts[host]:
+			return nil, fmt.Errorf("%s is in there twice", host)
+		}
+		servers[id], hosts[host] = host, true
+	}
+	return servers, nil
+}
+
+func validHost(s string) bool {
+	u, err := url.Parse("https://" + s)
+	if err != nil || u.Host != s || u.Hostname() == "" || strings.ContainsAny(s, " _") || strings.HasSuffix(s, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		_, err := net.LookupPort("tcp", port)
+		return err == nil
+	}
+	return true
 }

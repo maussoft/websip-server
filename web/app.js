@@ -2,7 +2,7 @@
 
 import { Connection } from './connection.js';
 import {
-  Model, validNumber, spaced, clock, isOutside, outsideId, outsideNumber, validOutside,
+  Model, validNumber, validUsername, typedUsername, clock, isOutside, outsideId, outsideNumber, validOutside,
 } from './model.js';
 import * as courier from './files.js';
 import { CallAudio, canCall } from './audio.js';
@@ -40,19 +40,11 @@ const connection = new Connection(
     hello(m) {
       Object.assign(audio.settings, m.audio);
       server = m;
-      if (model.account && screen !== 'elsewhere') login();
+      model.upgrade(m.server);
+      if (model.account) login();
       else if (screen === 'wait') show('email');
     },
-    message(m) {
-      if (m.type === 'moved') {
-        // Logging in without taking it back says what this device can still
-        // do: move the account here, or start from the email address.
-        connection.stop();
-        connection.start();
-        return;
-      }
-      model.message(m);
-    },
+    message: (m) => model.message(m),
     audio: (buffer) => audio.receive(buffer),
     lost: () => model.lost(),
     taken() {
@@ -79,13 +71,14 @@ const model = new Model({
   net: connection,
   courier: {
     newKeys: courier.newKeys,
-    sendFile: (f) => courier.sendFile({ ...f, url: connection.url.replace(/\/ws$/, '/file') }),
+    sendFile: (f) => courier.sendFile({ ...f, rate: server.fileRate, url: connection.url.replace(/\/ws$/, '/file') }),
     receiveFile: (f) => courier.receiveFile({ ...f, url: connection.url.replace(/\/ws$/, '/file') }),
   },
   on: {
     changed: () => paint(),
     alert,
     saved: (f) => save(f),
+    joined: (d) => toast('You are now logged in on ' + (d.label || 'another device') + ' as well.'),
     call(event) {
       if (event === 'ended') {
         audio.stop();
@@ -104,12 +97,12 @@ const push = new Push(model.device, () => connection.wake());
 
 let screen = 'wait';
 let email = '';
-let elsewhere = null; // how to move the account here, when that is the question
+let confirmed = ''; // the code that was right, while a username is being chosen
 
 function show(name) {
   screen = name;
   document.body.dataset.screen = name;
-  const first = { email: 'email', code: 'code', number: 'first-name' }[name];
+  const first = { email: 'email', code: 'code', username: 'username' }[name];
   if (first) $(first).focus();
   paint();
 }
@@ -135,27 +128,17 @@ function gone(why) {
 async function login() {
   try {
     await model.login();
-    if (screen !== 'number') show('main');
+    show('main');
     push.arrange().then(paint, paint);
   } catch (e) {
     if (e.code === 'login') {
       model.logout();
-      gone('You are logged out here. Confirm your email address to get your number back.');
-    } else if (e.code === 'elsewhere') {
-      askToMove(model.account.number, model.account.email, () => model.login(true));
+      gone('You are logged out here. Confirm your email address to log in again.');
     } else if (e.code !== 'offline') {
       setTimeout(() => { if (connection.open && !model.loggedIn) login(); }, 10000);
       if (screen === 'wait') wait(e.message);
     }
   }
-}
-
-function askToMove(number, address, move) {
-  elsewhere = move;
-  $('elsewhere-number').textContent = spaced(number);
-  $('elsewhere-text').replaceChildren('This number belongs to ', h('strong', {}, address || 'you'), '. It is in use on another device.');
-  problem('elsewhere', '');
-  show('elsewhere');
 }
 
 // busy keeps a button from being pressed twice.
@@ -234,11 +217,15 @@ $('code-form').onsubmit = (e) => {
   if (code.length !== 6) return;
   busy($('code-confirm'), async () => {
     try {
-      await model.confirm(email, code);
+      await model.confirm(email, code, thisDevice());
       entered();
     } catch (err) {
-      if (err.code === 'elsewhere') {
-        askToMove(err.answer.number, email, () => model.confirm(email, code, true));
+      if (err.code === 'no-username') {
+        confirmed = code;
+        $('username').value = '';
+        $('username-take').disabled = true;
+        problem('username', '');
+        show('username');
         return;
       }
       if (err.code !== 'code') {
@@ -252,41 +239,54 @@ $('code-form').onsubmit = (e) => {
   });
 };
 
-// entered is having a number, new or back again.
-function entered() {
-  $('email').value = '';
-  $('first-name').value = model.account.name;
-  problem('number', '');
-  show('number');
+// thisDevice is what this browser is called in the list of devices.
+function thisDevice() {
+  const agent = navigator.userAgent;
+  const first = (all) => (all.find(([, pattern]) => pattern.test(agent)) || [''])[0];
+  const browser = first([['Edge', /Edg/], ['Opera', /OPR/], ['Firefox', /Firefox|FxiOS/], ['Chrome', /Chrome|CriOS/], ['Safari', /Safari/]]);
+  const system = first([['Android', /Android/], ['iPhone', /iPhone/], ['iPad', /iPad/], ['Windows', /Windows/], ['macOS', /Mac OS/], ['Linux', /Linux/]]);
+  return (browser || 'Browser') + (system && ' on ' + system);
 }
 
-$('elsewhere-move').onclick = () => busy($('elsewhere-move'), async () => {
-  try {
-    const confirmed = await elsewhere();
-    elsewhere = null;
-    if (confirmed.key) entered();
-    else show('main');
-    push.arrange().then(paint, paint);
-  } catch (err) {
-    problem('elsewhere', err.code === 'code' ? 'That code does not work any more. Go back and send a new one.' : err.message);
-  }
-});
-$('elsewhere-other').onclick = () => {
-  elsewhere = null;
-  if (model.account) model.logout();
-  show('email');
+// entered is being logged in with a code.
+function entered() {
+  $('email').value = '';
+  confirmed = '';
+  show('main');
+  push.arrange().then(paint, paint);
+}
+
+// wrongUsername says why a username cannot be taken, if it cannot.
+function wrongUsername(name) {
+  if (validUsername(name)) return '';
+  if (name.length < 3 || name.length > 20) return 'A username has 3 to 20 characters.';
+  return /^[a-z]/.test(name) ? 'Use only the letters a to z, digits, - and _.' : 'A username begins with a letter.';
+}
+
+$('username').oninput = () => {
+  const name = typedUsername($('username').value);
+  problem('username', name.length < 3 ? '' : wrongUsername(name));
+  $('username-take').disabled = !!wrongUsername(name);
 };
 
-$('number-form').onsubmit = (e) => {
+$('username-form').onsubmit = (e) => {
   e.preventDefault();
+  const name = typedUsername($('username').value);
+  if (wrongUsername(name)) return;
   // Asked now, because it takes a click and this is the last one there has to be.
   push.ask().catch((err) => console.warn('push:', err.message)).then(paint);
-  const name = $('first-name').value.trim();
-  if (name === model.account.name) {
-    show('main');
-    return;
-  }
-  model.rename(name).then(() => show('main'), (err) => problem('number', err.message));
+  busy($('username-take'), async () => {
+    try {
+      await model.confirm(email, confirmed, thisDevice(), name);
+      entered();
+    } catch (err) {
+      if (err.code === 'code') {
+        show('code');
+        setCode('');
+        problem('code', 'That code does not work any more. Send a new one.');
+      } else problem('username', err.message);
+    }
+  });
 };
 
 $('window-here').onclick = () => {
@@ -296,14 +296,14 @@ $('window-here').onclick = () => {
 
 for (const b of document.querySelectorAll('[data-copy]')) {
   b.onclick = async () => {
-    await navigator.clipboard.writeText(model.account.number);
-    toast('Your number is copied.');
+    await navigator.clipboard.writeText(model.account.username);
+    toast('Your username is copied.');
   };
 }
 for (const b of document.querySelectorAll('[data-share]')) {
   b.hidden = !navigator.share;
   b.onclick = () => navigator.share({
-    text: 'My websip number is ' + spaced(model.account.number), url: location.href,
+    text: 'My websip username is ' + model.account.username, url: location.href,
   }).catch(() => {});
 }
 
@@ -356,17 +356,16 @@ function open(number) {
   if (model.viewing !== number) {
     if (model.viewing) drafts.set(model.viewing, $('text').value);
     $('text').value = drafts.get(number) || '';
-    grow();
     closed = null;
   }
   view = 'chat';
   push.hush('message-' + number).catch(() => {});
   model.view(number);
+  grow(); // only now, because it has no height while the chat is hidden
 }
 
 function paint() {
   if (screen !== 'main' || !model.account) {
-    if (screen === 'number') $('number').textContent = spaced(model.account.number);
     sounds();
     return;
   }
@@ -380,15 +379,13 @@ function paint() {
   $('nobody').hidden = view !== 'contacts';
   $('tab-contacts').setAttribute('aria-current', view === 'contacts' ? 'page' : 'false');
   $('quick-out').hidden = !model.canDialOut();
-  $('quick-number').maxLength = model.canDialOut() ? 40 : 7;
   $('tab-settings').setAttribute('aria-current', view === 'settings' ? 'page' : 'false');
 
-  $('me-name').textContent = model.account.name || 'websip';
-  $('me-number').textContent = spaced(model.account.number);
+  $('me-number').textContent = model.account.username;
   $('me-dot').classList.toggle('on', model.loggedIn);
   $('me-state').textContent = model.loggedIn ? 'Online' : 'Connecting…';
   $('my-dot').classList.toggle('on', model.loggedIn);
-  $('my-text').textContent = model.loggedIn ? spaced(model.account.number) : 'Connecting…';
+  $('my-text').textContent = model.loggedIn ? model.account.username : 'Connecting…';
 
   paintPeople();
   paintPush();
@@ -411,8 +408,7 @@ function paintPeople() {
   const chats = [...model.chats.values()].sort((a, b) => b.at - a.at).map((c) => c.number).filter(there);
   const rest = model.contacts.map((c) => c.number).filter((n) => !model.chats.has(n) && there(n)).sort(byName);
   const q = $('search').value.trim().toLowerCase();
-  const digits = q.replace(/\s/g, '');
-  const wanted = (n) => !q || model.name(n).toLowerCase().includes(q) || n.includes(digits);
+  const wanted = (n) => !q || model.name(n).toLowerCase().includes(q) || model.label(n).toLowerCase().includes(q);
   const groups = [
     ['Open chats', chats],
     ['Online', rest.filter((n) => model.online.has(n))],
@@ -429,7 +425,7 @@ function paintPeople() {
   ]));
   if (!groups.length) {
     list.append(h('p', { role: 'status' }, q ? 'No contacts found' :
-      'Nobody here yet. Add somebody by their number, or give them yours.'));
+      'Nobody here yet. Add somebody by their username, or give them yours.'));
   }
   list.scrollTop = scroll;
   if (focused) {
@@ -448,7 +444,7 @@ function person(number) {
   isOutside(number) ? icon('call') : h('i', { className: 'dot' + (model.online.has(number) ? ' on' : '') }),
   h('span', { className: 'name' }, name),
   chat && chat.unread ? h('span', { className: 'count', role: 'img', 'aria-label': chat.unread + ' unread' }, String(chat.unread)) : '',
-  name === spaced(number) ? '' : h('span', { className: 'num' }, spaced(number)));
+  name === model.label(number) ? '' : h('span', { className: 'num' }, model.label(number)));
   b.dataset.number = number;
   return b;
 }
@@ -512,7 +508,7 @@ function paintChat() {
   const them = model.short(number);
 
   $('chat-name').textContent = model.name(number);
-  $('chat-state').replaceChildren(h('span', { className: 'mono' }, spaced(number)),
+  $('chat-state').replaceChildren(h('span', { className: 'mono' }, model.label(number)),
     blocked ? ' · blocked' : isOutside(number) ? ' · outside line' : contact ? (model.online.has(number) ? ' · online' : ' · offline') : '');
   $('chat-call').hidden = !!call || blocked;
   $('chat-call').disabled = !model.loggedIn || (isOutside(number) && !model.canDialOut());
@@ -545,7 +541,7 @@ function paintChat() {
 function paintItems(number, items) {
   if (model.blocked.has(number)) {
     return [h('div', { className: 'empty', role: 'status' }, h('b', {}, model.short(number) + ' is blocked'),
-      'They cannot call you or send you anything, and have not been told. You can find them under Blocked numbers in Settings.', h('br'),
+      'They cannot call you or send you anything, and have not been told. You can find them under Blocked people in Settings.', h('br'),
       h('button', { onclick: () => model.block(number, false).then(() => $('text').focus(), (e) => toast(e.message)) }, 'Unblock'))];
   }
   if (closed === number) {
@@ -592,7 +588,7 @@ function paintItem(number, item, lastDelivered) {
     } else if (item.state === 'delivered' && lastDelivered) status = h('div', { className: 'status' }, 'Delivered');
   }
   return h('div', { className: 'item' + (item.mine ? ' mine' : '') }, at, h('div', { className: 'grow' },
-    h('span', { className: 'by' }, item.mine ? model.account.name || 'You' : model.short(number)),
+    h('span', { className: 'by' }, item.mine ? 'You' : model.short(number)),
     item.kind === 'file' ? paintFile(number, item) : h('div', { className: 'text' }, item.text),
     item.kind === 'file' && item.stage !== 'offered' ? '' : status));
 }
@@ -845,7 +841,7 @@ function sounds() {
   const { dataset } = document.body;
   if (incoming) {
     const name = model.name(call.number);
-    const number = spaced(call.number);
+    const number = model.label(call.number);
     dataset.ringing = name === number ? number : name + ' (' + number + ')';
     dataset.ringingOn = isOutside(call.number) ? 'Outside line' : '';
   } else {
@@ -963,7 +959,11 @@ $('chat-block').onclick = $('stranger-block').onclick = () => askToBlock(model.v
 function grow() {
   const t = $('text');
   t.style.height = 'auto';
-  t.style.height = Math.min(t.scrollHeight + 2, 132) + 'px';
+  const height = t.scrollHeight + 2; // the border
+  t.style.height = Math.min(height, 132) + 'px';
+  // Hidden until it is full, because scrollHeight is rounded and what is lost by
+  // that would be something to scroll.
+  t.style.overflowY = height > 132 ? 'auto' : 'hidden';
 }
 $('text').oninput = () => {
   grow();
@@ -995,23 +995,35 @@ $('chat-who').onclick = () => {
   const number = model.viewing;
   const contact = model.contact(number);
   const name = h('input', {
-    value: contact ? contact.name : '', placeholder: (contact && contact.theirs) || 'Optional', maxLength: 64,
+    value: contact ? contact.name : '', placeholder: 'Optional', maxLength: 64,
     autocomplete: 'off', 'aria-label': 'Name for this contact',
   });
   ask({
-    title: spaced(number),
-    text: contact ? 'The name is only for you.' : 'Add this number to your contacts. The name is only for you.',
+    title: model.label(number),
+    text: contact ? 'The name is only for you.' : 'Add this person to your contacts. The name is only for you.',
     body: [name,
       contact ? h('button', { value: 'x', onclick: () => model.removeContact(number) }, 'Remove from contacts') : ''].filter(Boolean),
     buttons: [['Cancel', ''], [contact ? 'Save' : 'Add', 'primary', () => model.saveContact(number, name.value)]],
   });
 };
 
-// wrongNumber says why a number cannot be added, if it cannot.
-function wrongNumber(number) {
-  if (!validNumber(number)) return 'A websip number has 6 digits, and does not begin with a zero.';
-  if (number === model.account.number) return 'This is your own number.';
-  return '';
+// wrongPerson says why nobody can be looked up by what was typed, if that is so.
+// A number will do as well, and so does a username of six digits: those are from
+// before they were chosen.
+function wrongPerson(who) {
+  if (who === model.account.username || who === model.account.number) return 'That is you.';
+  return validNumber(who) || /^\d{6}$/.test(who) ? '' : wrongUsername(who);
+}
+
+// find is whose number goes with what was typed.
+async function find(who) {
+  try {
+    const number = await model.lookup(who);
+    if (number === model.account.number) throw new Error('That is you.');
+    return number;
+  } catch (err) {
+    throw err.code === 'number' ? new Error('There is nobody called ' + who + ' here.') : err;
+  }
 }
 
 $('search').oninput = () => paintPeople();
@@ -1023,16 +1035,18 @@ $('add-toggle').onclick = () => {
 };
 $('quick-add').onsubmit = (e) => {
   e.preventDefault();
-  const number = $('quick-number').value.replace(/\s/g, '');
-  const wrong = wrongNumber(number);
+  const who = typedUsername($('quick-number').value);
+  const wrong = wrongPerson(who);
   if (wrong) {
     toast(wrong);
     return;
   }
-  $('quick-number').value = '';
-  $('add-toggle').click();
-  if (!model.contact(number)) model.saveContact(number, '');
-  open(number);
+  busy($('quick-add'), () => find(who).then((number) => {
+    $('quick-number').value = '';
+    $('add-toggle').click();
+    if (!model.contact(number)) model.saveContact(number, '');
+    open(number);
+  }, (err) => toast(err.message)));
 };
 
 $('quick-out').onclick = () => {
@@ -1047,11 +1061,11 @@ $('quick-out').onclick = () => {
   dial(outsideId(number));
 };
 
-let adding = '';
-let addOutside = false; // the number is for the telephone network
+let adding = ''; // the phone number, when it is one
+let addOutside = false; // it is for the telephone network
 
 function setAdding(digits) {
-  adding = digits.slice(0, addOutside ? 32 : 6);
+  adding = digits.slice(0, 32);
   paintAdding();
 }
 
@@ -1062,34 +1076,35 @@ function paintAdding() {
   $('add-outside').setAttribute('aria-checked', String(addOutside));
   $('add-title').textContent = addOutside ? 'Call a phone number' : 'Add a contact';
   $('add-text').textContent = addOutside ? 'This goes over your outside line. Your provider charges you for it.' :
-    'Type their 6-digit websip number. You see each other online once you have both added each other.';
-  $('add-cells').hidden = addOutside;
-  $('add-dialled').hidden = !addOutside;
+    'Type their username. You see each other online once you have both added each other.';
+  $('add-field').hidden = addOutside;
+  $('add-dialled').hidden = $('add-keys').hidden = !addOutside;
   $('add-dialled').textContent = adding;
   $('add-save').textContent = addOutside ? 'Call' : 'Add contact';
-  $('add-plus').hidden = !addOutside;
-  $('add-gap').hidden = addOutside;
-  if (addOutside) {
-    $('add-hint').hidden = $('add-name-field').hidden = true;
-    $('add-save').disabled = !validOutside(adding);
-    return;
-  }
-  cells($('add-cells'), adding);
-  const left = 6 - adding.length;
-  const wrong = left ? '' : wrongNumber(adding);
-  $('add-hint').textContent = wrong || left + ' more digit' + (left === 1 ? '' : 's');
-  $('add-hint').hidden = !left && !wrong;
-  $('add-name-field').hidden = !!left || !!wrong;
-  $('add-save').disabled = !!left || !!wrong;
+  $('add-save').disabled = addOutside ? !validOutside(adding) : !!wrongPerson(typedUsername($('add-username').value));
 }
-$('add-keys').append(...['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '+', '0', '⌫'].map((k) => (k === '' ? h('span', { id: 'add-gap' }) : h('button', {
-  type: 'button', id: k === '+' ? 'add-plus' : '', className: k === '⌫' ? 'plain' : '', 'aria-label': k === '⌫' ? 'Delete digit' : k,
+
+function startAdding(outside) {
+  addOutside = outside;
+  $('add-username').value = '';
+  problem('add', '');
+  setAdding('');
+  if (!outside) $('add-username').focus();
+}
+
+$('add-keys').append(...['1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '0', '⌫'].map((k) => h('button', {
+  type: 'button', className: k === '⌫' ? 'plain' : '', 'aria-label': k === '⌫' ? 'Delete digit' : k,
   onclick: () => setAdding(k === '⌫' ? adding.slice(0, -1) : adding + k),
-}, k))));
-$('add-websip').onclick = () => { addOutside = false; setAdding(''); };
-$('add-outside').onclick = () => { addOutside = true; setAdding(''); };
-$('add-open').onclick = () => { addOutside = false; setAdding(''); $('add-name').value = ''; go('add'); };
+}, k)));
+$('add-websip').onclick = () => startAdding(false);
+$('add-outside').onclick = () => startAdding(true);
+$('add-open').onclick = () => { go('add'); startAdding(false); };
 $('add-close').onclick = () => go('contacts');
+$('add-username').oninput = () => {
+  const who = typedUsername($('add-username').value);
+  problem('add', who.length < 3 ? '' : wrongPerson(who));
+  paintAdding();
+};
 $('add').onsubmit = (e) => {
   e.preventDefault();
   if (addOutside) {
@@ -1098,13 +1113,16 @@ $('add').onsubmit = (e) => {
     dial(outsideId(adding));
     return;
   }
-  if (wrongNumber(adding)) return;
-  model.saveContact(adding, $('add-name').value);
-  open(adding);
+  const who = typedUsername($('add-username').value);
+  if (wrongPerson(who)) return;
+  busy($('add-save'), () => find(who).then((number) => {
+    if (!model.contact(number)) model.saveContact(number, '');
+    open(number);
+  }, (err) => problem('add', err.message)));
 };
 addEventListener('keydown', (e) => {
-  if (view !== 'add' || screen !== 'main' || e.target === $('add-name') || e.ctrlKey || e.metaKey) return;
-  if (addOutside ? /^[\d+*#]$/.test(e.key) : /^\d$/.test(e.key)) setAdding(adding + e.key);
+  if (view !== 'add' || screen !== 'main' || !addOutside || e.ctrlKey || e.metaKey) return;
+  if (/^[\d+*#]$/.test(e.key)) setAdding(adding + e.key);
   if (e.key === 'Backspace') setAdding(adding.slice(0, -1));
 });
 
@@ -1114,7 +1132,8 @@ let cameFrom = null; // the chat to go back to
 
 function openSettings() {
   cameFrom = model.viewing;
-  $('set-name').value = model.account.name;
+  $('set-name').value = '';
+  problem('set-name', '');
   $('block-number').value = '';
   problem('block', '');
   unfolded = false;
@@ -1142,9 +1161,10 @@ function paintSettings() {
   $('line-disc').classList.toggle('good', model.canDialOut());
   $('line-title').textContent = title;
   $('line-sub').textContent = sub.replace(/^sip:/, '');
-  $('set-number').textContent = spaced(model.account.number);
+  $('set-number').textContent = model.account.username;
   $('set-email').textContent = model.account.email;
-  $('name-save').hidden = $('set-name').value.trim() === model.account.name;
+  $('name-save').hidden = !$('set-name').value.trim();
+  paintDevices();
   const state = push.state();
   $('set-push-text').textContent = {
     on: 'You are told about calls and messages when this page is closed.',
@@ -1157,6 +1177,35 @@ function paintSettings() {
   $('set-push').textContent = { on: 'Test', ask: 'Turn on', failed: 'Try again' }[state] || '';
 }
 
+// ---- where the account is logged in ----
+
+let devicesShown = '';
+
+function paintDevices() {
+  if (devicesShown === JSON.stringify(model.devices)) return;
+  devicesShown = JSON.stringify(model.devices);
+  $('devices').replaceChildren(...model.devices.map((d) => {
+    const name = d.label || 'Unknown device';
+    return h('div', { className: 'row' },
+      h('span', { className: 'grow' }, name, h('small', {}, d.here ? 'This device' :
+        'Last logged in on ' + new Date(d.seen).toLocaleDateString([], { day: 'numeric', month: 'long', timeZone: 'UTC' }))),
+      h('button', { type: 'button', className: 'link', 'aria-label': 'Log out on ' + name, onclick: () => askToLogOut(d, name) }, 'Log out'));
+  }));
+}
+
+function askToLogOut(d, name) {
+  ask({
+    title: d.here ? 'Log out here?' : 'Log out on ' + name + '?',
+    text: d.here ? 'Your contacts and open chats are removed from this device. Your email address gets you back in.' :
+      'A call on that device ends. It takes a code from your email address to log in there again.',
+    buttons: [['Cancel', ''], ['Log out', 'danger', () => model.removeDevice(d).then(() => {
+      if (!d.here) return;
+      go('contacts');
+      gone('You are logged out.');
+    }, (err) => toast(err.message))]],
+  });
+}
+
 // ---- another email address ----
 
 let nextEmail = ''; // where the code went
@@ -1167,7 +1216,7 @@ function emailStep(address) {
   $('new-email-field').hidden = !!address;
   $('new-code-field').hidden = !address;
   $('email-text').textContent = address ? 'We sent a code of 6 letters to ' + address + '. It works for 15 minutes.' :
-    'Your number stays the same. You need this address to get it back, and nobody else sees it. We tell your old address that it was changed.';
+    'Your username stays the same. You need this address to log in on a new device, and nobody else sees it. We tell your old address that it was changed.';
   $('new-code').value = '';
   $('email-back').textContent = address ? 'Change address' : 'Cancel';
   $('email-next').textContent = address ? 'Confirm' : 'Send code';
@@ -1207,12 +1256,12 @@ $('change-email-form').onsubmit = (e) => {
       toast('Your email address is changed.');
     } catch (err) {
       problem('new-email', err.code === 'mail' ? noMail : err.code === 'code' ? wrongCode(err.answer.left) :
-        err.code === 'taken' ? 'That address has a websip number of its own.' : err.message);
+        err.code === 'taken' ? 'That address has an account of its own.' : err.message);
     }
   });
 };
 
-// ---- blocked numbers ----
+// ---- blocked people ----
 
 let unfolded = false; // whether a window shows them, under their row
 let listed = '';
@@ -1235,13 +1284,13 @@ function paintBlocked() {
   $('blocked-here').hidden = !unfolded;
   if (wide.matches) $('open-blocked').setAttribute('aria-expanded', String(unfolded));
   else $('open-blocked').removeAttribute('aria-expanded');
-  const all = [...model.blocked].map((n) => [n, model.name(n) === spaced(n) ? '' : model.name(n)]);
+  const all = [...model.blocked].map((n) => [n, model.name(n) === model.label(n) ? '' : model.name(n), model.label(n)]);
   if (listed === JSON.stringify(all)) return;
   listed = JSON.stringify(all);
-  $('blocked-list').replaceChildren(...all.map(([n, name]) => h('div', { className: 'row' },
-    h('span', { className: 'name' }, name || 'Unknown'), h('span', { className: 'mono' }, spaced(n)),
+  $('blocked-list').replaceChildren(...all.map(([n, name, label]) => h('div', { className: 'row' },
+    h('span', { className: 'name' }, name || label), name ? h('span', { className: 'mono' }, label) : '',
     h('button', {
-      type: 'button', className: 'link', 'aria-label': 'Unblock ' + (name || spaced(n)),
+      type: 'button', className: 'link', 'aria-label': 'Unblock ' + (name || label),
       onclick: () => model.block(n, false).catch((e) => toast(e.message)),
     }, 'Unblock'))), all.length ? '' : h('div', { className: 'row dim', role: 'status' }, 'Nobody is blocked.'));
 }
@@ -1253,26 +1302,27 @@ $('open-blocked').onclick = () => {
 };
 $('blocked-back').onclick = () => go('settings');
 
-const toBlock = () => $('block-number').value.replace(/\s/g, '');
+const toBlock = () => typedUsername($('block-number').value);
 $('block-number').oninput = () => {
-  const number = toBlock();
-  const wrong = wrongNumber(number);
-  problem('block', number.length < 6 ? '' : wrong);
+  const who = toBlock();
+  const wrong = wrongPerson(who);
+  problem('block', who.length < 3 ? '' : wrong);
   $('block-add').disabled = !!wrong;
 };
 $('block-form').onsubmit = (e) => {
   e.preventDefault();
-  const number = toBlock();
-  if (wrongNumber(number)) return;
+  const who = toBlock();
+  if (wrongPerson(who)) return;
   const added = () => {
     $('block-number').value = '';
     $('block-add').disabled = true;
   };
   // With a chat there is something to lose, and that is asked first.
-  if (model.chats.has(number)) {
+  busy($('block-add'), () => find(who).then((number) => {
+    if (!model.chats.has(number)) return block(number).then(added);
     added();
     askToBlock(number);
-  } else block(number).then(added, (err) => problem('block', err.message));
+  }).catch((err) => problem('block', err.message)));
 };
 
 // ---- the outside line ----
@@ -1390,14 +1440,25 @@ async function turnOnPush() {
 }
 $('push-on').onclick = $('set-push').onclick = turnOnPush;
 
-$('set-name').oninput = () => paintSettings();
+$('set-name').oninput = () => {
+  const name = typedUsername($('set-name').value);
+  problem('set-name', name.length < 3 ? '' : wrongUsername(name));
+  $('name-save').disabled = !!wrongUsername(name);
+  paintSettings();
+};
 $('name-form').onsubmit = (e) => {
   e.preventDefault();
-  model.rename($('set-name').value).then(() => toast('Saved.'), (err) => toast(err.message));
+  const name = typedUsername($('set-name').value);
+  if (wrongUsername(name)) return;
+  busy($('name-save'), () => model.rename(name).then(() => {
+    $('set-name').value = '';
+    paintSettings();
+    toast('You are called ' + name + ' now.');
+  }, (err) => problem('set-name', err.message)));
 };
 $('set-delete').onclick = () => ask({
   title: 'Delete your account?',
-  text: 'You lose the number ' + spaced(model.account.number) + ', your contacts and your open chats. This cannot be undone.',
+  text: 'You lose the username ' + model.account.username + ', your contacts and your open chats. This cannot be undone.',
   buttons: [['Cancel', ''], ['Delete account', 'danger', () => model.deleteAccount().then(
     () => { go('contacts'); gone('Your account is deleted.'); }, (e) => toast(e.message))]],
 });

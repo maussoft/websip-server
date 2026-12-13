@@ -229,27 +229,27 @@ func TestALineLastsAsLongAsSomebodyCanBeReached(t *testing.T) {
 	}
 }
 
-func TestALineBelongsToTheNumber(t *testing.T) {
+func TestALineBelongsToTheAccount(t *testing.T) {
 	p, net, l := withLine(t)
 
 	a, _ := p.accounts.Get(p.alice.number)
 	if a.Line == nil || a.Line.Password != "secret" {
 		t.Fatal("the line was not stored")
 	}
-	tablet := p.connect()
-	m := login(p.alice.number, p.alice.key, "cccccccccccccccc")
-	m["move"] = true
-	got := tablet.ok(m)["line"].(map[string]any)
+	tablet, answer := p.another(p.alice, "cccccccccccccccc")
+	p.alice.expect(map[string]any{"type": "account"})
+	got := answer["line"].(map[string]any)
 	if got["state"] != "registered" || strings.Contains(strings.ToLower(fmt.Sprint(got)), "secret") {
 		t.Errorf("the new device got %v", got)
 	}
 	if l.isClosed() || net.line(1) != nil {
-		t.Error("moving touched the line")
+		t.Error("another device touched the line")
 	}
 
 	tablet.refused("line", map[string]any{"type": "line-set", "account": "nonsense"})
 	tablet.ok(map[string]any{"type": "line-set", "account": "sip:outbound@x"})
 	tablet.expect(map[string]any{"type": "line", "state": "outbound"})
+	p.alice.expect(map[string]any{"type": "line", "state": "outbound"})
 	if !l.isClosed() {
 		t.Error("the old line is still open")
 	}
@@ -257,6 +257,9 @@ func TestALineBelongsToTheNumber(t *testing.T) {
 	tablet.quiet()
 
 	tablet.ok(map[string]any{"type": "line-remove"})
+	if got := p.alice.next(); got["type"] != "line" || got["address"] != nil {
+		t.Errorf("the other device was told %v", got)
+	}
 	if a, _ := p.accounts.Get(p.alice.number); a.Line != nil || !net.line(1).isClosed() {
 		t.Error("the line is still there")
 	}
@@ -269,7 +272,7 @@ func TestAfterARestartOnlyTheLinesOfWhoCanBeWokenOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	var loaded []Account
-	after := NewAccounts(0, nil)
+	after := NewAccounts("100", 0, nil)
 	if err := json.Unmarshal(saved, &loaded); err != nil {
 		t.Fatal(err)
 	}

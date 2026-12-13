@@ -180,7 +180,10 @@ func (s *Store) evict() {
 // so it carries the caller id and the phone and not one thing more.
 type Notice struct {
 	Phone string `json:"phone"`
-	// Name and Number are the caller: who this call is from.
+	// Name and Number are who this is from. Name is their username if they have
+	// an account here. Number is the telephone number of a caller from outside,
+	// or with Message the account, which is there to tell people apart and is
+	// not shown.
 	Name   string `json:"name,omitempty"`
 	Number string `json:"number,omitempty"`
 	// To is the account the call came in on: which of this telephone's lines
@@ -192,7 +195,7 @@ type Notice struct {
 	// worker can say what it is rather than announcing a call that is not
 	// coming.
 	Test bool `json:"test,omitempty"`
-	// Message marks one that is not about a call: Name and Number have written.
+	// Message marks one that is not about a call: Name has written.
 	// What they wrote is not in it, because the operating system may keep it.
 	Message bool `json:"message,omitempty"`
 }
@@ -265,12 +268,12 @@ func (r *Ringer) Ring(phone, name, number, to string) int {
 }
 
 // Message notifies a phone that somebody has written, and not what.
-func (r *Ringer) Message(phone, name, number string) int {
+func (r *Ringer) Message(phone, number, username string) int {
 	subs := r.store.List(phone)
 	if len(subs) == 0 {
 		return 0
 	}
-	r.background(phone, Notice{Phone: phone, Name: name, Number: number, URL: "/", Message: true}, subs)
+	r.background(phone, Notice{Phone: phone, Name: username, Number: number, URL: "/", Message: true}, subs)
 	return len(subs)
 }
 
@@ -312,7 +315,7 @@ func (r *Ringer) deliver(ctx context.Context, phone string, notice Notice, subs 
 	}
 	if notice.Message {
 		// One per sender, and never in the place of a call.
-		opt = Options{TTL: messageTTL, Urgency: "high", Topic: topicFor("message" + notice.Number)}
+		opt = Options{TTL: messageTTL, Urgency: "high", Topic: "message" + notice.Number}
 	}
 
 	var mu sync.Mutex

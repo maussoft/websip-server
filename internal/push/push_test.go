@@ -765,7 +765,7 @@ func TestAMessageIsAnnouncedWithoutWhatItSays(t *testing.T) {
 	store := NewStore(4, 4)
 	ringer := NewRinger(NewSender(key, "", &http.Client{}), store, 20*time.Second, quietLogger())
 	store.Add("k7f3-9q2m-x4bt", vectorSub(srv.URL))
-	if n := ringer.Message("k7f3-9q2m-x4bt", "Mara", "482913"); n != 1 {
+	if n := ringer.Message("k7f3-9q2m-x4bt", "100482913", "mara_de-wit"); n != 1 {
 		t.Errorf("told %d browsers", n)
 	}
 	s := <-got
@@ -773,10 +773,10 @@ func TestAMessageIsAnnouncedWithoutWhatItSays(t *testing.T) {
 	if err := json.Unmarshal(open(t, uaPriv, mustDecode(t, vectorAuth), s.body), &notice); err != nil {
 		t.Fatal(err)
 	}
-	if !notice.Message || notice.Name != "Mara" || notice.Number != "482913" {
+	if !notice.Message || notice.Name != "mara_de-wit" || notice.Number != "100482913" {
 		t.Errorf("the notice is %+v", notice)
 	}
-	if s.ttl != "86400" || s.topic != "message482913" {
+	if s.ttl != "86400" || s.topic != "message100482913" {
 		t.Errorf("kept for %s under %s", s.ttl, s.topic)
 	}
 }

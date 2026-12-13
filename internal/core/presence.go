@@ -21,7 +21,7 @@ func (h *Hub) watch(s *session, m *request) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.sessions[s.number] != s {
+	if !h.here(s) {
 		return
 	}
 	was := s.watch
@@ -40,31 +40,43 @@ func (h *Hub) watch(s *session, m *request) {
 }
 
 // visible reports whether viewer may see that target is online. It takes both
-// to have the other as a contact, or anybody could follow when every number on
-// the server is awake. The caller holds mu.
-func (h *Hub) visible(viewer, target string) bool {
-	v, t := h.sessions[viewer], h.sessions[target]
-	return v != nil && t != nil && v.watch[target] && t.watch[viewer] &&
-		!h.accounts.HasBlocked(target, viewer)
+// to have the other as a contact, or anybody could follow when everybody on the
+// server is awake. Contacts are kept on a device, so for the target one that is
+// connected has to have them. The caller holds mu.
+func (h *Hub) visible(viewer *session, target string) bool {
+	if !viewer.watch[target] || h.accounts.HasBlocked(target, viewer.number) {
+		return false
+	}
+	for _, t := range h.sessions[target] {
+		if t.watch[viewer.number] {
+			return true
+		}
+	}
+	return false
 }
 
-// refresh tells viewer about target, if what it was told last no longer holds.
-// The caller holds mu.
+// refresh tells the devices of viewer about target, if what they were told last
+// no longer holds. The caller holds mu.
 func (h *Hub) refresh(viewer, target string) {
-	v := h.sessions[viewer]
-	if v == nil {
-		return
+	for _, v := range h.sessions[viewer] {
+		now := h.visible(v, target)
+		if now == v.shown[target] {
+			continue
+		}
+		if now {
+			v.shown[target] = true
+		} else {
+			delete(v.shown, target)
+		}
+		m := map[string]any{"type": "presence", "number": target, "online": now}
+		if now {
+			// It may have another one since this client last saw it. Only here,
+			// because an answer to any list of numbers would give away who is
+			// behind all of them.
+			m["username"] = h.accounts.Username(target)
+		}
+		v.send(m)
 	}
-	now := h.visible(viewer, target)
-	if now == v.shown[target] {
-		return
-	}
-	if now {
-		v.shown[target] = true
-	} else {
-		delete(v.shown, target)
-	}
-	v.send(map[string]any{"type": "presence", "number": target, "online": now})
 }
 
 // blocked brings everything in line after number changed its mind about other.
@@ -76,7 +88,11 @@ func (h *Hub) blocked(number, other string) {
 		h.endFiles(number, other)
 	}
 	if h.sessions[number] != nil {
-		h.ready(other, number)
+		for from := range h.waiting[number] {
+			if from.number == other {
+				h.ready(from, number)
+			}
+		}
 	}
 	c := h.calls[number]
 	if c == nil || c.other(number) != other || !h.accounts.HasBlocked(number, other) {

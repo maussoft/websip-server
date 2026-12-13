@@ -1,8 +1,8 @@
 # websip-server
 
-Calls, chat and files between people who have a number here. You confirm an
-email address and get a six digit number, which is all that others need to call
-you or write to you. Whoever brings a SIP account of their own can call ordinary
+Calls, chat and files between people who have an account here. You confirm an
+email address and choose a username, which is all that others need to call you or
+write to you. You can be logged in on several devices at once. Whoever brings a SIP account of their own can call ordinary
 phone numbers with it as well.
 
 The page at `/` is the client, and this server is everything behind it. What the
@@ -48,24 +48,39 @@ read the file it is in.
 
 ### Mail
 
-A number takes an email address that was confirmed with a code. The codes are
+An account takes an email address that was confirmed with a code. The codes are
 mailed through [Resend](https://resend.com): verify your domain there, make an
 API key that may only send, and put it in the settings as `resend-key`.
 `-mail-from` is the address the mail is from, on that domain. Without the key
-nobody can get a number.
+nobody can get an account or log in on a new device.
 
 Resend sees the email addresses and the codes, and keeps a log of what it sent.
 
+### Servers
+
+Every account has a number behind its username: three digits for the server and
+six random ones. Nobody is shown it. `-server-id` (100) is those three digits.
+Give each server its own, choose it before there are accounts and do not change
+it.
+
+`-server-list` is for servers that will work together one day:
+
+    server-list = 100=websip.example.com, 101=chat.example.org
+
+It is checked at the start and not used, because there is no federation yet.
+[FEDERATION.md](FEDERATION.md) says what has to be solved first.
+
 ### Limits
 
-`-max-accounts` (1000) is how many numbers there can be, and `-mint-rate` (10)
-how many one network address may be given in a minute. An IPv6 /64 counts as one
+`-max-accounts` (1000) is how many accounts there can be, and `-mint-rate` (10)
+how many one network address may make in a minute. An IPv6 /64 counts as one
 address. Behind a proxy on the same machine the address comes from the last
 entry in `X-Forwarded-For`, which Apache adds by itself; from anywhere else that
 header is ignored.
 
 `-max-file` is the largest file that is passed on, in MB, 1024 unless said
-otherwise and 0 for no files at all. `-max-subscribed` (10000) is how many
+otherwise and 0 for no files at all. `-file-rate` (1000) is how fast each file is
+passed on at most, in kbit/s, so that files leave room for calls. 0 is no limit. `-max-subscribed` (10000) is how many
 devices' notification subscriptions are remembered. It is there because a
 subscription costs an unauthenticated POST, which nothing else limits.
 
@@ -79,7 +94,7 @@ For the outside lines: `-outside=false` turns them off. `-sip-rtp` sets the UDP
 port range their audio runs on (`40000-40200`), and `-sip-host` overrides the
 address advertised to the provider, for the cases where it cannot be worked out.
 `-outside-local` lets a line connect to a private address, such as a PBX on your
-own network. Anybody with a number can then make the server connect to machines
+own network. Anybody with an account can then make the server connect to machines
 there.
 
 ### Notifications
@@ -102,8 +117,8 @@ and is not given the key. It does hand out the public keys, so that is no
 protection against somebody who changes the server. Both have to be online.
 Calls and messages are not encrypted end to end.
 
-The server keeps the accounts: number, email address, name, blocked numbers,
-outside line, and how to notify the device. They are in `state.json`, in the
+The server keeps the accounts: number, username, email address, blocked people,
+outside line, and the devices with how to notify them. They are in `state.json`, in the
 unit's `StateDirectory` under systemd and in the working directory otherwise. It
 is replaced atomically, mode 0600, and an account is written there before it is
 handed out. The accounts exist nowhere else, so back that file up.
@@ -214,8 +229,8 @@ written.
     main.go              options, routing, TLS
     config.go            the options from a file
     core.go              the core on a WebSocket, its part of the state, the mail
-    internal/core        numbers, presence, chat, files and calls, without SIP
-    internal/outside     a SIP account as the outside line of a number
+    internal/core        accounts, presence, chat, files and calls, without SIP
+    internal/outside     a SIP account as the outside line of an account
     internal/mail        sending the codes that confirm an email address
     internal/push        Web Push, so a call can reach a page nobody has open
     internal/state       the state file
@@ -277,7 +292,7 @@ and there is no second approach to fall back on.
 
 ## The outside line
 
-A SIP account at a provider can be attached to a number under Settings. Calls to
+A SIP account at a provider can be attached to an account under Settings. Calls to
 and from the telephone network then go over it. The server registers the account
 and holds the registration while its owner is away, as long as there is a
 notification subscription to bring them back with.

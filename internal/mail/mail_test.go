@@ -55,10 +55,10 @@ func TestACodeIsMailed(t *testing.T) {
 
 func TestAnOldAddressIsTold(t *testing.T) {
 	s, got := resend(t, 200, `{"id":"49a3999c"}`)
-	if err := s.SendChanged("mara@example.com", "482913"); err != nil {
+	if err := s.SendChanged("mara@example.com", "mara"); err != nil {
 		t.Fatal(err)
 	}
-	if got.To[0] != "mara@example.com" || !strings.Contains(got.Text, "The websip number 482913 has another email address now.\n") {
+	if got.To[0] != "mara@example.com" || !strings.Contains(got.Text, "The websip account mara has another email address now.\n") {
 		t.Errorf("asked to send %+v", got)
 	}
 }

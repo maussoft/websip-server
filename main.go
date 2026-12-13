@@ -1,5 +1,5 @@
 // Command websip-server serves a messenger and is the server behind it: calls,
-// chat and files between people who have a number here, and calls to the
+// chat and files between people who have an account here, and calls to the
 // telephone network for whoever brings a SIP account.
 //
 // A client has one WebSocket to this process, with another for each file. The
@@ -77,8 +77,10 @@ func main() {
 	selfTLS := flag.Bool("tls", false, "serve https with a self-signed certificate generated at startup")
 	tlsHosts := flag.String("tls-hosts", "localhost,127.0.0.1,::1", "comma separated names and IPs to put in the self-signed certificate")
 	maxSubscribed := flag.Int("max-subscribed", 10000, "how many devices to remember notification subscriptions for; this one is fed by unauthenticated posts, so it is bounded")
-	maxAccounts := flag.Int("max-accounts", 1000, "how many numbers may be given out in total, 0 for no limit")
-	mintRate := flag.Int("mint-rate", 10, "how many numbers one network address may be given per minute")
+	serverID := flag.String("server-id", "100", "three digits that tell this server from others, which every number given out here begins with; choose it before there are accounts and do not change it")
+	serverList := flag.String("server-list", "", "comma separated servers to federate with, each as id=host, such as 101=chat.example.com; they are checked and not used yet")
+	maxAccounts := flag.Int("max-accounts", 1000, "how many accounts there may be in total, 0 for no limit")
+	mintRate := flag.Int("mint-rate", 10, "how many accounts one network address may make per minute")
 	bitrate := flag.Int("bitrate", 16000, "Opus bitrate in bits per second")
 	frameMs := flag.Int("frame-ms", 20, "Opus frame duration in milliseconds")
 	sipPorts := flag.String("sip-rtp", "40000-40200", "UDP port range for the audio of outside lines")
@@ -88,10 +90,11 @@ func main() {
 	pushKey := flag.String("push-key", defaultKeyPath(), "file holding the VAPID keypair, generated on first use")
 	pushSubject := flag.String("push-subject", "", "contact address for the VAPID token, a mailto: or https: url; empty uses the site the browser subscribed on")
 	pushLocal := flag.Bool("push-local", false, "allow push endpoints on private addresses, for a push service on a test bench")
-	outsideLines := flag.Bool("outside", true, "let people attach a SIP account of their own to their number, to call the telephone network")
+	outsideLines := flag.Bool("outside", true, "let people attach a SIP account of their own to their account, to call the telephone network")
 	outsideLocal := flag.Bool("outside-local", false, "allow such an account on a private address, for a PBX on your own network")
+	fileRate := flag.Int("file-rate", 1000, "how fast each file is passed on at most, in kbit/s, so that files leave room for calls; 0 for no limit")
 	maxFile := flag.Int64("max-file", 1024, "largest file people may send each other, in megabytes, 0 for none")
-	resendKey := flag.String("resend-key", "", "key for the Resend API, to mail codes with; without one nobody can get a number; only in the -config file")
+	resendKey := flag.String("resend-key", "", "key for the Resend API, to mail codes with; without one nobody can log in on a new device; only in the -config file")
 	mailFrom := flag.String("mail-from", "", "address the codes are sent from, such as \"websip <no-reply@example.com>\"")
 	if err := parseSettings(flag.CommandLine, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "websip-server:", err)
@@ -111,6 +114,19 @@ func main() {
 			os.Exit(1)
 		}
 		webFS = sub
+	}
+
+	if !core.ValidServer(*serverID) {
+		log.Error("bad -server-id, want three digits that do not begin with a zero", "id", *serverID)
+		os.Exit(1)
+	}
+	servers, err := parseServers(*serverList)
+	if err != nil {
+		log.Error("bad -server-list", "err", err)
+		os.Exit(1)
+	}
+	if len(servers) > 0 {
+		log.Warn("there are servers to federate with in the settings, and that does not work yet", "servers", len(servers))
 	}
 
 	low, high, err := parsePortRange(*sipPorts)
@@ -144,7 +160,7 @@ func main() {
 	}
 
 	var keeper *state.Keeper
-	people := core.NewAccounts(*maxAccounts, func() error { return keeper.Write() })
+	people := core.NewAccounts(*serverID, *maxAccounts, func() error { return keeper.Write() })
 	if err := restoreCore(saved.Core, people, ringer); err != nil {
 		log.Error("cannot use the accounts in the state, so nothing was touched",
 			"path", stateFile.Path(), "err", err)
@@ -171,7 +187,7 @@ func main() {
 	}
 	hub := core.NewHub(core.Config{
 		Accounts: people, Notifier: notifier, Mailer: mailer, Lines: lines,
-		Audio: coreAudio, MaxFile: *maxFile << 20,
+		Audio: coreAudio, MaxFile: *maxFile << 20, FileRate: *fileRate * 1000,
 		CreatePerMinute: *mintRate, RingFor: *ringFor, Log: log,
 	})
 

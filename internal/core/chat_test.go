@@ -39,7 +39,7 @@ func (c *client) waits(to, msg string) {
 func TestAMessageArrivesAndIsConfirmed(t *testing.T) {
 	p := newParty(t)
 	p.alice.ok(say(p.bob.number, "m1", "hello"))
-	p.bob.expect(map[string]any{"type": "message", "from": p.alice.number, "name": "Alice", "msg": "m1", "text": "hello"})
+	p.bob.expect(map[string]any{"type": "message", "from": p.alice.number, "msg": "m1", "text": "hello"})
 	p.alice.quiet() // passing it on is not delivering it
 	p.bob.ok(received(p.alice.number, "m1"))
 	p.alice.expect(map[string]any{"type": "received", "from": p.bob.number, "msg": "m1"})
@@ -58,7 +58,7 @@ func TestAMessageWaitsWithTheSender(t *testing.T) {
 	p.drop(p.bob)
 	p.alice.waits(p.bob.number, "m1")
 	p.alice.waits(p.bob.number, "m2")
-	want := p.bob.device + ": Alice " + p.alice.number
+	want := p.bob.device + ": " + p.alice.number
 	if got := p.n.messages(); len(got) != 1 || got[0] != want {
 		t.Errorf("notified %v, want once %q", got, want)
 	}
@@ -120,18 +120,6 @@ func TestToSomebodyWhoIsBlockedTheOtherIsOffline(t *testing.T) {
 	p.alice.expect(map[string]any{"type": "ready", "number": p.bob.number})
 }
 
-func TestWaitingMessagesStayOnTheOldDevice(t *testing.T) {
-	p := newParty(t)
-	p.drop(p.bob)
-	p.alice.waits(p.bob.number, "m1")
-	c := p.connect()
-	move := login(p.alice.number, p.alice.key, "cccccccccccccccc")
-	move["move"] = true
-	c.ok(move)
-	p.back(p.bob)
-	c.quiet()
-}
-
 func TestADeletedAccountHasNothingWaiting(t *testing.T) {
 	p := newParty(t)
 	p.drop(p.bob)
@@ -146,9 +134,9 @@ func TestADeletedAccountHasNothingWaiting(t *testing.T) {
 func TestMessagesThatAreRefused(t *testing.T) {
 	p := newParty(t)
 	to := p.bob.number
-	unknown := "100000"
+	unknown := "100000000"
 	for unknown == to || unknown == p.alice.number {
-		unknown = "100001"
+		unknown = "100000001"
 	}
 	p.alice.refused("number", say(unknown, "m1", "hello"))
 	for _, m := range []map[string]any{

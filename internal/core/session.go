@@ -7,14 +7,16 @@ import (
 	"time"
 )
 
-// session is one connection, and once it has logged in the number on it.
+// session is one connection, and once it has logged in the account and the
+// device on it.
 type session struct {
 	hub  *Hub
 	conn Conn
 	from string // the address as the limits count it
 
-	// number is set once, on the reading goroutine and under hub.mu.
-	number string
+	// number is the account. Both are set once, on the reading goroutine and
+	// under hub.mu.
+	number, device string
 
 	// late ends the connection if nobody logs in on it. Only the reading
 	// goroutine touches it.
@@ -25,15 +27,19 @@ type session struct {
 	watch map[string]bool
 	shown map[string]bool
 
-	// unconfirmed is how many messages were passed on to this client that it has
-	// not said it received, by who they are from. It is under hub.mu.
-	unconfirmed map[string]int
+	// unconfirmed is the messages that were passed on to this client and that
+	// nobody on its account has said were received. The value is the device
+	// they came from. It is under hub.mu.
+	unconfirmed map[passed]string
 
 	out       chan outgoing
 	audio     chan []byte
 	closed    chan struct{}
 	closeOnce sync.Once
 }
+
+// passed is a message, known by who it is from and the id they gave it.
+type passed struct{ from, msg string }
 
 // outgoing is a message on its way out, or the end of the connection.
 type outgoing struct {

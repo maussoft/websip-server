@@ -10,16 +10,19 @@ const TYPING_EVERY = 3000;
 const RETRY_AFTER = 15000;
 const JOIN_WITHIN = 70000; // the server gives up on a file after a minute
 
-export const validNumber = (s) => /^[1-9]\d{5}$/.test(s);
+// Somebody is a number in the protocol and in here, and it never changes. People
+// are only ever shown the username, which can.
+export const validUsername = (s) => /^[a-z][a-z0-9_-]{2,19}$/.test(s);
+export const validNumber = (s) => /^[1-9]\d{8}$/.test(s);
+export const typedUsername = (s) => s.replace(/\s/g, '').toLowerCase();
 
-// Somebody on the telephone network is called tel: and their number here. Six
-// digits can be a telephone number too, and the two are not to be confused.
+// Somebody on the telephone network is called tel: and their number here, so
+// that the two are not to be confused.
 const TEL = 'tel:';
 export const isOutside = (id) => id.startsWith(TEL);
 export const outsideId = (number) => TEL + number;
 export const outsideNumber = (s) => s.replace(/[\s().\/-]/g, '');
 export const validOutside = (s) => /^\+?[\d*#]{1,32}$/.test(s);
-export const spaced = (id) => (isOutside(id) ? id.slice(TEL.length) || 'Unknown number' : id.replace(/^(\d{3})(\d{3})$/, '$1 $2'));
 export const clock = (ms) => {
   const s = Math.max(0, Math.floor(ms / 1000));
   return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
@@ -64,9 +67,12 @@ export class Model {
       this.device = randomHex(16);
       this.kept.set('device', this.device);
     }
-    this.account = this.kept.get('account', null); // number, key, email, name
-    this.contacts = this.kept.get('contacts', []); // number, name, theirs
+    this.account = this.kept.get('account', null); // number, key, email, username
+    this.contacts = this.kept.get('contacts', []); // number, username, and the name they have here
+    this.usernames = new Map(this.contacts.map((c) => [c.number, c.username || ''])); // of everybody heard of
+    this.asked = new Set(); // whose username was asked for since logging in
     this.blocked = new Set();
+    this.devices = []; // where the account is logged in: device, label, seen, here
     this.online = new Set();
     this.chats = new Map();
     this.viewing = null; // the number whose chat is being looked at
@@ -81,9 +87,17 @@ export class Model {
 
   // ------------------------------------------------------------- account --
 
-  login(move = false) {
+  // upgrade makes numbers of nine digits of those from before they began with
+  // the server.
+  upgrade(server) {
+    const longer = (n) => (/^\d{6}$/.test(n) ? server + n : n);
+    if (this.account) this.account.number = longer(this.account.number);
+    for (const c of this.contacts) c.number = longer(c.number);
+  }
+
+  login() {
     const { number, key } = this.account;
-    return this.net.ask({ type: 'login', number, key, device: this.device, ...(move && { move }) })
+    return this.net.ask({ type: 'login', number, key, device: this.device })
       .then((a) => { this.entered(a); return a; });
   }
 
@@ -91,8 +105,10 @@ export class Model {
     return this.net.ask({ type: 'email', email, device: this.device });
   }
 
-  confirm(email, code, move = false) {
-    return this.net.ask({ type: 'confirm', email, code, device: this.device, ...(move && { move }) })
+  // confirm logs in with a code. An address that has no account yet needs a
+  // username as well, and the server says so.
+  confirm(email, code, label, username = '') {
+    return this.net.ask({ type: 'confirm', email, code, device: this.device, label, ...(username && { username }) })
       .then((a) => {
         this.account = { number: a.number, key: a.key };
         this.entered(a);
@@ -100,7 +116,7 @@ export class Model {
       });
   }
 
-  // changeEmail gives this number another address, with a code that was sent
+  // changeEmail gives this account another address, with a code that was sent
   // there.
   changeEmail(email, code) {
     return this.net.ask({ type: 'confirm', email, code }).then((a) => {
@@ -110,14 +126,32 @@ export class Model {
     });
   }
 
-  entered(a) {
-    Object.assign(this.account, { email: a.email, name: a.name });
+  // rename takes another username. The number stays, so nobody loses anybody.
+  rename(username) {
+    return this.net.ask({ type: 'username', username }).then((a) => {
+      this.account.username = a.username;
+      this.kept.set('account', this.account);
+      this.on.changed();
+    });
+  }
+
+  // about is the account as the server has it.
+  about(a) {
+    this.account = { number: this.account.number, key: this.account.key, email: a.email, username: a.username };
     this.kept.set('account', this.account);
-    this.blocked = new Set(a.blocked);
+    this.blocked = new Set(a.blocked.map((b) => b.number));
+    for (const b of a.blocked) this.called(b.number, b.username);
+    this.devices = a.devices;
+  }
+
+  entered(a) {
+    this.about(a);
     this.line = a.line || null;
     this.loggedIn = true;
     this.online.clear();
     this.sendContacts();
+    this.asked.clear();
+    for (const c of this.contacts) if (!c.username && validNumber(c.number)) this.refresh(c.number);
     this.reconcileCall(a.call);
     for (const number of this.chats.keys()) {
       this.flush(number);
@@ -138,15 +172,7 @@ export class Model {
     this.on.changed();
   }
 
-  rename(name) {
-    return this.net.ask({ type: 'name', name }).then(() => {
-      this.account.name = name.trim();
-      this.kept.set('account', this.account);
-      this.on.changed();
-    });
-  }
-
-  // logout forgets the account here, because it is gone or is somewhere else.
+  // logout forgets the account here, because it is gone or was logged out.
   logout() {
     this.account = null;
     this.loggedIn = false;
@@ -161,25 +187,72 @@ export class Model {
   }
 
   deleteAccount() {
-    return this.net.ask({ type: 'delete', key: this.account.key }).then(() => {
-      this.chats.clear();
-      this.viewing = null;
-      this.contacts = [];
-      this.kept.set('contacts', null);
-      this.logout();
+    return this.net.ask({ type: 'delete', key: this.account.key }).then(() => this.wipe());
+  }
+
+  // removeDevice logs out one of the devices, which can be this one.
+  removeDevice(d) {
+    return this.net.ask({ type: 'device-remove', device: d.device }).then(() => {
+      if (d.here) this.wipe();
+      else this.devices = this.devices.filter((x) => x !== d);
+      this.on.changed();
     });
+  }
+
+  // wipe leaves nothing of the account on this device.
+  wipe() {
+    this.logout();
+    this.chats.clear();
+    this.viewing = null;
+    this.contacts = [];
+    this.usernames.clear();
+    this.kept.set('contacts', null);
   }
 
   // ------------------------------------------------------------ contacts --
 
   contact(number) { return this.contacts.find((c) => c.number === number); }
 
-  // name is what to call somebody: what they are called here, or else what they
-  // call themselves, or else their number.
+  // called keeps what somebody's username is now.
+  called(number, username) {
+    if (!username) return;
+    this.usernames.set(number, username);
+    const c = this.contact(number);
+    if (c && c.username !== username) {
+      c.username = username;
+      this.kept.set('contacts', this.contacts);
+    }
+  }
+
+  // label is how to show who somebody is: a username, or a telephone number.
+  label(id) {
+    if (isOutside(id)) return id.slice(TEL.length) || 'Unknown number';
+    return this.usernames.get(id) || 'Unknown user';
+  }
+
+  // lookup finds somebody in the telephone book of the server, by a username or
+  // by a number, and returns their number.
+  lookup(who) {
+    return this.net.ask({ type: 'lookup', who }).then((a) => {
+      this.called(a.number, a.username);
+      return a.number;
+    });
+  }
+
+  // refresh asks what somebody is called now, once for each time logged in.
+  // Those who are online have said so themselves.
+  refresh(number) {
+    if (!this.loggedIn || isOutside(number) || this.online.has(number) || this.asked.has(number)) return;
+    this.asked.add(number);
+    this.lookup(number).then(() => this.on.changed(), () => {});
+  }
+
+  // name is what to call somebody: what they are called on this device, or else
+  // their username. Somebody who calls from outside can come with a name.
   name(number) {
     const c = this.contact(number);
     const chat = this.chats.get(number);
-    return (c && c.name) || (chat && chat.theirs) || (c && c.theirs) || spaced(number);
+    return (c && c.name) || (chat && chat.theirs) || this.label(number);
   }
 
   // short is the name as one would say it, where the whole of it is in view
@@ -193,8 +266,7 @@ export class Model {
     const c = this.contact(number);
     if (c) c.name = name.trim();
     else {
-      const chat = this.chats.get(number);
-      this.contacts.push({ number, name: name.trim(), theirs: chat ? chat.theirs : '' });
+      this.contacts.push({ number, name: name.trim(), username: this.usernames.get(number) || '' });
       this.sendContacts();
     }
     this.kept.set('contacts', this.contacts);
@@ -227,18 +299,6 @@ export class Model {
     });
   }
 
-  // callsThemselves remembers the name somebody gave.
-  callsThemselves(number, theirs) {
-    if (!theirs) return;
-    const chat = this.chats.get(number);
-    if (chat) chat.theirs = theirs;
-    const c = this.contact(number);
-    if (c && c.theirs !== theirs) {
-      c.theirs = theirs;
-      this.kept.set('contacts', this.contacts);
-    }
-  }
-
   // --------------------------------------------------------------- chats --
 
   chat(number) {
@@ -254,6 +314,7 @@ export class Model {
     this.viewing = number;
     const chat = this.chats.get(number);
     if (chat) chat.unread = 0;
+    this.refresh(number);
     this.on.changed();
   }
 
@@ -264,9 +325,11 @@ export class Model {
     return chat;
   }
 
+  // undelivered is what this device still has to see to. What was said on
+  // another device is up to that one.
   undelivered(number) {
     const chat = this.chats.get(number);
-    return chat ? chat.items.filter((i) => i.mine && (i.kind === 'text' || (i.kind === 'file' && i.stage === 'offered')) &&
+    return chat ? chat.items.filter((i) => i.mine && !i.copy && (i.kind === 'text' || (i.kind === 'file' && i.stage === 'offered')) &&
       i.state !== 'delivered' && i.state !== 'failed') : [];
   }
 
@@ -347,7 +410,9 @@ export class Model {
   // ------------------------------------------------------- from the server --
 
   message(m) {
+    if (m.type !== 'account') this.called(m.from || m.to || m.number, m.username);
     switch (m.type) {
+      case 'username': break; // and that was all
       case 'presence':
         if (m.online) this.online.add(m.number);
         else {
@@ -357,6 +422,7 @@ export class Model {
         }
         break;
       case 'message': this.received(m); break;
+      case 'sent': this.said(m); break;
       case 'received': this.delivered(m); break;
       case 'waiting': {
         const item = this.find(m.to, m.msg);
@@ -384,10 +450,16 @@ export class Model {
       case 'file-go': this.carry(m); break;
       case 'file-cancel': {
         const f = this.file(m.from, m.file);
-        if (f) this.endFile(f, m.reason === 'failed' ? 'failed' : 'cancelled');
+        if (f) this.endFile(f, m.reason === 'failed' || m.reason === 'elsewhere' ? m.reason : 'cancelled');
         break;
       }
-      case 'line': this.line = m; break;
+      case 'line': this.line = m.address ? m : null; break;
+      case 'account': {
+        const was = this.devices.length;
+        this.about(m);
+        if (this.devices.length > was) this.on.joined(this.devices.at(-1));
+        break;
+      }
       case 'incoming': this.incoming(m); break;
       case 'call-state': this.callState(m); break;
       default: return;
@@ -403,7 +475,10 @@ export class Model {
   // first confirms that something has arrived, and reports whether it is new.
   first(from, msg) {
     this.net.tell({ type: 'received', to: from, msg });
-    const key = from + ' ' + msg;
+    return this.fresh(from + ' ' + msg);
+  }
+
+  fresh(key) {
     if (this.seen.has(key)) return false;
     this.seen.add(key);
     if (this.seen.size > 500) this.seen.delete(this.seen.keys().next().value);
@@ -414,8 +489,15 @@ export class Model {
     if (!this.first(m.from, m.msg)) return;
     const chat = this.add(m.from, { kind: 'text', mine: false, text: m.text });
     chat.typing = 0;
-    this.callsThemselves(m.from, m.name);
     this.attention(chat, 'message');
+  }
+
+  // said is a message that was sent from another device of this account. It can
+  // come again, when that one sends it again.
+  said(m) {
+    if (!this.fresh('> ' + m.to + ' ' + m.msg)) return;
+    const chat = this.add(m.to, { kind: 'text', mine: true, copy: true, text: m.text, msg: m.msg, state: 'sent' });
+    chat.unread = 0; // whoever answers has read it
   }
 
   delivered(m) {
@@ -431,7 +513,8 @@ export class Model {
 
   // --------------------------------------------------------------- files --
   //
-  // A file is an item with a stage: offered, moving, done, failed or cancelled.
+  // A file is an item with a stage: offered, moving, done, failed, cancelled, or
+  // elsewhere when another device of this account took it.
   // Until the offer has arrived it is sent again like any message.
 
   files(number) {
@@ -468,7 +551,6 @@ export class Model {
     const chat = this.add(m.from, {
       kind: 'file', mine: false, msg: m.file, name: m.name, size: m.size, theirs: m.pub, stage: 'offered', got: 0,
     });
-    this.callsThemselves(m.from, m.who);
     this.attention(chat, 'message');
   }
 
@@ -481,6 +563,7 @@ export class Model {
       await this.net.ask({ type: 'file-accept', to: number, file: f.msg, pub: f.keys.pub });
     } catch (e) {
       clearTimeout(f.timer);
+      if (f.stage !== 'moving') return; // another device was faster
       f.stage = e.code === 'no-file' ? 'cancelled' : 'offered';
       this.on.changed();
       if (e.code !== 'no-file') throw e;
@@ -595,8 +678,7 @@ export class Model {
     if (this.call) this.endCall('failed'); // one that the server has no more
     const number = m.via === 'line' ? outsideId(m.from) : m.from;
     this.call = { id: m.call, number, incoming: true, state: 'incoming', since: 0, muted: false };
-    this.chat(number);
-    this.callsThemselves(number, m.name);
+    this.chat(number).theirs = m.name || '';
     this.on.alert(number, 'call');
   }
 
@@ -630,7 +712,6 @@ export class Model {
     if (m.state === 'up') {
       if (call.state !== 'up') call.since = this.now();
       call.state = 'up';
-      this.callsThemselves(call.number, m.name);
       this.on.call('up');
       return;
     }
@@ -650,6 +731,7 @@ export class Model {
     }
     if (there) {
       const number = there.via === 'line' ? outsideId(there.number) : there.number;
+      this.called(number, there.username);
       if (call && call.id === there.call) {
         if (there.state === 'up' && call.state !== 'up') call.since = this.now();
         call.state = there.state;
@@ -659,8 +741,7 @@ export class Model {
           id: there.call, number, incoming: there.incoming,
           state: there.state, since: this.now(), muted: false,
         };
-        this.chat(number);
-        this.callsThemselves(number, there.name);
+        this.chat(number).theirs = there.name || '';
       }
       this.call.codec = there.codec;
       this.call.early = !!there.early;
@@ -689,8 +770,10 @@ export class Model {
     this.drop();
     const lasted = was === 'up' ? clock(this.now() - call.since) : '';
     const missed = was === 'incoming' && !here;
+    const elsewhere = missed && reason === 'elsewhere';
     let label;
     if (was === 'up') label = reason === 'failed' ? 'Call lost' : reason === 'moved' ? 'Call moved' : 'Voice call';
+    else if (elsewhere) label = 'Answered on another device';
     else if (missed) label = reason === 'declined' ? 'Declined call' : 'Missed call';
     else if (was === 'incoming') label = 'Declined call';
     else {

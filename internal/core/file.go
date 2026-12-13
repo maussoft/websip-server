@@ -10,8 +10,9 @@ import (
 
 const (
 	// maxPiece is the largest message on a file connection, and sealed how much
-	// longer a piece is than what is in it.
-	maxPiece = 64 << 10
+	// longer a piece is than what is in it. It is small, because a piece goes in
+	// one go and a call has to wait for it.
+	maxPiece = 4 << 10
 	sealed   = 16
 	// maxOffers is how many files somebody may have on offer at once.
 	maxOffers = 100
@@ -32,8 +33,10 @@ type transfer struct {
 	fileKey
 	size     int64
 	accepted bool
-	conns    [2]Conn // the sender and the receiver
-	join     *time.Timer
+	// The devices the file is on and goes to, the second once it is accepted.
+	fromDevice, toDevice string
+	conns                [2]Conn // the sender and the receiver
+	join                 *time.Timer
 
 	ready chan struct{} // closed once both are there
 	done  chan struct{} // closed once it is over, however
@@ -63,11 +66,7 @@ func (h *Hub) offerFile(s *session, m *request) {
 		s.answer(m.ID, nil, errTooLarge)
 		return
 	}
-	to, ok := h.allowed(s, m)
-	if !ok {
-		return
-	}
-	if !h.putOnOffer(s, m) {
+	if !h.allowed(s, m) || !h.putOnOffer(s, m) {
 		return
 	}
 	if m.Known {
@@ -79,19 +78,23 @@ func (h *Hub) offerFile(s *session, m *request) {
 	if h.pass(s, m.ID, m.To, m.File, map[string]any{
 		"type": "file-offer", "file": m.File, "name": name, "size": m.Size, "pub": m.Pub,
 	}) {
-		h.notify(s.number, to.Number)
+		h.notify(s.number, m.To)
 	}
 }
 
 func (h *Hub) putOnOffer(s *session, m *request) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.sessions[s.number] != s {
-		s.answer(m.ID, nil, errElsewhere)
+	if !h.here(s) {
+		s.answer(m.ID, nil, errReplaced)
 		return false
 	}
 	key := fileKey{s.number, m.To, m.File}
-	if h.files[key] != nil {
+	if t := h.files[key]; t != nil {
+		if t.fromDevice != s.device { // which picks its ids badly
+			s.answer(m.ID, nil, errInvalid)
+			return false
+		}
 		return true
 	}
 	n := 0
@@ -104,7 +107,7 @@ func (h *Hub) putOnOffer(s *session, m *request) bool {
 		s.answer(m.ID, nil, errLimit)
 		return false
 	}
-	h.files[key] = &transfer{fileKey: key, size: m.Size, ready: make(chan struct{}), done: make(chan struct{})}
+	h.files[key] = &transfer{fileKey: key, size: m.Size, fromDevice: s.device, ready: make(chan struct{}), done: make(chan struct{})}
 	return true
 }
 
@@ -127,10 +130,10 @@ func (h *Hub) acceptFile(s *session, m *request) {
 	defer h.mu.Unlock()
 	t := h.files[fileKey{m.To, s.number, m.File}]
 	switch {
-	case h.sessions[s.number] != s:
-		s.answer(m.ID, nil, errElsewhere)
+	case !h.here(s):
+		s.answer(m.ID, nil, errReplaced)
 		return
-	case h.sessions[m.To] == nil:
+	case h.sessions[m.To] == nil, t != nil && !t.accepted && h.sessions[m.To][t.fromDevice] == nil:
 		// The file is with them, and not here.
 		s.answer(m.ID, nil, errAway)
 		return
@@ -138,7 +141,7 @@ func (h *Hub) acceptFile(s *session, m *request) {
 		s.answer(m.ID, nil, errNoFile)
 		return
 	}
-	t.accepted = true
+	t.accepted, t.toDevice = true, s.device
 	for side, token := range tokens {
 		h.tickets[token] = ticket{t, side}
 	}
@@ -151,13 +154,15 @@ func (h *Hub) acceptFile(s *session, m *request) {
 		select {
 		case <-t.ready:
 		default:
-			h.endFile(t, "failed", "")
+			h.endFile(t, "failed", nil)
 		}
 	})
 	s.answer(m.ID, nil, nil)
-	h.tell(t.from, map[string]any{"type": "file-accept", "from": t.to, "file": t.file, "pub": m.Pub})
-	h.tell(t.from, map[string]any{"type": "file-go", "with": t.to, "file": t.file, "token": tokens[sending]})
-	h.tell(t.to, map[string]any{"type": "file-go", "with": t.from, "file": t.file, "token": tokens[receiving]})
+	h.others(s, map[string]any{"type": "file-cancel", "from": t.from, "file": t.file, "reason": "elsewhere"})
+	from := h.sessions[t.from][t.fromDevice]
+	from.send(map[string]any{"type": "file-accept", "from": t.to, "file": t.file, "pub": m.Pub})
+	from.send(map[string]any{"type": "file-go", "with": t.to, "file": t.file, "token": tokens[sending]})
+	s.send(map[string]any{"type": "file-go", "with": t.from, "file": t.file, "token": tokens[receiving]})
 }
 
 // cancelFile is either side not wanting it, at any moment.
@@ -168,11 +173,14 @@ func (h *Hub) cancelFile(s *session, m *request) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.sessions[s.number] == s {
-		for _, key := range []fileKey{{s.number, m.To, m.File}, {m.To, s.number, m.File}} {
-			if t := h.files[key]; t != nil {
-				h.endFile(t, "cancelled", s.number)
-			}
+	if h.here(s) {
+		if t := h.files[fileKey{s.number, m.To, m.File}]; t != nil && t.fromDevice == s.device {
+			h.endFile(t, "cancelled", s)
+		}
+		// Any device can turn an offer down. After that it is up to the one that
+		// is receiving it.
+		if t := h.files[fileKey{m.To, s.number, m.File}]; t != nil && (!t.accepted || t.toDevice == s.device) {
+			h.endFile(t, "cancelled", s)
 		}
 	}
 	s.answer(m.ID, nil, nil)
@@ -181,7 +189,7 @@ func (h *Hub) cancelFile(s *session, m *request) {
 // endFile is the one way for a file to be over. Both sides are told, unless it
 // was done, and except for the one that ended it: they know. The caller holds
 // mu.
-func (h *Hub) endFile(t *transfer, reason, by string) {
+func (h *Hub) endFile(t *transfer, reason string, by *session) {
 	if h.files[t.fileKey] != t {
 		return
 	}
@@ -194,12 +202,17 @@ func (h *Hub) endFile(t *transfer, reason, by string) {
 			}
 		}
 	}
-	if reason != "done" && by != t.from {
-		h.tell(t.from, map[string]any{"type": "file-cancel", "from": t.to, "file": t.file, "reason": reason})
-	}
-	// Somebody who has blocked the sender never heard of the file.
-	if reason != "done" && by != t.to && (t.accepted || !h.accounts.HasBlocked(t.to, t.from)) {
-		h.tell(t.to, map[string]any{"type": "file-cancel", "from": t.from, "file": t.file, "reason": reason})
+	if reason != "done" {
+		if s := h.sessions[t.from][t.fromDevice]; s != nil && s != by {
+			s.send(map[string]any{"type": "file-cancel", "from": t.to, "file": t.file, "reason": reason})
+		}
+		for device, s := range h.sessions[t.to] {
+			// Somebody who has blocked the sender never heard of the file.
+			heard := t.accepted && device == t.toDevice || !t.accepted && !h.accounts.HasBlocked(t.to, t.from)
+			if heard && s != by {
+				s.send(map[string]any{"type": "file-cancel", "from": t.from, "file": t.file, "reason": reason})
+			}
+		}
 	}
 	close(t.done)
 	for _, c := range t.conns {
@@ -209,24 +222,33 @@ func (h *Hub) endFile(t *transfer, reason, by string) {
 	}
 }
 
-// endFiles ends those of a number, or those between two of them. The caller
+// endFiles ends those of an account, or those between two of them. The caller
 // holds mu.
 func (h *Hub) endFiles(number, other string) {
 	for k, t := range h.files {
 		if (k.from == number && (other == "" || k.to == other)) || (k.to == number && (other == "" || k.from == other)) {
-			h.endFile(t, "cancelled", "")
+			h.endFile(t, "cancelled", nil)
+		}
+	}
+}
+
+// endFilesOf ends those a device is one side of. The caller holds mu.
+func (h *Hub) endFilesOf(p place) {
+	for k, t := range h.files {
+		if p == (place{k.from, t.fromDevice}) || p == (place{k.to, t.toDevice}) {
+			h.endFile(t, "cancelled", nil)
 		}
 	}
 }
 
 func (h *Hub) endAllFiles() {
 	for _, t := range h.files {
-		h.endFile(t, "failed", "")
+		h.endFile(t, "failed", nil)
 	}
 }
 
-// offersLeft forgets what a number has on offer when its connection goes. It
-// offers them again when it comes back. What is on its way has a connection of
+// offersLeft forgets what an account has on offer when its last connection goes.
+// Its devices offer them again when they come back. What is on its way has a connection of
 // its own and goes on. The caller holds mu.
 func (h *Hub) offersLeft(number string) {
 	for k, t := range h.files {
@@ -268,7 +290,7 @@ func (h *Hub) ServeFile(conn Conn) {
 		reason = "done"
 	}
 	h.mu.Lock()
-	h.endFile(t, reason, "")
+	h.endFile(t, reason, nil)
 	h.mu.Unlock()
 }
 
@@ -304,10 +326,12 @@ func (h *Hub) keepAwake(conn Conn, t *transfer) {
 }
 
 // copyFile passes pieces on one by one. The next is only read when the last has
-// been taken, so a slow receiver slows the sender down. It stops at the size
-// that was offered: this is not a way to move anything else.
+// been taken and its time has passed, so a slow receiver slows the sender down
+// and no file is faster than it may be. It stops at the size that was offered:
+// this is not a way to move anything else.
 func (h *Hub) copyFile(t *transfer) {
 	left := t.size
+	next := time.Now()
 	for {
 		binary, piece, err := t.conns[sending].Read()
 		if err != nil || !binary || len(piece) < sealed || len(piece) > maxPiece {
@@ -323,9 +347,22 @@ func (h *Hub) copyFile(t *transfer) {
 		if left == 0 {
 			return
 		}
+		if h.cfg.FileRate > 0 {
+			// Counted from when the last one was due, so that a timer that is
+			// late does not add up. Time that was lost is not made up for.
+			if now := time.Now(); next.Before(now.Add(-time.Second)) {
+				next = now
+			}
+			next = next.Add(time.Duration(len(piece)) * 8 * time.Second / time.Duration(h.cfg.FileRate))
+			select {
+			case <-time.After(time.Until(next)):
+			case <-t.done:
+				return
+			}
+		}
 	}
 	h.mu.Lock()
-	h.endFile(t, "failed", "")
+	h.endFile(t, "failed", nil)
 	h.mu.Unlock()
 }
 

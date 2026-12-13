@@ -40,7 +40,8 @@ function title(notice) {
 }
 
 function who(notice) {
-  const number = (notice.number || '').replace(/^(\d{3})(\d{3})$/, '$1 $2');
+  // Of somebody who has an account here the number is not for showing.
+  const number = notice.message ? '' : notice.number;
   const somebody = notice.name && number ? notice.name + ' (' + number + ')' : notice.name || number || 'Somebody';
   return notice.to ? somebody + ', ' + notice.to : somebody;
 }

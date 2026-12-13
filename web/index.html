@@ -49,18 +49,18 @@
 
 <form class="sheet" data-for="email" id="email-form" novalidate>
   <div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span>websip</div>
-  <h1>Get your number</h1>
-  <p class="lead">Confirm your email address and you get a 6&#8209;digit number. Anyone who has it can call you and send you messages.</p>
+  <h1>Log in or sign up</h1>
+  <p class="lead">Confirm your email address. If you are new here you choose a username next, and that is all others need to call you and send you messages.</p>
   <div class="field">
     <label for="email">Email address</label>
     <input id="email" type="email" autocomplete="email" placeholder="you@example.com" maxlength="254">
-    <small>Used to confirm it is you and to get your number back. Other people never see it.</small>
+    <small>Used to confirm it is you, here and on your other devices. Other people never see it.</small>
   </div>
   <p class="problem" id="email-problem" role="alert" hidden></p>
   <footer>
     <p class="note"><svg><use href="#i-lock"/></svg>Messages and calls are not kept. Close a chat and they are removed from your device.</p>
     <button class="big primary" id="email-send" disabled>Send code</button>
-    <p class="small">Already have a number? Use the same email address.</p>
+    <p class="small">Already have an account? Use the same email address.</p>
   </footer>
 </form>
 
@@ -80,39 +80,21 @@
   <footer><button class="big primary" id="code-confirm" disabled>Confirm</button></footer>
 </form>
 
-<form class="sheet" data-for="number" id="number-form">
+<form class="sheet" data-for="username" id="username-form" novalidate>
   <div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span>websip</div>
-  <p class="over">Your number</p>
-  <h1 class="number" id="number"></h1>
+  <h1>Choose a username</h1>
   <p class="lead">This is how people find you. Share it with anyone you want to talk to.</p>
-  <div class="pair">
-    <button type="button" data-copy><svg><use href="#i-copy"/></svg><span>Copy</span></button>
-    <button type="button" data-share><svg><use href="#i-share"/></svg>Share</button>
-  </div>
   <div class="field">
-    <label for="first-name">Display name</label>
-    <input id="first-name" placeholder="Your name" maxlength="64" autocomplete="name">
-    <small>Shown to other people next to your number.</small>
+    <label for="username">Username</label>
+    <input id="username" class="mono" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="40">
+    <small>3 to 20 letters, digits, - and _, beginning with a letter. Capitals make no difference. You can change it later.</small>
   </div>
-  <p class="problem" id="number-problem" role="alert" hidden></p>
+  <p class="problem" id="username-problem" role="alert" hidden></p>
   <footer>
-    <p class="note"><svg><use href="#i-lock"/></svg>Anyone who has your number can call or message you. You can block a number at any time.</p>
-    <button class="big primary">Continue</button>
+    <p class="note"><svg><use href="#i-lock"/></svg>Anyone who knows your username can call or message you. You can block people at any time.</p>
+    <button class="big primary" id="username-take" disabled>Continue</button>
   </footer>
 </form>
-
-<section class="sheet" data-for="elsewhere">
-  <div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span>websip</div>
-  <p class="over">Welcome back</p>
-  <h1 class="number" id="elsewhere-number"></h1>
-  <p class="lead" id="elsewhere-text"></p>
-  <div class="card"><strong>If you use it here</strong><br>The other device is logged out and a running call ends. Your contacts and open chats stay on that device.</div>
-  <p class="problem" id="elsewhere-problem" role="alert" hidden></p>
-  <footer>
-    <button class="big primary" id="elsewhere-move">Use it on this device</button>
-    <button class="big" id="elsewhere-other">Use another email address</button>
-  </footer>
-</section>
 
 <section class="sheet" data-for="window">
   <div class="brand"><span class="logo"><svg><use href="#i-logo"/></svg></span>websip</div>
@@ -125,31 +107,31 @@
   <aside class="contacts">
     <header class="me wide-only">
       <span class="logo"><svg><use href="#i-logo"/></svg></span>
-      <div class="who"><b id="me-name"></b><span><i class="dot" id="me-dot"></i><span class="mono" id="me-number"></span> · <span id="me-state" role="status"></span></span></div>
+      <div class="who"><b id="me-number"></b><span><i class="dot" id="me-dot"></i><span id="me-state" role="status"></span></span></div>
       <button class="icon plain" id="open-settings" aria-label="Settings" title="Settings"><svg><use href="#i-more"/></svg></button>
     </header>
     <header class="heading phone-only">
       <h1 class="title">Contacts</h1>
       <div class="menu-box">
         <button class="chip" id="my-number" aria-haspopup="menu" aria-expanded="false"><i class="dot" id="my-dot"></i><span class="mono" id="my-text" role="status"></span><svg><use href="#i-down"/></svg></button>
-        <div class="menu" id="my-menu" role="menu" aria-label="Your number" hidden>
-          <button role="menuitem" data-copy><svg><use href="#i-copy"/></svg>Copy your number</button>
-          <button role="menuitem" data-share><svg><use href="#i-share"/></svg>Share your number</button>
+        <div class="menu" id="my-menu" role="menu" aria-label="Your username" hidden>
+          <button role="menuitem" data-copy><svg><use href="#i-copy"/></svg>Copy your username</button>
+          <button role="menuitem" data-share><svg><use href="#i-share"/></svg>Share your username</button>
         </div>
       </div>
     </header>
     <div class="find">
-      <label class="search"><svg><use href="#i-search"/></svg><input id="search" placeholder="Search name or number" aria-label="Search contacts"></label>
-      <button class="icon wide-only" id="add-toggle" aria-label="Add contact by number" title="Add by number" aria-expanded="false"><svg><use href="#i-plus"/></svg></button>
+      <label class="search"><svg><use href="#i-search"/></svg><input id="search" placeholder="Search contacts" aria-label="Search contacts"></label>
+      <button class="icon wide-only" id="add-toggle" aria-label="Add a contact" title="Add a contact" aria-expanded="false"><svg><use href="#i-plus"/></svg></button>
     </div>
     <form class="quick-add wide-only" id="quick-add" hidden>
-      <input id="quick-number" aria-label="6-digit number" placeholder="6-digit number" inputmode="tel" maxlength="7" autocomplete="off">
+      <input id="quick-number" aria-label="Username" placeholder="Username" maxlength="40" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
       <button>Add</button>
       <button type="button" id="quick-out" title="Call this number over your outside line" hidden>Outside line</button>
     </form>
     <div class="banner" id="push-banner" hidden><span id="push-text"></span><button class="link" id="push-on">Turn on</button></div>
     <nav id="people" aria-label="Contacts"></nav>
-    <button class="float phone-only" id="add-open"><svg><use href="#i-plus"/></svg>Add by number</button>
+    <button class="float phone-only" id="add-open"><svg><use href="#i-plus"/></svg>Add a contact</button>
   </aside>
 
   <section class="chat" id="chat" aria-label="Chat" hidden>
@@ -192,7 +174,7 @@
     <div id="side-calls"></div>
   </aside>
 
-  <section class="nobody" id="nobody"><p>Choose somebody to talk to, or add them by their number.</p></section>
+  <section class="nobody" id="nobody"><p>Choose somebody to talk to, or add them by their username.</p></section>
 
   <section class="settings" id="settings" aria-label="Settings" hidden>
     <header class="wide-only"><h1>Settings</h1><button class="icon plain" id="settings-close" aria-label="Close settings"><svg><use href="#i-cross"/></svg></button></header>
@@ -202,12 +184,13 @@
       <h1 class="title phone-only">Settings</h1>
       <h2 class="wide-only">Account</h2>
       <div class="card" id="set-account">
-        <div class="row"><div class="grow"><div class="over">Your number</div><div class="number" id="set-number"></div></div>
-          <button class="copy" data-copy aria-label="Copy your number"><svg><use href="#i-copy"/></svg><span class="wide-only">Copy</span></button></div>
-        <form class="field" id="name-form">
-          <label for="set-name">Display name</label>
-          <div class="row"><input id="set-name" maxlength="64" autocomplete="name"><button id="name-save" hidden>Save</button></div>
-          <small class="wide-only">Shown to other people next to your number.</small>
+        <div class="row"><div class="grow"><div class="over">Your username</div><div class="number" id="set-number"></div></div>
+          <button class="copy" data-copy aria-label="Copy your username"><svg><use href="#i-copy"/></svg><span class="wide-only">Copy</span></button></div>
+        <form class="field" id="name-form" novalidate>
+          <label for="set-name">Change your username</label>
+          <div class="row"><input id="set-name" class="mono" maxlength="40" placeholder="New username" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"><button id="name-save" hidden disabled>Save</button></div>
+          <small>People who have you as a contact keep you. Somebody else can take the old one.</small>
+          <p class="problem" id="set-name-problem" role="alert" hidden></p>
         </form>
       </div>
       <div class="phone-only line-link" id="line-link">
@@ -218,25 +201,28 @@
       <div class="card list">
         <button class="row" id="open-email"><span class="grow">Email</span><span class="dim" id="set-email"></span><svg class="next"><use href="#i-next"/></svg></button>
         <div class="row"><span class="grow">Notifications<small id="set-push-text"></small></span><button class="link" id="set-push"></button></div>
-        <button class="row" id="open-blocked"><span class="grow">Blocked numbers</span><span class="dim" id="blocked-count"></span><svg class="next"><use href="#i-next"/></svg></button>
+        <button class="row" id="open-blocked"><span class="grow">Blocked people</span><span class="dim" id="blocked-count"></span><svg class="next"><use href="#i-next"/></svg></button>
         <div id="blocked-here" hidden></div>
       </div>
+      <h2 class="over">Logged in on</h2>
+      <div class="card list" id="devices"></div>
+      <p class="small">Calls ring on all of these, and messages are shown on those that are online. Contacts stay on the device you added them on. Log in on another device with the same email address.</p>
       <div class="card list"><button class="row red" id="set-delete"><span class="grow">Delete account</span><svg class="next"><use href="#i-next"/></svg></button></div>
       <p class="small">Messages and calls are not kept: closing a chat, or this window, removes them from your device. Calls and messages are encrypted between you and the server, and not from one person to the other. You cannot call emergency numbers with websip.</p>
     </div>
 
     <div class="page phone-only" id="blocked-page">
       <button class="icon plain back" id="blocked-back" aria-label="Back to settings"><svg><use href="#i-back"/></svg></button>
-      <h1 class="title">Blocked numbers</h1>
+      <h1 class="title">Blocked people</h1>
       <div class="blocked" id="blocked">
         <p>They cannot call you or send you messages and files. They are not told: to them you look offline.</p>
         <div class="names" id="blocked-list"></div>
         <form class="field" id="block-form">
-          <label for="block-number">Block a number</label>
-          <div class="row"><input id="block-number" class="mono" inputmode="numeric" maxlength="7" placeholder="6-digit number" autocomplete="off"><button class="danger" id="block-add" disabled>Block</button></div>
+          <label for="block-number">Block somebody</label>
+          <div class="row"><input id="block-number" class="mono" maxlength="40" placeholder="Username" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"><button class="danger" id="block-add" disabled>Block</button></div>
           <p class="problem" id="block-problem" role="alert" hidden></p>
         </form>
-        <small>After you unblock somebody, messages they sent in the meantime may still arrive. Blocking works on websip numbers, not on callers from your outside line.</small>
+        <small>After you unblock somebody, messages they sent in the meantime may still arrive. Blocking works on websip users, not on callers from your outside line.</small>
       </div>
     </div>
 
@@ -284,16 +270,13 @@
   <form class="add" id="add" aria-label="Add a contact" hidden>
     <button type="button" class="icon plain" id="add-close" aria-label="Close"><svg><use href="#i-cross"/></svg></button>
     <h1 class="title" id="add-title">Add a contact</h1>
-    <div class="choice" id="add-kind" role="radiogroup" aria-label="Kind of number" hidden>
+    <div class="choice" id="add-kind" role="radiogroup" aria-label="Who to add or call" hidden>
       <button type="button" role="radio" id="add-websip">websip</button><button type="button" role="radio" id="add-outside">Outside line</button>
     </div>
     <p id="add-text"></p>
-    <div class="cells" id="add-cells" aria-label="Number entered" role="status"></div>
+    <div class="field" id="add-field"><label for="add-username">Username</label><input id="add-username" class="mono" maxlength="40" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
+    <p class="problem" id="add-problem" role="alert" hidden></p>
     <div class="dialled number" id="add-dialled" role="status" hidden></div>
-    <div class="add-name">
-      <div class="field" id="add-name-field" hidden><label for="add-name">Name for this contact</label><input id="add-name" placeholder="Optional" maxlength="64" autocomplete="off"></div>
-      <div class="hint" id="add-hint"></div>
-    </div>
     <div class="keys" id="add-keys"></div>
     <button class="big primary" id="add-save" disabled>Add contact</button>
   </form>
