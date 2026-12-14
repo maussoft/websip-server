@@ -319,7 +319,6 @@ for (const b of document.querySelectorAll('[data-share]')) {
 const wide = matchMedia('(min-width: 760px)'); // as in style.css
 
 let view = 'contacts'; // or chat, settings, line and blocked
-let closed = null; // the number whose chat was closed and is still on screen
 let drawn = ''; // what the log shows now
 
 // looking reports whether somebody sees the chat with number.
@@ -354,7 +353,6 @@ function go(to) {
   closeMenu();
   if (to !== 'chat') {
     if (model.viewing) drafts.set(model.viewing, $('text').value);
-    closed = null;
     model.viewing = null;
   }
   view = to;
@@ -368,7 +366,6 @@ function open(number) {
   if (model.viewing !== number) {
     if (model.viewing) drafts.set(model.viewing, $('text').value);
     $('text').value = drafts.get(number) || '';
-    closed = null;
   }
   view = 'chat';
   push.hush('message-' + number).catch(() => {});
@@ -535,7 +532,6 @@ const day = (at) => new Date(at).toDateString();
 function paintChat() {
   const number = model.viewing;
   const chat = model.chats.get(number);
-  if (chat) closed = null;
   const contact = model.contact(number);
   const call = model.call;
 
@@ -568,7 +564,7 @@ function paintChat() {
   if ($('chat-menu-box').hidden) closeMenu();
   $('stranger').hidden = group || !!contact || !chat || blocked;
   $('stranger-block').hidden = isOutside(number);
-  $('compose').hidden = closed === number || isOutside(number) || blocked || out;
+  $('compose').hidden = isOutside(number) || blocked || out;
   $('attach').hidden = !maxFile(number) || group && !model.others(number).length;
   $('text').placeholder = group ? 'Message the group' : !wide.matches ? 'Message' : 'Message ' + them + (maxFile(number) ? ' — or drop files here' : '');
 
@@ -576,7 +572,7 @@ function paintChat() {
 
   const log = $('log');
   const items = chat ? chat.items : [];
-  const now = JSON.stringify([number, closed, blocked, model.name(number), model.loggedIn, items.map((i) => [i.state, i.at, i.label, i.stage, i.to ? model.waitingFor(number, i) : 0,
+  const now = JSON.stringify([number, blocked, model.name(number), model.loggedIn, items.map((i) => [i.state, i.at, i.label, i.stage, i.to ? model.waitingFor(number, i) : 0,
     i.people ? [...i.people.values()].map((p) => [p.stage, i.got.has(p.number)]) : 0]),
     group ? [model.typists(number), chat.group.members.map((n) => model.name(n)), [...chat.left]] : model.isTyping(number)]);
   paintProgress();
@@ -594,11 +590,6 @@ function paintItems(number, items) {
     return [h('div', { className: 'empty', role: 'status' }, h('b', {}, model.short(number) + ' is blocked'),
       'They cannot call you or send you anything, and have not been told. You can find them under Blocked people in Settings.', h('br'),
       h('button', { onclick: () => model.block(number, false).then(() => $('text').focus(), (e) => toast(e.message)) }, 'Unblock'))];
-  }
-  if (closed === number) {
-    return [h('div', { className: 'empty', role: 'status' }, h('b', {}, 'Chat closed'),
-      'The messages and call history were removed from this device.', h('br'),
-      h('button', { className: 'primary', onclick: () => { closed = null; paint(); $('text').focus(); } }, 'Open new chat'))];
   }
   if (!items.length) {
     if (isGroup(number) && model.mine(number)) return [startedGroup()];
@@ -1123,8 +1114,8 @@ $('chat-close').onclick = () => {
   const finish = () => {
     emptied(number);
     model.close(number);
-    if (!isGroup(number)) closed = number;
     paint();
+    if (wide.matches) $('text').focus();
   };
   if (!chat.items.length && !(model.call && model.call.number === number) && !(isGroup(number) && chat.told)) {
     finish();
@@ -1153,7 +1144,6 @@ $('chat-close').onclick = () => {
 
 const block = (number) => model.block(number).then(() => {
   emptied(number);
-  if (closed === number) closed = null;
   paint();
 });
 
