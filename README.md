@@ -5,6 +5,9 @@ email address and choose a username, which is all that others need to call you o
 write to you. Up to eight people can chat and call in a group. You can be logged in on several devices at once. Whoever brings a SIP account of their own can call ordinary
 phone numbers with it as well.
 
+The website, with recordings of how it works, is at
+<https://www.maussoft.com/websip/>.
+
 The page at `/` is the client, and this server is everything behind it. What the
 two say to each other is in [PROTOCOL.md](PROTOCOL.md).
 
