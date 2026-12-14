@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
+	systemctl --system daemon-reload >/dev/null || true
+fi
+
+if [ "$1" = remove ] && command -v deb-systemd-helper >/dev/null; then
+	deb-systemd-helper mask websip-server.service >/dev/null || true
+fi
+
+if [ "$1" = purge ]; then
+	if command -v deb-systemd-helper >/dev/null; then
+		deb-systemd-helper purge websip-server.service >/dev/null || true
+		deb-systemd-helper unmask websip-server.service >/dev/null || true
+	fi
+	# The accounts and the signing key. With DynamicUser= the directory is in
+	# private and the other one is a link to it.
+	rm -rf /var/lib/private/websip-server /var/lib/websip-server
+fi
+
+exit 0

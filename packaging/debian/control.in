@@ -1,0 +1,17 @@
+Package: websip-server
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Maurits van der Schee <maurits@vdschee.nl>
+Installed-Size: @SIZE@
+Depends: systemd (>= 247), ca-certificates
+Section: net
+Priority: optional
+Homepage: https://github.com/maussoft/websip-server
+Description: messenger server for calls, chat and files
+ Calls, chat and files between people who have an account on this server, in
+ the browser or in websip-client. Whoever brings a SIP account of their own can
+ call ordinary phone numbers with it as well.
+ .
+ This package runs the server as a hardened systemd service on the loopback,
+ to be put behind a web server that does https. The settings are in
+ /etc/websip-server.conf and the accounts in /var/lib/websip-server.

@@ -1,0 +1,26 @@
+#!/bin/sh
+set -e
+
+# Same as what dh_installsystemd generates.
+if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ]; then
+	# Removing the package masks the unit (postrm), so installing it again has
+	# to take that off.
+	deb-systemd-helper unmask websip-server.service >/dev/null || true
+	# was-enabled defaults to true, so a new installation enables the unit.
+	if deb-systemd-helper --quiet was-enabled websip-server.service; then
+		deb-systemd-helper enable websip-server.service >/dev/null || true
+	else
+		deb-systemd-helper update-state websip-server.service >/dev/null || true
+	fi
+	if [ -d /run/systemd/system ]; then
+		systemctl --system daemon-reload >/dev/null || true
+		if [ -n "$2" ]; then
+			action=restart
+		else
+			action=start
+		fi
+		deb-systemd-invoke $action websip-server.service >/dev/null || true
+	fi
+fi
+
+exit 0

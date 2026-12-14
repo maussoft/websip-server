@@ -1,6 +1,7 @@
 # Local development certificates and keys are generated, never committed.
 deploy/certs/
-websip-server
+/websip-server
+/dist/
 deploy.sh
 
 # The push signing key, generated on first run.

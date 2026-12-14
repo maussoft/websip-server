@@ -145,7 +145,23 @@ machine.
 A file that cannot be read stops the server from starting and is left as it is.
 Put back a copy that can be, or move the file away to start with no accounts.
 
-## Deploying behind Apache
+## Installing on Debian or Ubuntu
+
+Every [release](https://github.com/maussoft/websip-server/releases) has a Debian
+package for amd64, arm64 and armhf. Download the one for your machine and
+install it:
+
+    sudo apt install ./websip-server_1.0.0_amd64.deb
+
+It runs the server as a service on 127.0.0.1:8080, with its settings in
+`/etc/websip-server.conf`. What is left to do is in
+`/usr/share/doc/websip-server/README.Debian`: the key to send mail with, and a
+web server in front that does https. There is an example for Apache next to it.
+
+`packaging/debian/build.sh 1.0.0` builds the packages in `dist/`, and
+`scripts/release.sh` publishes a new release with them.
+
+## Deploying behind Apache by hand
 
 The whole program is one static binary with the web assets embedded, so a
 deploy is a file copy and a restart. Apache terminates TLS and the service

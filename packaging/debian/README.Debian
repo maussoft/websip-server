@@ -1,0 +1,39 @@
+websip-server for Debian
+========================
+
+The server runs as the systemd service websip-server and listens on
+127.0.0.1:8080. Two things are needed before people can use it.
+
+1. Mail. An account needs an email address that was confirmed with a code, and
+   the codes are mailed through Resend (https://resend.com). Set resend-key and
+   mail-from in /etc/websip-server.conf and run
+
+     systemctl restart websip-server
+
+   Choose server-id in the same file before there are accounts.
+
+2. A web server in front of it that does https, because browsers only give a
+   page the microphone over https. There is an example for Apache in
+   /usr/share/doc/websip-server/examples/apache.conf. It has to pass on the
+   WebSockets /ws and /file, and keep the Host header.
+
+For calls to the telephone network the UDP ports 40000-40200 have to be open in
+the firewall, or the range that sip-rtp says.
+
+The accounts are in /var/lib/websip-server/state.json and exist nowhere else, so
+back that file up. The SIP passwords of the outside lines are in it, so encrypt
+the backup. The log is in the journal: journalctl -u websip-server
+
+An upgrade restarts the server, which ends the calls in progress. Clients
+connect again by themselves.
+
+"apt purge websip-server" deletes /var/lib/websip-server with all accounts, and
+/etc/websip-server.conf. "apt remove websip-server" keeps both.
+
+Coming from an installation by hand, remove the old unit and binary, or the old
+unit goes before the one in this package. The settings and the accounts stay
+where they are:
+
+  rm /etc/systemd/system/websip-server.service /usr/local/bin/websip-server
+  systemctl daemon-reload
+  systemctl restart websip-server
